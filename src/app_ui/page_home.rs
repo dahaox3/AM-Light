@@ -9,6 +9,64 @@ const COVER_RADIUS: f32 = 12.0;
 /// Text over the lower part of a cover.
 const ON_COVER: Color = Color::rgb(255, 255, 255);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShelfCover {
+    Thumbnail,
+    Hero,
+    AppleTopPick,
+}
+
+// Filling a card with a 3:4 video may require more pixels than its visible height.
+fn pick_physical_size(w: f32, h: f32, dpi: f32, tall: bool) -> u32 {
+    let longest = if tall { h.max(w * (4.0 / 3.0)) } else { h.max(w) };
+    (longest * dpi).ceil().clamp(128.0, 1080.0) as u32
+}
+
+fn pick_still_tier(px: u32) -> Option<u32> {
+    match px {
+        0..=600 => None,
+        601..=1024 => Some(1024),
+        _ => Some(d2d_renderer::MAX_UNCOMPRESSED_HERO_DECODE_DIM),
+    }
+}
+
+/// The first row may be scrolled to any column. Ignore cards that only peek
+/// into the margin, using the same visibility threshold as motion playback.
+fn pick_in_view(grid: &ShelfGrid, i: usize, rect: RectF, area: RectF) -> bool {
+    grid.cell(i).1 == 0 && intersect_rect(rect, area).is_some_and(|v| v.w >= rect.w * 0.5)
+}
+
+#[test]
+fn home_pick_hd_geometry_and_static_tiers() {
+    let grid = ShelfGrid::new(HomeSectionLayout::HomeTopPicks, 1052.0, 9, 1, false);
+    let (w, h) = (grid.card_w, grid.card_h);
+    let portrait = pick_physical_size(w, h, 2.25, true);
+    assert!((1016..=1017).contains(&portrait));
+    assert_eq!(pick_physical_size(w, h, 2.25, false), 934);
+    assert_eq!(pick_still_tier(934), Some(1024));
+    assert_eq!(pick_still_tier(600), None);
+    assert_eq!(pick_still_tier(1500), Some(1400));
+    let art = "https://is1-ssl.mzstatic.com/image/thumb/Music221/art/600x600bb.jpg";
+    let hd = upgrade_artwork_request_url_dim(art, 1024);
+    assert!(hd.ends_with("/1024x1024bb.jpg"));
+    assert_eq!(am_api::artwork_canonical_stem_ref(&hd), am_api::artwork_canonical_stem_ref(art));
+    let signed = format!("{art}?token=demo");
+    assert_eq!(upgrade_artwork_request_url_dim(&signed, 1024), signed);
+}
+
+#[test]
+fn home_pick_hd_follows_horizontal_paging_but_skips_expanded_rows() {
+    let area = RectF::new(0.0, 0.0, 1084.0, 1280.0);
+    let grid = ShelfGrid::new(HomeSectionLayout::HomeTopPicks, 1052.0, 9, 1, false);
+    assert!(pick_in_view(&grid, 0, grid.rect(0), area));
+    assert!(!pick_in_view(&grid, 3, grid.rect(3), area));
+    let mut next = grid.rect(3);
+    next.x -= grid.pitch() * 3.0;
+    assert!(pick_in_view(&grid, 3, next, area));
+    let expanded = ShelfGrid::new(HomeSectionLayout::HomeTopPicks, 1052.0, 9, 1, true);
+    assert!(!pick_in_view(&expanded, 3, expanded.rect(3), area));
+}
+
 /// What all shelves of one page share.
 struct ShelfPage {
     x0: f32,
@@ -284,6 +342,7 @@ impl AppUi {
         if allow {
             self.visible_home_motion_urls.clear();
             self.visible_home_motion_targets.clear();
+            self.visible_home_hd_picks.clear();
             self.prefetch_home_motion_targets.clear();
             self.rendered_home_motion_urls.clear();
             self.rendered_home_motion_cards.clear();
@@ -335,6 +394,7 @@ impl AppUi {
         url: Option<&str>,
         cover: RectF,
         columns_away: usize,
+        pick_px: Option<u32>,
     ) {
         let Some(url) = url.filter(|_| page.motion) else {
             return;
@@ -343,6 +403,10 @@ impl AppUi {
         let dist = (cover.center_y() - page.win_h * 0.5).abs();
         let seen = intersect_rect(cover, page.area).is_some_and(|v| v.w >= cover.w * 0.5);
         if seen && cover.bottom() > 0.0 && cover.y < page.win_h {
+            let px = pick_px.unwrap_or(px);
+            if pick_px.is_some() && crate::motion_art::is_high_res_motion_target(px) {
+                self.visible_home_hd_picks.insert(url.trim().to_string());
+            }
             scan.visible.push((url.to_string(), px, dist));
             if !self.rendered_home_motion_urls.iter().any(|x| x == url) {
                 self.rendered_home_motion_urls.push(url.to_string());
@@ -367,9 +431,10 @@ impl AppUi {
         card: &ShelfCard,
         rect: RectF,
         radius: f32,
-        hero: bool,
+        kind: ShelfCover,
         motion: Option<&str>,
     ) {
+        let hero = kind != ShelfCover::Thumbnail;
         let slot = self.track_cover_return_card_slot(card.id, rect, radius);
         if slot {
             r.fill_rounded_rect(rect, radius, Theme::bg_elevated().with_alpha(0.28));
@@ -393,7 +458,7 @@ impl AppUi {
         let mut drew = fade < 0.995 && still(r);
         if let Some((_, f)) = &frame {
             if fade > 0.005 {
-                if r.draw_motion_artwork(f, rect, radius, fade) {
+                if r.draw_motion_artwork_anchored(f, rect, radius, fade, kind == ShelfCover::AppleTopPick) {
                     drew = true;
                 } else if !drew {
                     drew = still(r);
@@ -537,7 +602,7 @@ impl AppUi {
         let cover = RectF::new(rect.x, rect.y, rect.w, rect.w);
         let art = pressed_rect(cover, hov.press);
         let radius = if card.artist { art.w * 0.5 } else { COVER_RADIUS };
-        self.draw_shelf_cover(r, page, card, art, radius, false, card.motion);
+        self.draw_shelf_cover(r, page, card, art, radius, ShelfCover::Thumbnail, card.motion);
         if hov.t > 0.005 {
             r.fill_rounded_rect(art, radius, Color::rgba(0, 0, 0, 0.18 * hov.t + 0.10 * hov.press));
         }
@@ -634,7 +699,12 @@ impl AppUi {
         let radius = if tall { 16.0 } else { 14.0 };
         let motion = if tall { card.motion_tall.or(card.motion) } else { card.motion };
         let art = pressed_rect(rect, hov.press);
-        self.draw_shelf_cover(r, page, card, art, radius, true, motion);
+        let kind = if tall && self.route == PageRoute::Home && self.settings.playback_backend.is_apple_music() {
+            ShelfCover::AppleTopPick
+        } else {
+            ShelfCover::Hero
+        };
+        self.draw_shelf_cover(r, page, card, art, radius, kind, motion);
         // Dark enough for the text on any cover.
         let scrim_top = art.y + art.h * if tall { 0.48 } else { 0.44 };
         r.fill_linear_gradient_rect(
@@ -750,7 +820,7 @@ impl AppUi {
             false,
         );
         let art = pressed_rect(cover, hov.press);
-        self.draw_shelf_cover(r, page, card, art, COVER_RADIUS, true, None);
+        self.draw_shelf_cover(r, page, card, art, COVER_RADIUS, ShelfCover::Hero, None);
         if hov.t > 0.005 {
             r.fill_rounded_rect(
                 art,
@@ -799,7 +869,7 @@ impl AppUi {
             r.fill_rounded_rect(art, 8.0, accent.with_alpha(0.22));
             r.draw_icon(SfIcon::Sparkles, art.inset(12.0, 12.0), accent);
         } else {
-            self.draw_shelf_cover(r, page, card, art, 8.0, false, None);
+            self.draw_shelf_cover(r, page, card, art, 8.0, ShelfCover::Thumbnail, None);
         }
         let tx = art.right() + 12.0;
         let tw = (rect.right() - tx - 12.0).max(50.0);
@@ -963,6 +1033,20 @@ impl AppUi {
         }
     }
 
+    // Keep the original URL as the bitmap key. The sized request upgrades only eligible
+    // mzstatic URLs and a failed high tier falls back to the regular hero request.
+    fn request_home_pick_still(&mut self, r: &D2DRenderer, url: &str, px: u32) {
+        if let Some(tier) = pick_still_tier(px) {
+            if self.failed_art.is_empty() || !self.failed_art.contains(&format!(
+                "true:{tier}:{}", am_api::artwork_canonical_stem_ref(url)
+            )) {
+                self.request_artwork_sized(r, url, true, tier);
+                return;
+            }
+        }
+        self.request_artwork_with_priority(r, url, true, true);
+    }
+
     /// Draws the cards of a shelf and returns the space they take. Only the cards in view are
     /// painted. Covers of the next page are fetched once the pointer is on the shelf.
     fn draw_shelf_cards(
@@ -1018,6 +1102,10 @@ impl AppUi {
                 | HomeSectionLayout::NewFeatureHero
                 | HomeSectionLayout::HeroFlowcase
         );
+        let hd_picks = shelf.layout == HomeSectionLayout::HomeTopPicks
+            && self.route == PageRoute::Home
+            && self.settings.playback_backend.is_apple_music()
+            && !self.settings.aggressive_memory_release;
         let mut song_index = 0usize;
         for i in 0..shelf.items.len() {
             let card = shelf.items.get(i);
@@ -1028,8 +1116,14 @@ impl AppUi {
             let rect = RectF::new(page.x0 + at.x - offset, y + at.y, at.w, at.h);
             let in_x = rect.right() > page.area.x && rect.x < page.area.right();
             let in_view = in_x && rect.bottom() > 0.0 && rect.y < page.win_h;
+            let hd_pick = hd_picks && in_view && pick_in_view(grid, i, rect, page.area);
             if in_view && !card.art.is_empty() {
-                self.request_artwork_with_priority(r, card.art, hero, true);
+                if hd_pick {
+                    let px = pick_physical_size(rect.w, rect.h, page.dpi_scale, false);
+                    self.request_home_pick_still(r, card.art, px);
+                } else {
+                    self.request_artwork_with_priority(r, card.art, hero, true);
+                }
             }
             let motion = match shelf.layout {
                 HomeSectionLayout::HomeTopPicks => card.motion_tall.or(card.motion),
@@ -1048,7 +1142,10 @@ impl AppUi {
                     RectF::new(rect.x, rect.y, rect.w, rect.w)
                 };
                 let away = ((rect.x - page.x0 - page.w) / grid.pitch()).ceil().max(0.0) as usize;
-                self.scan_card_motion(page, scan, motion, cover, away);
+                let pick_px = hd_pick.then(|| {
+                    pick_physical_size(cover.w, cover.h, page.dpi_scale, card.motion_tall.is_some())
+                });
+                self.scan_card_motion(page, scan, motion, cover, away, pick_px);
             }
             if !in_view {
                 continue;

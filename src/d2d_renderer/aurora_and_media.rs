@@ -5,6 +5,27 @@ const KUGOU_LOGO_PNG: &[u8] = include_bytes!("../../assets/icons/kugou_logo.png"
 #[cfg(feature = "full-app")]
 const NETEASE_LOGO_PNG: &[u8] = include_bytes!("../../assets/icons/netease_logo.png");
 
+// Keep the publisher logo in the top safe area of tall Home artwork. The
+// existing equal-scale cover transform, path clip and corner radii stay intact.
+#[cfg(feature = "full-app")]
+fn motion_crop_y(frame_w: f32, frame_h: f32, overflow: f32, top_pick: bool) -> f32 {
+    if top_pick && frame_h > frame_w && overflow > 0.0 {
+        0.0
+    } else {
+        -overflow * 0.5
+    }
+}
+
+#[cfg(all(test, feature = "full-app"))]
+#[test]
+fn home_pick_hd_keeps_portrait_top_without_changing_other_views() {
+    let overflow = 512.0 * (762.0 / 384.0) - 933.75;
+    assert_eq!(motion_crop_y(384., 512., overflow, true), 0.0);
+    assert_eq!(motion_crop_y(384., 512., overflow, false), -41.125);
+    assert_eq!(motion_crop_y(810., 1080., overflow, true), 0.0);
+    assert_eq!(motion_crop_y(600., 600., 20., true), -10.0);
+}
+
 /// Cache key for the 30 Hz composited (upscaled + dithered) aurora output bitmap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::d2d_renderer) struct AuroraCacheKey {
@@ -1957,6 +1978,18 @@ impl D2DRenderer {
         radius: f32,
         opacity: f32,
     ) -> bool {
+        self.draw_motion_artwork_anchored(frame, rect, radius, opacity, false)
+    }
+
+    #[cfg(feature = "full-app")]
+    pub(crate) fn draw_motion_artwork_anchored(
+        &mut self,
+        frame: &crate::motion_art::MotionFrameSnapshot,
+        rect: RectF,
+        radius: f32,
+        opacity: f32,
+        top_pick: bool,
+    ) -> bool {
         let a = opacity.clamp(0.0, 1.0);
         if a <= 0.005 || rect.w <= 1.0 || rect.h <= 1.0 || frame.width == 0 || frame.height == 0 {
             return false;
@@ -2220,7 +2253,7 @@ impl D2DRenderer {
         let draw_w = fw * scale;
         let draw_h = fh * scale;
         let tx = rect.x + (rect.w - draw_w) * 0.5;
-        let ty = rect.y + (rect.h - draw_h) * 0.5;
+        let ty = rect.y + motion_crop_y(fw, fh, draw_h - rect.h, top_pick);
 
         unsafe {
             brush.SetOpacity(a);
