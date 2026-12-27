@@ -2,6 +2,7 @@
 //!
 //! No untrusted plugin code is ever executed during discovery or import.
 
+use crate::plugins::lyrics_webview::FOLIA_WEBVIEW_PLUGIN_ID;
 use crate::plugins::secret_store::{ensure_not_prod_appdata_in_sandbox, read_bounded_utf8_file};
 use crate::plugins::{
     is_windows_reserved_stem, PluginCapability, PluginId, PluginKind, PluginManifest,
@@ -554,6 +555,21 @@ fn rename_dir_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
     Err(last_err.expect("retry loop recorded error"))
 }
 
+const FOLIA_PRIVATE_CONFLICT: &str = "已拒绝覆盖 Folia，请先将手写模型目录 private 移到插件目录外备份";
+
+// Replacing the directory deletes its old contents. Never follow a private
+// link, copy the user's models to a new plugin, or infer absence from an I/O error.
+fn folia_private_absent(dest: &Path, existing: &std::io::Result<std::fs::Metadata>) -> bool {
+    match existing {
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        Ok(meta) if meta.is_dir() && !is_reparse_point(meta) => matches!(
+            std::fs::symlink_metadata(dest.join("private")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+        ),
+        _ => false,
+    }
+}
+
 fn commit_staged_plugin(
     root: &Path,
     plugin_id: &str,
@@ -564,8 +580,13 @@ fn commit_staged_plugin(
     let canon_root = std::fs::canonicalize(root)
         .map_err(|e| format!("failed to canonicalize plugins root {}: {e}", root.display()))?;
 
+    let existing = std::fs::symlink_metadata(&dest);
+    if plugin_id == FOLIA_WEBVIEW_PLUGIN_ID && !folia_private_absent(&dest, &existing) {
+        return Err(FOLIA_PRIVATE_CONFLICT.to_string());
+    }
+
     let mut backup: Option<PathBuf> = None;
-    if let Ok(existing_meta) = std::fs::symlink_metadata(&dest) {
+    if let Ok(existing_meta) = existing {
         if is_reparse_point(&existing_meta) {
             return Err(format!(
                 "refusing to overwrite symlink or junction at {}",
@@ -892,6 +913,63 @@ pub fn import_url_into_blocking(root: &Path, url_str: &str) -> Result<Discovered
 mod tests {
     use super::*;
     use crate::paths::ScopedTestDataDir;
+
+    fn write_web_plugin(dir: &Path, id: &str, entry: &str) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(
+            dir.join("plugin.json"),
+            serde_json::json!({
+                "id": id, "name": "Fixture", "kind": "lyrics_web_view",
+                "capabilities": ["lyrics_web_view"], "entry": "index.html"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(dir.join("index.html"), entry).unwrap();
+    }
+
+    #[test]
+    fn folia_private_blocks_replacement_without_exposing_models() {
+        let guard = ScopedTestDataDir::temp_unique("disc_folia_private");
+        let root = guard.root().join("plugins");
+        let old = root.join(FOLIA_WEBVIEW_PLUGIN_ID);
+        let src = guard.root().join("incoming");
+        write_web_plugin(&old, FOLIA_WEBVIEW_PLUGIN_ID, "original");
+        write_web_plugin(&src, FOLIA_WEBVIEW_PLUGIN_ID, "replacement");
+        let private = old.join("private");
+        std::fs::create_dir(&private).unwrap();
+        std::fs::write(private.join("marker"), "fixture").unwrap();
+
+        // Same input directory is an inspection, not a replacement.
+        assert!(import_local_path_into(&root, &old).is_ok());
+        let script = guard.root().join("folia-luminous.js");
+        std::fs::write(&script, "// colliding generated ID").unwrap();
+        for incoming in [&src, &script] {
+            assert_eq!(import_local_path_into(&root, incoming).unwrap_err(), FOLIA_PRIVATE_CONFLICT);
+            assert_eq!(std::fs::read_to_string(old.join("index.html")).unwrap(), "original");
+            assert_eq!(std::fs::read_to_string(private.join("marker")).unwrap(), "fixture");
+        }
+        assert!(!src.join("private").exists());
+        let denied = Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+        assert!(!folia_private_absent(&old, &denied));
+    }
+
+    #[test]
+    fn folia_private_guard_allows_clean_upgrade_and_other_plugins() {
+        let guard = ScopedTestDataDir::temp_unique("disc_folia_clean");
+        let root = guard.root().join("plugins");
+        let src = guard.root().join("incoming");
+        for id in [FOLIA_WEBVIEW_PLUGIN_ID, "local.folia-luminous-demo"] {
+            write_web_plugin(&src, id, "first");
+            let installed = import_local_path_into(&root, &src).unwrap().dir;
+            if id != FOLIA_WEBVIEW_PLUGIN_ID {
+                std::fs::create_dir(installed.join("private")).unwrap();
+            }
+            write_web_plugin(&src, id, "second");
+            import_local_path_into(&root, &src).unwrap();
+            assert_eq!(std::fs::read_to_string(installed.join("index.html")).unwrap(), "second");
+        }
+    }
 
     #[test]
     fn scan_handles_missing_root_and_rejects_invalid_plugins() {

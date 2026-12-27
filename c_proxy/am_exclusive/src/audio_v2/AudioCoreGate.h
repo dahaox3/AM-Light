@@ -79,6 +79,15 @@ public:
                                               std::memory_order_acquire);
     }
 
+    // The ASIO driver can report busy from Start. Its callback is barred
+    // from reading the source until Start succeeds, so retry is lossless.
+    bool RetryBeforeCutover(AudioCoreGateToken token) noexcept {
+        if (!ValidToken(token)) return false;
+        auto expected = AudioCoreGatePhase::Prebuffered;
+        return phase_.compare_exchange_strong(expected, AudioCoreGatePhase::Capturing,
+                                               std::memory_order_acq_rel);
+    }
+
     // Native output may be suppressed only after the replacement sink is
     // initialized and prebuffered. This is the sole transition that makes
     // ShouldSuppressNative() true.

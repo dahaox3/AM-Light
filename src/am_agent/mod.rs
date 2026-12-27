@@ -319,6 +319,9 @@ mod win;
 #[path = "win_stub.rs"]
 mod win;
 
+#[cfg(target_os = "windows")]
+pub(crate) use win::active_lyrics_id_alias;
+
 pub use win::{
     clear_optimistic_pause, com_security_init_hr, control, control_downloads_queue,
     disconnect_agent, dispatch_playback_event_plist, ensure_agent_connected,

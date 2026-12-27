@@ -1,5 +1,39 @@
 use super::*;
 
+/// Native lyric and artwork requests share SmtcState. A catalog search by
+/// metadata can supplement artwork and specs, but cannot identify an edition.
+fn merge_searched_adam_id(
+    backend: PlaybackBackend,
+    current: &mut Option<String>,
+    candidate: &str,
+    duration_recheck: bool,
+) {
+    if backend != PlaybackBackend::AppleMusicNative
+        && !candidate.is_empty() && (current.is_none() || duration_recheck)
+    {
+        *current = Some(candidate.to_owned());
+    }
+}
+
+#[test]
+fn apple_edition_search_never_assigns_or_changes_native_identity() {
+    for recheck in [false, true] {
+        for id in [None, Some("i.A"), Some("123")] {
+            let mut current = id.map(str::to_owned);
+            merge_searched_adam_id(PlaybackBackend::AppleMusicNative, &mut current, "456", recheck);
+            assert_eq!(current.as_deref(), id);
+        }
+    }
+    for backend in [PlaybackBackend::ExternalSmtc, PlaybackBackend::AppleMusicWeb] {
+        let mut current = None;
+        merge_searched_adam_id(backend, &mut current, "123", false);
+        merge_searched_adam_id(backend, &mut current, "456", false);
+        assert_eq!(current.as_deref(), Some("123"));
+        merge_searched_adam_id(backend, &mut current, "456", true);
+        assert_eq!(current.as_deref(), Some("456"));
+    }
+}
+
 #[inline]
 pub(crate) fn is_local_lyrics_cache_key(key: &str) -> bool {
     key.starts_with("id:local:")
@@ -1260,8 +1294,16 @@ impl AppUi {
                         self.set_banner(format!("已为《{}》保存歌词", song.title), false);
                     }
                     Ok(parsed) => {
-                        self.lyrics_view.source_pref = lyrics::LyricsSourcePref::Auto;
-                        self.attach_manual_lyrics(parsed);
+                        if song.key.is_empty() {
+                            self.lyrics_view.source_pref = lyrics::LyricsSourcePref::Auto;
+                        }
+                        let upgraded = song.key.starts_with("meta:")
+                            && self.current_lyrics_key.starts_with("id:")
+                            && self.wake_hwnd != 0;
+                        let key = self.attach_manual_lyrics(parsed.clone());
+                        if upgraded {
+                            self.rt.spawn_blocking(move || lyrics::save_manual_lyrics(&key, &parsed, None));
+                        }
                         self.show_lyrics_overlay = true;
                         self.update_viz_subscription();
                         self.set_banner("已载入歌词".to_string(), false);
@@ -2468,9 +2510,8 @@ impl AppUi {
                         || playing_be == PlaybackBackend::ExternalSmtc;
                     if allow_am_enrich && cur_mk == meta_key {
                         let mut updated = self.smtc.clone();
-                        if !adam_id.is_empty() && (updated.adam_id.is_none() || validated_with_dur) {
-                            updated.adam_id = Some(adam_id);
-                        }
+                        // A delayed search must never replace an ID delivered by the Agent.
+                        merge_searched_adam_id(playing_be, &mut updated.adam_id, &adam_id, validated_with_dur);
                         if let Some(art) = artwork_url {
                             let is_low_res_smtc = updated
                                 .artwork_url
@@ -2498,9 +2539,13 @@ impl AppUi {
                         let _ = smtc::set_publisher_thumbnail_bytes(&track_key, &bytes);
                     }
                 }
-                AsyncMsg::LyricsFetched { key, seq, lyrics } => {
+                AsyncMsg::LyricsFetched { key, seq, lyrics, manual } => {
                     if key == self.current_lyrics_key && seq == self.lyrics_req_seq {
                         self.lyrics_loading = false;
+                        if let Some(parsed) = lyrics.as_ref().filter(|_| manual) {
+                            self.lyrics_manual_override_key = key.clone();
+                            lyrics::cache_manual_lyrics(&key, parsed.clone());
+                        }
                         self.attach_current_lyrics(lyrics);
                         self.lyrics_view.invalidate_layout_cache();
                         if !self.smtc.title.trim().is_empty() && self.smtc.duration_sec > 5.0 {
@@ -4769,9 +4814,7 @@ impl AppUi {
             let has_real_dur = st.duration_sec > 5.0;
             let mut need_dur_reverify = false;
             if let Some(cached) = self.smtc_catalog_cache.get(&mk) {
-                if !cached.adam_id.is_empty() {
-                    st.adam_id = Some(cached.adam_id.clone());
-                }
+                merge_searched_adam_id(active_be, &mut st.adam_id, &cached.adam_id, false);
                 if let Some(ref art) = cached.artwork_url {
                     if st.artwork_url.as_deref().is_none_or(|u| u.starts_with("smtc://")) {
                         st.artwork_url = Some(art.clone());
@@ -4840,16 +4883,23 @@ impl AppUi {
                     audio_viz::trigger_inspector_reset();
                 }
             }
-            // Preserve currently displayed lyrics smoothly while upgrading key (`meta:` -> `id:` or `i.xxx` -> `storeAdamID`) on the same song
-            let saved_same_song_lyrics = if !track_meta_changed
-                && self.resolved_lyrics_source() != lyrics::LyricsSourcePref::AppleMusic
-                && !self.smtc.title.is_empty()
-                && self.current_lyrics.is_some()
+            // A deliberate import can precede the native player's first ID.
+            // Only promote the live binding, never a title match between known editions.
+            if same_song && self.has_manual_lyrics_override()
+                && self.current_lyrics_key.starts_with("meta:")
+                && self.effective_playing_backend() == PlaybackBackend::AppleMusicNative
+                && lyrics::exact_apple_lyrics_id(st.adam_id.as_deref())
             {
-                self.current_lyrics.clone()
-            } else {
-                None
-            };
+                if let Some(parsed) = self.current_lyrics.clone() {
+                    lyrics::cache_manual_lyrics(&new_key, parsed.clone());
+                    self.lyrics_manual_override_key = new_key.clone();
+                    if self.wake_hwnd != 0 {
+                        let key = new_key.clone();
+                        self.rt.spawn_blocking(move || lyrics::save_manual_lyrics(&key, &parsed, None));
+                    }
+                }
+            }
+            let saved_same_song_lyrics = self.lyrics_to_hold_for_key_change(track_meta_changed);
             self.current_lyrics_key = new_key.clone();
             if let Some(sec) = self.lyrics_view.remembered_offset(&new_key) {
                 self.lyrics_view.sync_offset_sec = sec;

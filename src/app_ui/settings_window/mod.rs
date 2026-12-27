@@ -978,6 +978,12 @@ impl SettingsSurface {
     }
 
     pub(crate) fn text(&mut self, ui: &mut AppUi, ch: char) {
+        if !self.prompt_open && ui.exclusive_device_char(ch) {
+            if matches!(ch, '\r' | ' ') {
+                self.last_press = Some(Instant::now());
+            }
+            return;
+        }
         // Tab has already moved the focus when its key went down.
         if ch == '\t' && !self.prompt_open {
             return;
@@ -1169,6 +1175,9 @@ impl SettingsSurface {
             .is_some_and(|h| lifecycle::is_text_field_action(&h.action))
     }
     pub(crate) fn motion(&mut self, ui: &mut AppUi, x: f32, y: f32) {
+        if ui.exclusive_picker_open() && self.pointer != (x, y) {
+            ui.exclusive_picker.pointer_moved();
+        }
         self.pointer = (x, y);
         if let Some(knob) = ui.settings_controls.switch_drag.as_mut().filter(|_| self.pressed) {
             let dx = x - knob.press_x;

@@ -4,6 +4,7 @@
 
 #include <rigtorp/SPSCQueue.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 
@@ -41,7 +42,7 @@ public:
                                     interleaved + static_cast<std::size_t>(offset) * kSupportedChannels)) {
                 return false;
             }
-            queuedFrames_.fetch_add(count, std::memory_order_release);
+            Publish(count);
             offset += count;
             remaining -= count;
         }
@@ -76,23 +77,28 @@ public:
                                     left + offset, right + offset)) {
                 return false;
             }
-            queuedFrames_.fetch_add(count, std::memory_order_release);
+            Publish(count);
             offset += count;
             remaining -= count;
         }
         return true;
     }
 
-    PcmBlock* Front() noexcept { return queue_.front(); }
+    PcmBlock* Front() noexcept {
+        // try_emplace publishes its write index just before Publish. Do not
+        // let a fast consumer retire a frame ahead of its producer count.
+        return QueuedFrames() ? queue_.front() : nullptr;
+    }
     const PcmBlock* Front() const noexcept {
         // rigtorp::SPSCQueue exposes only a non-const front() because the
         // consumer owns the read cursor; this wrapper is a read-only view and
         // does not advance or mutate that cursor.
-        return const_cast<PcmQueue*>(this)->queue_.front();
+        return const_cast<PcmQueue*>(this)->Front();
     }
     void Pop() noexcept {
-        if (auto* block = queue_.front()) {
-            queuedFrames_.fetch_sub(block->frames, std::memory_order_release);
+        if (auto* block = Front()) {
+            const auto next = retiredFrames_.load(std::memory_order_relaxed) + block->frames;
+            retiredFrames_.store(next, std::memory_order_release);
             queue_.pop();
         }
     }
@@ -119,12 +125,27 @@ public:
         return blocks <= queue_.capacity() && queue_.size() <= queue_.capacity() - blocks;
     }
     std::size_t QueuedFrames() const noexcept {
-        return queuedFrames_.load(std::memory_order_acquire);
+        const auto retired = RetiredFrames();
+        return static_cast<std::size_t>(PublishedFrames() - retired);
+    }
+    std::uint64_t PublishedFrames() const noexcept {
+        return publishedFrames_.load(std::memory_order_acquire);
+    }
+    std::uint64_t RetiredFrames() const noexcept {
+        return retiredFrames_.load(std::memory_order_acquire);
     }
 
 private:
+    // One writer per counter. Totals count frames across source-local cursor
+    // resets, and never derive from firstFrame or from a partial block offset.
+    void Publish(std::uint32_t count) noexcept {
+        const auto next = publishedFrames_.load(std::memory_order_relaxed) + count;
+        publishedFrames_.store(next, std::memory_order_release);
+    }
+    static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
     rigtorp::SPSCQueue<PcmBlock> queue_;
-    std::atomic<std::size_t> queuedFrames_{};
+    std::atomic<std::uint64_t> publishedFrames_{};
+    std::atomic<std::uint64_t> retiredFrames_{};
     std::atomic<bool> endOfStreamSealed_{};
 };
 

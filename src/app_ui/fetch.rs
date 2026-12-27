@@ -1,5 +1,109 @@
 use super::*;
 
+#[test]
+fn apple_edition_source_choices_do_not_cross_backends() {
+    use lyrics::LyricsSourcePref::{AmllDb, AppleMusic, Auto, NetEase};
+    let mut ui = AppUi::new(0);
+    ui.playing_backend = Some(PlaybackBackend::Local);
+    ui.lyrics_view.source_pref = AmllDb;
+    ui.cycle_lyrics_source();
+    assert_eq!(ui.resolved_lyrics_source(), NetEase);
+    ui.playing_backend = Some(PlaybackBackend::AppleMusicNative);
+    assert_eq!(ui.resolved_lyrics_source(), AppleMusic);
+    ui.cycle_lyrics_source();
+    assert_eq!(ui.resolved_lyrics_source(), Auto);
+    ui.playing_backend = Some(PlaybackBackend::Local);
+    assert_eq!(ui.resolved_lyrics_source(), NetEase);
+    ui.playing_backend = Some(PlaybackBackend::AppleMusicNative);
+    assert_eq!(ui.resolved_lyrics_source(), Auto);
+    ui.cycle_lyrics_source();
+    assert_eq!(ui.resolved_lyrics_source(), AppleMusic);
+    ui.cycle_lyrics_source();
+    assert_eq!(ui.resolved_lyrics_source(), AmllDb);
+}
+
+#[test]
+fn apple_edition_explicit_source_survives_import_refresh_and_same_title_change() {
+    use lyrics::LyricsSourcePref::{AppleMusic, NetEase};
+    let mut ui = AppUi::new(0);
+    ui.settings.lyrics_show_furigana = false;
+    ui.playing_backend = Some(PlaybackBackend::AppleMusicNative);
+    ui.smtc.title = "Identical".into();
+    ui.smtc.artist = "Artist".into();
+    let select = |ui: &mut AppUi, id: &str, refresh: bool| {
+        ui.smtc.adam_id = Some(id.into());
+        ui.current_lyrics_key = format!("id:{id}");
+        ui.dispatch_lyrics_fetch(
+            ui.current_lyrics_key.clone(), ui.smtc.adam_id.clone(), ui.smtc.title.clone(),
+            ui.smtc.artist.clone(), String::new(), 180.0, refresh,
+        );
+    };
+    for source in [AppleMusic, NetEase] {
+        ui.lyrics_view.apple_source_pref = Some(source);
+        select(&mut ui, "9937613270", false);
+        let old_seq = ui.lyrics_req_seq;
+        let imported = lyrics::parse_any_lyrics_file("[00:01.00]import").unwrap();
+        ui.attach_manual_lyrics(imported.clone());
+        assert_ne!(ui.lyrics_req_seq, old_seq);
+        assert!(ui.has_manual_lyrics_override());
+        assert_eq!(ui.lyrics_view.apple_source_pref, Some(source));
+        select(&mut ui, "9937613270", true);
+        assert!(ui.has_manual_lyrics_override());
+        assert!(ui.lyrics_to_hold_for_key_change(false).is_none());
+        select(&mut ui, "9937613271", source == NetEase);
+        assert!(!ui.has_manual_lyrics_override());
+        assert!(ui.current_lyrics.is_none());
+        assert_eq!(ui.resolved_lyrics_source(), source);
+        select(&mut ui, "9937613270", false);
+        assert!(!ui.has_manual_lyrics_override());
+        ui.attach_manual_lyrics(imported);
+        ui.cycle_lyrics_source();
+        select(&mut ui, "9937613270", true);
+        assert!(!ui.has_manual_lyrics_override());
+        assert_eq!(ui.resolved_lyrics_source(), source);
+        ui.cycle_lyrics_source();
+        assert_eq!(ui.resolved_lyrics_source(), source.next());
+    }
+}
+
+#[test]
+fn apple_edition_import_survives_return_but_not_a_same_title_track_change() {
+    let mut ui = AppUi::new(0);
+    ui.settings.lyrics_show_furigana = false;
+    ui.playing_backend = Some(PlaybackBackend::AppleMusicNative);
+    ui.smtc.title = "Same title".to_string();
+    ui.smtc.artist = "Same artist".to_string();
+    let select = |ui: &mut AppUi, id: &str| {
+        ui.smtc.adam_id = Some(id.to_owned());
+        ui.current_lyrics_key = format!("id:{id}");
+        ui.dispatch_lyrics_fetch(
+            ui.current_lyrics_key.clone(), ui.smtc.adam_id.clone(), ui.smtc.title.clone(),
+            ui.smtc.artist.clone(), String::new(), 150.0, false,
+        );
+    };
+    select(&mut ui, "9937613261");
+    let saved = LyricsImportSong {
+        key: ui.current_lyrics_key.clone(),
+        title: ui.smtc.title.clone(),
+        artist: ui.smtc.artist.clone(),
+    };
+    let mine = lyrics::parse_any_lyrics_file("[00:01.00]mine").unwrap();
+    ui.attach_manual_lyrics(mine);
+    assert!(ui.has_manual_lyrics_override());
+    select(&mut ui, "9937613262");
+    assert!(!ui.is_lyrics_song_current(&saved));
+    assert!(!ui.has_manual_lyrics_override());
+    assert!(ui.current_lyrics.is_none());
+    select(&mut ui, "9937613261");
+    assert!(ui.is_lyrics_song_current(&saved));
+    assert!(ui.has_manual_lyrics_override());
+    ui.cycle_lyrics_source();
+    select(&mut ui, "9937613261");
+    assert_eq!(ui.resolved_lyrics_source(), lyrics::LyricsSourcePref::AppleMusic);
+    assert!(!ui.has_manual_lyrics_override());
+    assert!(ui.current_lyrics.is_none());
+}
+
 impl AppUi {
     pub(in crate::app_ui) fn post_win_msg(hwnd_val: usize, msg: u32) {
         if hwnd_val != 0 {
@@ -315,13 +419,46 @@ impl AppUi {
     }
 
     pub(in crate::app_ui) fn resolved_lyrics_source(&self) -> lyrics::LyricsSourcePref {
-        if self.lyrics_view.follow_apple_source
-            && self.lyrics_view.source_pref == lyrics::LyricsSourcePref::Auto
-            && self.effective_playing_backend() == PlaybackBackend::AppleMusicNative
-        {
-            lyrics::LyricsSourcePref::AppleMusic
+        if self.effective_playing_backend() == PlaybackBackend::AppleMusicNative {
+            self.lyrics_view.apple_source_pref.unwrap_or(lyrics::LyricsSourcePref::AppleMusic)
         } else {
             self.lyrics_view.source_pref
+        }
+    }
+
+    pub(in crate::app_ui) fn has_manual_lyrics_override(&self) -> bool {
+        !self.lyrics_manual_override_key.is_empty()
+            && self.lyrics_manual_override_key == self.current_lyrics_key
+            && self.current_lyrics.is_some()
+    }
+
+    /// Keep ordinary lyrics visible while metadata settles. A live import is
+    /// carried only by its exact binding or a verified alias in dispatch.
+    pub(in crate::app_ui) fn lyrics_to_hold_for_key_change(
+        &self, track_meta_changed: bool,
+    ) -> Option<ParsedLyrics> {
+        if track_meta_changed || self.smtc.title.is_empty()
+            || !self.lyrics_manual_override_key.is_empty()
+            || self.resolved_lyrics_source() == lyrics::LyricsSourcePref::AppleMusic
+        {
+            return None;
+        }
+        self.current_lyrics.clone()
+    }
+
+    pub(in crate::app_ui) fn cycle_lyrics_source(&mut self) {
+        use lyrics::LyricsSourcePref::{AppleMusic, Auto};
+        if self.effective_playing_backend() == PlaybackBackend::AppleMusicNative {
+            let imported = self.has_manual_lyrics_override();
+            self.lyrics_view.apple_source_pref = Some(match self.lyrics_view.apple_source_pref {
+                None | Some(Auto) if imported => AppleMusic,
+                Some(source) if imported => source,
+                None => Auto,
+                Some(source) => source.next(),
+            });
+            self.lyrics_manual_override_key.clear();
+        } else {
+            self.lyrics_view.source_pref = self.lyrics_view.source_pref.next();
         }
     }
 
@@ -346,14 +483,23 @@ impl AppUi {
         }
     }
 
-    /// Shows lyrics the user imported for the current track. Returns the key they belong to.
     /// Local covers can be written again by a scan, so a failed load does not count any more.
     pub(in crate::app_ui) fn retry_failed_local_covers(&mut self) {
         self.failed_art.retain(|key| !key.contains("local-art://"));
     }
 
+    /// Shows lyrics the user imported for the current track. Returns the key they belong to.
     pub(in crate::app_ui) fn attach_manual_lyrics(&mut self, parsed: ParsedLyrics) -> String {
-        let key = if self.current_lyrics_key.is_empty() {
+        // The native source choice applies across songs. The import below
+        // temporarily overrides only this song, including delayed refreshes.
+        if self.effective_playing_backend() != PlaybackBackend::AppleMusicNative {
+            self.lyrics_view.source_pref = lyrics::LyricsSourcePref::Auto;
+        }
+        let key = if self.current_lyrics_key.is_empty() && !self.smtc.title.trim().is_empty() {
+            lyrics::make_lyrics_cache_key(
+                self.smtc.adam_id.as_deref(), &self.smtc.title, &self.smtc.artist,
+            )
+        } else if self.current_lyrics_key.is_empty() {
             "manual:imported".to_string()
         } else {
             self.current_lyrics_key.clone()
@@ -380,26 +526,53 @@ impl AppUi {
         bypass_cache: bool,
     ) {
         self.lyrics_fetched_with_dur = duration_sec;
-        self.lyrics_manual_override_key.clear();
         self.lyrics_req_seq = self.lyrics_req_seq.wrapping_add(1);
         let req_seq = self.lyrics_req_seq;
         let pref = self.resolved_lyrics_source();
-        if pref == lyrics::LyricsSourcePref::AppleMusic
-            && self.effective_playing_backend() == PlaybackBackend::AppleMusicNative
+        let native = self.effective_playing_backend() == PlaybackBackend::AppleMusicNative;
+        let follow = native && self.lyrics_view.apple_source_pref.is_none();
+        let live_import = native && !self.lyrics_manual_override_key.is_empty()
+            && self.current_lyrics.is_some();
+        let alias_key = if follow || live_import {
+            lyrics::apple_lyrics_alias_key(adam_id.as_deref())
+        } else {
+            None
+        };
+        if live_import && (self.lyrics_manual_override_key == cache_key
+            || alias_key.as_ref() == Some(&self.lyrics_manual_override_key))
+        {
+            self.lyrics_manual_override_key = cache_key;
+            self.lyrics_loading = false;
+            return;
+        }
+        self.lyrics_manual_override_key.clear();
+        if native && pref == lyrics::LyricsSourcePref::AppleMusic
             && !lyrics::exact_apple_lyrics_id(adam_id.as_deref())
         {
-            // A temporary SMTC title is not an edition ID. When the Agent supplies
-            // its ID the new cache key triggers the fetch. Never guess by title.
-            self.lyrics_loading = false;
+            // Never recover another edition's saved metadata-only import while
+            // the Agent is resolving this ID.
             self.attach_current_lyrics(None);
+            self.lyrics_loading = false;
             return;
+        }
+        if follow || pref == lyrics::LyricsSourcePref::Auto {
+            if let Some(parsed) = lyrics::cached_imported_lyrics(&cache_key)
+                .or_else(|| alias_key.as_deref().and_then(lyrics::cached_imported_lyrics))
+            {
+                self.lyrics_manual_override_key = cache_key;
+                self.attach_current_lyrics(Some(parsed));
+                self.lyrics_view.invalidate_layout_cache();
+                self.lyrics_loading = false;
+                return;
+            }
         }
         let scoped_cache_key = if pref == lyrics::LyricsSourcePref::Auto {
             cache_key.clone()
         } else {
             format!("{}#src:{:?}", cache_key, pref)
         };
-        let can_use_cache = !bypass_cache
+        // The default Apple path checks saved imports before its source-specific cache.
+        let can_use_cache = !follow && !bypass_cache
             && (adam_id.as_deref().is_some_and(|s| !s.trim().is_empty()) || duration_sec > 5.0);
         if can_use_cache {
             if let Some(Some(parsed)) = lyrics::get_cached_lyrics(&scoped_cache_key) {
@@ -409,7 +582,7 @@ impl AppUi {
                 return;
             }
         }
-        if !(bypass_cache && self.current_lyrics.is_some()) {
+        if live_import || !(bypass_cache && self.current_lyrics.is_some()) {
             self.attach_current_lyrics(None);
         }
         if self.wake_hwnd == 0 {
@@ -419,7 +592,7 @@ impl AppUi {
         self.lyrics_loading = true;
         let sf = self.settings.storefront.clone();
         let utok = non_empty_opt(&self.settings.user_token);
-        let use_agent_lyrics = self.effective_playing_backend() == PlaybackBackend::AppleMusicNative
+        let use_agent_lyrics = native
             && self.settings.use_builtin_service
             && (self.playback_loading
                 || am_agent::is_agent_active()
@@ -427,6 +600,25 @@ impl AppUi {
         let tx = self.tx.clone();
         let hwnd = self.wake_hwnd;
         self.rt.spawn(async move {
+            if follow {
+                let key = cache_key.clone();
+                let imported = tokio::task::spawn_blocking(move || {
+                    lyrics::load_bound_manual_lyrics(&key, alias_key.as_deref())
+                })
+                .await
+                .ok()
+                .flatten();
+                if imported.is_some() {
+                    let _ = tx.send(AsyncMsg::LyricsFetched {
+                        key: cache_key,
+                        seq: req_seq,
+                        manual: true,
+                        lyrics: imported,
+                    });
+                    Self::post_ui_wake(hwnd);
+                    return;
+                }
+            }
             let mut cs_lyrics: Option<ParsedLyrics> = None;
             if let Some(ref aid) = adam_id {
                 if aid.starts_with(crate::custom_sources::CUSTOM_TRACK_ID_PREFIX) {
@@ -460,9 +652,12 @@ impl AppUi {
                 )
                 .await
             };
+            let manual = pref == lyrics::LyricsSourcePref::Auto
+                && res.is_some() && lyrics::is_cached_import(&cache_key);
             let _ = tx.send(AsyncMsg::LyricsFetched {
                 key: cache_key,
                 seq: req_seq,
+                manual,
                 lyrics: res,
             });
             Self::post_ui_wake(hwnd);

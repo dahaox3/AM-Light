@@ -27,6 +27,8 @@ enum class AudioCoreRuntimeEvent : std::uint8_t {
     Faulted,
     Disabled,
     Telemetry,
+    EndpointWaiting,
+    EndpointReleased,
 };
 
 struct AudioCoreRuntimeEventSnapshot;
@@ -132,10 +134,12 @@ struct AudioCoreRuntimeEventSnapshot final {
     std::uint64_t epoch{};
     std::uint64_t contextToken{};
     std::uint64_t mediaGeneration{};
+    std::uint64_t playbackItem{}, playbackRevision{};
     void* converter{};
     PcmFormat outputFormat{}, sourceFormat{};
     wchar_t endpointId[256]{};
     bool resampled{}, reducingBitDepth{}, sourceMappingExact{}, converting{};
+    bool asio{};
     AudioCoreRuntimeStats stats{};
     AudioCoreRuntimeDiagnostics diagnostics{};
 };
@@ -158,7 +162,9 @@ public:
     // been terminated by ExitProcess. Stop() and the destructor then skip the
     // join and the control mutex instead of hanging the exiting thread.
     void AbandonForProcessExit() noexcept;
-    void SetUiEnabled(bool enabled) noexcept;
+    void SetUiEnabled(bool enabled, bool notifyOff = true, bool acknowledgeIdleOff = false) noexcept;
+    void ResetTransportSession() noexcept;
+    HRESULT SetOutputDevice(const GUID& selected) noexcept;
     void SetHardwareBufferMilliseconds(std::uint32_t milliseconds) noexcept;
     void SetAllowResampling(bool enabled) noexcept;
     void SetOutputOverrides(audio::OutputOverrides overrides) noexcept;
@@ -313,7 +319,10 @@ private:
     };
     void TryBindGraphLocked() noexcept;
     void TryActivateLocked() noexcept;
-    void TryResumePausedSinkLocked(bool requireFreshProducer = false) noexcept;
+    void TryResumePausedSinkLocked(bool requireFreshProducer = false, bool worker = false) noexcept;
+    bool RetryEndpointLocked(HRESULT hr) noexcept;
+    void FailEndpointLocked(HRESULT hr) noexcept;
+    bool CanAttributePlaybackLocked() const noexcept;
     void ExtendSeekQuietPeriodLocked() noexcept;
     bool DirectSelectionPending() const noexcept;
     bool RetireDirectSelectionLocked() noexcept;
@@ -329,6 +338,7 @@ private:
     AudioCoreRuntimeCallbacks callbacks_{};
     std::atomic<bool> running_{};
     std::atomic<bool> uiEnabled_{};
+    std::atomic<bool> cancelOutput_{};
     std::atomic<bool> workerStop_{};
     std::atomic<bool> abandoned_{};
     std::atomic<std::uint32_t> hardwareBufferMs_{20};
@@ -379,6 +389,10 @@ private:
     bool graphPaused_{};
     bool graphControlPending_{};
     bool userPauseIntent_{};
+    GUID asioDriver_{};
+    EndpointRetry endpointRetry_{};
+    ULONGLONG resetWindow_{};
+    unsigned resetAttempts_{};
     bool resumePrebufferPending_{};
     bool resumeProducerPending_{};
     std::uint64_t resumeProducerFrames_{};
@@ -387,6 +401,10 @@ private:
     bool playbackStateAvailable_{};
     bool observedPlaybackPlaying_{};
     std::uint64_t observedPlaybackItem_{}, pausedPlaybackItem_{}, pausedPlaybackGeneration_{};
+    std::uint64_t boundPlaybackItem_{}, retiredPlaybackItem_{}, retiredOutputGeneration_{};
+    std::uint64_t endpointFaultEpoch_{};
+    std::uint64_t acknowledgedOffContext_{};
+    bool playbackItemConflict_{}, activeItemReported_{};
     bool seekFence_{};
     std::uint64_t latestSeekEpoch_{};
     ULONGLONG seekFenceReleaseTick_{};

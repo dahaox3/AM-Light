@@ -1492,6 +1492,7 @@ pub struct VisualizerState {
     switcher_pos: Option<f32>,
     /// The tier buttons change the Apple Music stream, so other sources do not show them.
     pub apple_music_source: bool,
+    inspector_audio: InspectorAudio,
     osu_last_accent: Color,
     osu_stage_bursts: Vec<OsuStageBurstParticle>,
     osu_stage_burst_cursor: usize,
@@ -1804,6 +1805,7 @@ impl Default for VisualizerState {
             style_t: 1.0,
             switcher_pos: None,
             apple_music_source: true,
+            inspector_audio: InspectorAudio::default(),
             osu_last_accent: Color::rgb(255, 102, 171),
             osu_stage_bursts: vec![OsuStageBurstParticle::INACTIVE; OSU_STAGE_BURST_POOL],
             osu_stage_burst_cursor: 0,
@@ -1917,29 +1919,169 @@ pub fn format_inspector_detected_header(
     }
 }
 
-/// Formats the restrained 3-line Apple-style copy for the "应有音质" card:
-/// Line 1: `正在播放` / `已暂停` / `未在播放`
-/// Line 2: `高解析度无损` / `无损` / `杜比全景声` / `高质量 AAC`
-/// Line 3: `24-bit / 192 kHz · ALAC · 5440 kbps`
+#[derive(Default)]
+struct InspectorAudio {
+    decode: Option<String>,
+    output: Option<String>,
+}
+
+fn inspector_format(rate: u32, bits: Option<u16>, codec: &str) -> String {
+    let mut parts = Vec::with_capacity(2);
+    if let Some(bits) = bits.filter(|&b| b != 0) {
+        parts.push(format!("{bits}-bit"));
+    }
+    if rate != 0 {
+        // Preserve 44.1, 88.2, 176.4 and non-integer kHz rates without rounding up.
+        parts.push(format!("{} kHz", rate as f64 / 1000.0));
+    }
+    let mut detail = parts.join(" / ");
+    if !codec.is_empty() {
+        if !detail.is_empty() {
+            detail.push_str(" · ");
+        }
+        detail.push_str(codec);
+    }
+    detail
+}
+
+impl InspectorAudio {
+    #[cfg(feature = "full-app")]
+    fn for_track(track: &crate::smtc::SmtcState) -> Option<Self> {
+        if !track.active || track.status != "Playing" || track.backend_mode != "agent" {
+            return None;
+        }
+        let pid = track.agent_pid?;
+        let current = crate::am_agent::inspector_playback(
+            pid, track.adam_id.as_deref()?, &track.title,
+        )?;
+        let decode = current.decode.map(|sp| {
+            inspector_format(sp.sample_rate_hz, sp.bit_depth, sp.codec.unwrap_or(""))
+        });
+        let output = crate::am_exclusive::live_output_for_agent(
+            pid, current.pqi_id, current.track_started_at,
+        );
+        Some(Self { decode, output })
+    }
+
+    fn output_format(&self) -> Option<(&str, &str)> {
+        // Accept only one concrete PCM format in the sink's status packet.
+        let (backend, format) = self.output.as_deref()?.split_once(" · ")?;
+        let (depth, rate) = format.split_once(" / ")?;
+        let bits = depth.strip_suffix("-bit").or_else(|| depth.strip_suffix("-bit float"))?;
+        let khz = rate.strip_suffix(" kHz")?.parse::<f64>().ok()?;
+        if !matches!(backend, "WASAPI" | "ASIO")
+            || !matches!(bits, "8" | "16" | "18" | "20" | "24" | "32" | "64")
+            || !(8.0..=768.0).contains(&khz)
+        {
+            return None;
+        }
+        Some((backend, format))
+    }
+
+    fn live_lines(&self) -> Option<(String, String, String)> {
+        let output = self.output_format();
+        let header = match output {
+            Some((backend, _)) => format!("正在播放 · {backend}"),
+            None => "正在播放 · Apple Music".to_string(),
+        };
+        match (self.decode.as_deref(), output) {
+            (Some(decode), Some((_, out))) => {
+                Some((header, format!("解码  {decode}"), format!("输出  {out}")))
+            }
+            (Some(decode), None) => {
+                Some((header, format!("解码  {decode}"), "输出  未报告".into()))
+            }
+            (None, Some((_, out))) => {
+                Some((header, format!("输出  {out}"), "解码  未报告".into()))
+            }
+            (None, None) => None,
+        }
+    }
+
+    fn card_lines(
+        &self,
+        apple: bool,
+        playback: &str,
+        specs: Option<&StreamAudioSpecs>,
+        badge: Option<&str>,
+        prefs: &AudioPrefs,
+        snap: &LiveVisualizerSnapshot,
+    ) -> (String, String, String) {
+        if apple && playback == "Playing" {
+            if let Some(live) = self.live_lines() {
+                return live;
+            }
+        }
+        let (status, tier, mut detail) =
+            format_expected_quality_lines(playback, specs, badge, prefs, snap);
+        let Some(sp) = specs else {
+            return if apple {
+                (status, tier, detail)
+            } else {
+                (status, "未报告音频规格".into(), String::new())
+            };
+        };
+        let source = if sp.available_variants.is_empty() { "预期规格" } else { "HLS 预期" };
+        // The agent also synthesizes a bitrate from uncompressed PCM. Only show an
+        // advertised value if a variant of this codec and rate backs it up.
+        if apple && sp.bitrate_kbps > 0 && !sp.available_variants.iter().any(|v| {
+            v.codec.eq_ignore_ascii_case(&sp.codec)
+                && v.sample_rate_hz == Some(sp.sample_rate_hz)
+                && v.avg_bitrate_kbps == sp.bitrate_kbps
+        }) {
+            if let Some(index) = detail.rfind(" · ") {
+                detail.truncate(index);
+            } else {
+                detail.clear();
+            }
+        }
+        (format!("{source} · {status}"), tier, detail)
+    }
+}
+
+/// Fit in DIPs using the same DirectWrite font and weight as the final draw.
+fn draw_quality_line(
+    r: &mut D2DRenderer,
+    text: &str,
+    bounds: RectF,
+    nominal: f32,
+    weight: u16,
+    color: Color,
+) {
+    let width = r.measure_single_line_text_width(text, nominal, weight).max(1.0);
+    let size = (nominal * (bounds.w - 1.0) / width).clamp(11.0, nominal);
+    let dpi = r.dpi_scale.max(1.0);
+    let snap = |v: f32| (v * dpi).round() / dpi;
+    r.draw_text(
+        text,
+        RectF::new(snap(bounds.x), snap(bounds.y), bounds.w, bounds.h),
+        size,
+        weight,
+        color,
+        TextAlign::Left,
+        true,
+        false,
+    );
+}
+
+/// Describes an expected stream or a preference. Only a matching agent report can
+/// supply a live decode format, and only the active sink can supply an output format.
 pub fn format_expected_quality_lines(
     playback_status: &str,
     expected_specs: Option<&StreamAudioSpecs>,
     expected_badge: Option<&str>,
     prefs: &AudioPrefs,
-    snap: &LiveVisualizerSnapshot,
+    _snap: &LiveVisualizerSnapshot,
 ) -> (String, String, String) {
     let status_line = match playback_status {
         "Playing" => "正在播放",
         "Paused" => "已暂停",
-        _ if snap.active_signal => "正在播放",
         _ => "未在播放"
     }
     .to_string();
 
     if let Some(sp) = expected_specs {
         let codec = sp.codec.to_ascii_uppercase();
-        // Only the Apple Music catalogue announces a higher rate than the one that plays.
-        let is_alac = codec == "ALAC" && sp.codec_label.contains("Apple");
         let lossless_name = match codec.as_str() {
             "ALAC" => Some("ALAC"),
             "FLAC" => Some("FLAC"),
@@ -1951,12 +2093,7 @@ pub fn format_expected_quality_lines(
             && (codec.contains("EC-3")
                 || codec.contains("AC-4")
                 || sp.tier_label.contains("全景声"));
-        let is_hires_eff = lossless_name.is_some()
-            && (sp.sample_rate_hz > 48_000
-                || (is_alac
-                    && sp.hires_catalog_trait
-                    && prefs.lossless_enabled
-                    && prefs.streaming_audio_quality >= 20));
+        let is_hires_eff = lossless_name.is_some() && sp.sample_rate_hz > 48_000;
 
         let codec_short = if is_atmos {
             "Atmos"
@@ -1990,77 +2127,42 @@ pub fn format_expected_quality_lines(
         }
         .to_string();
 
-        let eff_sr_hz = if sp.hires_catalog_trait
-            && sp.sample_rate_hz <= 48_000
-            && prefs.lossless_enabled
-            && prefs.streaming_audio_quality >= 20
-            && is_alac
-            && snap.cutoff_hz > 25_000.0
-            && snap.sample_rate > 48_000
-        {
-            snap.sample_rate.min(192_000)
-        } else {
-            sp.sample_rate_hz
-        };
-
-        let sr_khz = (eff_sr_hz as f32) / 1000.0;
-        let sr_str = if sp.hires_catalog_trait
-            && eff_sr_hz <= 48_000
-            && prefs.lossless_enabled
-            && prefs.streaming_audio_quality >= 20
-            && is_alac
-        {
-            "96–192 kHz".to_string()
-        } else if (sr_khz - sr_khz.round()).abs() < 0.05 {
-            format!("{:.0} kHz", sr_khz)
-        } else {
-            format!("{:.1} kHz", sr_khz)
-        };
-
-        let bd_prefix = sp
-            .bit_depth
-            .map(|b| format!("{b}-bit / "))
-            .unwrap_or_default();
-
-        let eff_kbps = if eff_sr_hz > sp.sample_rate_hz && is_alac {
-            let bd = sp.bit_depth.unwrap_or(24) as u32;
-            ((eff_sr_hz * bd * 2) / 1000) * 58 / 100
-        } else {
-            sp.bitrate_kbps
-        };
-
-        let spec_line = if eff_kbps > 0 {
-            format!("{bd_prefix}{sr_str} · {codec_short} · {eff_kbps} kbps")
-        } else {
-            format!("{bd_prefix}{sr_str} · {codec_short}")
-        };
+        let mut spec_line = inspector_format(sp.sample_rate_hz, sp.bit_depth, codec_short);
+        if sp.bitrate_kbps > 0 {
+            if !spec_line.is_empty() {
+                spec_line.push_str(" · ");
+            }
+            spec_line.push_str(&format!("{} kbps", sp.bitrate_kbps));
+        }
 
         (status_line, tier_line, spec_line)
     } else {
-        let (tier_line, fallback_spec) = if prefs.dolby_atmos_setting == 20 {
-            ("杜比全景声", "48 kHz · Atmos")
+        if let Some(badge) = expected_badge.map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "Apple Music 音频流")
+        {
+            return (status_line, "目录可选".into(), badge.to_owned());
+        }
+        let tier_line = if prefs.dolby_atmos_setting == 20 {
+            "杜比全景声"
         } else if !prefs.lossless_enabled {
-            ("高质量 AAC", "44.1 kHz · AAC · 256 kbps")
+            "高质量 AAC"
         } else if prefs.streaming_audio_quality >= 20 {
-            ("高解析度无损", "24-bit / 192 kHz · ALAC")
+            "高解析度无损"
         } else {
-            ("无损", "24-bit / 48 kHz · ALAC")
+            "无损"
         };
-        let spec_line = expected_badge
-            .filter(|b| !b.trim().is_empty())
-            .map(|b| {
-                if b.contains("kHz") {
-                    b.to_string()
-                } else {
-                    format!("{b} · {fallback_spec}")
-                }
-            })
-            .unwrap_or_else(|| fallback_spec.to_string());
-        (status_line, tier_line.to_string(), spec_line)
+        (status_line, format!("偏好 · {tier_line}"), "实际规格未报告".into())
     }
 }
 
 impl VisualizerState {
+    #[cfg(feature = "full-app")]
+    pub(crate) fn set_inspector_agent_track(&mut self, state: Option<&crate::smtc::SmtcState>) {
+        self.inspector_audio = state.filter(|_| self.style == VizStyle::AudioInspector)
+            .and_then(InspectorAudio::for_track)
+            .unwrap_or_default();
+    }
+
     /// Applies local UI state mutations for a [`VizHitAction`]. Shared by both `AppUi` and
     /// standalone `AM-Light-Viz` so preset cycling and reset clearing stay 100% consistent.
     pub fn apply_local_action(&mut self, action: &VizHitAction) -> bool {
@@ -4680,7 +4782,7 @@ impl VisualizerState {
         let top_cards_h = 124.0f32.min(body.h * 0.29).max(106.0);
         let half_w = (body.w - gap) * 0.5;
 
-        // --- Card A: Expected Stream Audio Quality (restrained 3-line hierarchy) ---
+        // Card A keeps the stream and sink separate. The pills below are user preferences.
         let exp_card = RectF::new(body.x, body.y, half_w, top_cards_h);
         r.fill_rounded_rect(exp_card, VIZ_CARD_RADIUS, Theme::BG_ELEVATED);
 
@@ -4689,60 +4791,39 @@ impl VisualizerState {
         } else {
             ""
         };
-        let (exp_status, mut exp_tier, mut exp_spec) = format_expected_quality_lines(
+        let (exp_status, exp_tier, exp_spec) = self.inspector_audio.card_lines(
+            self.apple_music_source,
             pb_status,
             expected_specs,
             expected_badge,
             prefs,
             snap,
         );
-
-        if expected_specs.is_none() && !self.apple_music_source {
-            exp_tier = "--".to_string();
-            exp_spec = String::new();
-        }
-
-        r.draw_text(
+        let compact = top_cards_h < 114.0;
+        let row = |y, h| RectF::new(exp_card.x + 14.0, exp_card.y + y, exp_card.w - 28.0, h);
+        draw_quality_line(
+            r,
             &exp_status,
-            RectF::new(exp_card.x + 14.0, exp_card.y + 10.0, exp_card.w - 28.0, 16.0),
+            row(if compact { 6.0 } else { 9.0 }, 16.0),
             INSPECTOR_HEADER_FONT_SIZE,
             500,
             Theme::TEXT_MUTED,
-            TextAlign::Left,
-            true,
-            false,
         );
-        let exp_is_hires = exp_tier == "高解析度无损" && exp_card.w >= 260.0;
-        let exp_tier_w = if exp_is_hires {
-            (exp_card.w - 116.0).max(80.0)
-        } else {
-            exp_card.w - 28.0
-        };
-        r.draw_text(
+        draw_quality_line(
+            r,
             &exp_tier,
-            RectF::new(exp_card.x + 14.0, exp_card.y + 30.0, exp_tier_w, 26.0),
-            17.5,
-            700,
+            row(if compact { 23.0 } else { 28.0 }, 23.0),
+            16.5,
+            600,
             Theme::TEXT_PRIMARY,
-            TextAlign::Left,
-            true,
-            false,
         );
-        if exp_is_hires {
-            r.draw_hires_badge(
-                RectF::new(exp_card.right() - 84.0, exp_card.y + 34.0, 70.0, 18.0),
-                false,
-                Theme::TEXT_PRIMARY.with_alpha(0.84),
-            );
-        }
-        r.draw_mono_text(
+        draw_quality_line(
+            r,
             &exp_spec,
-            RectF::new(exp_card.x + 14.0, exp_card.y + 59.0, exp_card.w - 28.0, 18.0),
-            12.0,
+            row(if compact { 48.0 } else { 55.0 }, 19.0),
+            13.0,
             500,
             Theme::TEXT_SECONDARY,
-            TextAlign::Left,
-            true,
         );
 
         // Quick Tier Pills at bottom of Expected Card (Atmos only while it is stored, so it can be left).
@@ -4865,8 +4946,17 @@ impl VisualizerState {
         let auto_btn = RectF::new(frz_btn.x - 59.0, det_card.y + 7.0, 56.0, 24.0);
 
         let hdr_avail_w = inspector_detected_header_avail_w(det_card.w);
-        let status_hdr =
-            format_inspector_detected_header(snap.active_signal, snap.confidence_pct, hdr_avail_w);
+        let status_hdr = if snap.paused {
+            "估计已冻结".to_string()
+        } else if !snap.active_signal {
+            "暂无信号".to_string()
+        } else if hdr_avail_w >= 92.0 {
+            format!("频谱估计 · {}%", snap.confidence_pct)
+        } else if hdr_avail_w >= 65.0 {
+            format!("估计 · {}%", snap.confidence_pct)
+        } else {
+            "频谱估计".to_string()
+        };
         r.draw_text(
             &status_hdr,
             RectF::new(det_card.x + 14.0, det_card.y + 10.0, hdr_avail_w, 16.0),
@@ -4927,32 +5017,21 @@ impl VisualizerState {
                 .push(VizHitZone::control(br.inset(-1.5, -4.0), act));
         }
 
-        let det_is_hires = det_card.w >= 260.0
-            && (snap.tier_code == "hires_lossless"
-                || snap.verdict_title.contains("Hi-Res")
-                || snap.verdict_title.contains("高解析"));
-        let det_title_w = if det_is_hires {
-            (det_card.w - 116.0).max(80.0)
+        // Frequency roll-off can suggest a tier. It cannot certify losslessness or
+        // supply the source sample rate, especially with an unrelated loopback stream.
+        let det_title = if snap.active_signal || snap.paused {
+            snap.verdict_title.as_str()
         } else {
-            det_card.w - 28.0
+            "等待音频"
         };
-        r.draw_text(
-            &snap.verdict_title,
-            RectF::new(det_card.x + 14.0, det_card.y + 30.0, det_title_w, 26.0),
-            17.5,
-            700,
+        draw_quality_line(
+            r,
+            det_title,
+            RectF::new(det_card.x + 14.0, det_card.y + 30.0, det_card.w - 28.0, 23.0),
+            16.5,
+            600,
             Theme::TEXT_PRIMARY,
-            TextAlign::Left,
-            true,
-            false,
         );
-        if det_is_hires {
-            r.draw_hires_badge(
-                RectF::new(det_card.right() - 84.0, det_card.y + 34.0, 70.0, 18.0),
-                false,
-                Theme::TEXT_PRIMARY.with_alpha(0.84),
-            );
-        }
 
         let cut_str = if snap.cutoff_hz > 1000.0 {
             format!("{:.1} kHz", snap.cutoff_hz / 1000.0)
@@ -4961,24 +5040,19 @@ impl VisualizerState {
         };
         let det_spec = if snap.active_signal || snap.paused {
             format!(
-                "{cut_str} · {} · {}",
+                "截止 {cut_str} · {} · {}",
                 snap.detected_bit_grid, snap.estimated_bitrate
             )
         } else {
-            format!(
-                "{:.1} kHz / {}-bit",
-                snap.sample_rate as f32 / 1000.0,
-                snap.bit_depth
-            )
+            String::new()
         };
-        r.draw_mono_text(
+        draw_quality_line(
+            r,
             &det_spec,
-            RectF::new(det_card.x + 14.0, det_card.y + 59.0, det_card.w - 28.0, 18.0),
+            RectF::new(det_card.x + 14.0, det_card.y + 55.0, det_card.w - 28.0, 19.0),
             12.0,
             500,
             Theme::TEXT_SECONDARY,
-            TextAlign::Left,
-            true,
         );
 
         let det_foot = if snap.active_signal || snap.paused {
@@ -9844,6 +9918,76 @@ fn matrix_core_heat_color(t: f32) -> Color {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inspector_quality_distinguishes_decode_and_sink_even_when_the_rates_differ() {
+        let mut report = InspectorAudio {
+            decode: Some(inspector_format(176_400, Some(24), "ALAC")),
+            output: Some("WASAPI · 32-bit float / 48 kHz".into()),
+        };
+        let (header, main, detail) = report.live_lines().unwrap();
+        assert_eq!(header, "正在播放 · WASAPI");
+        assert_eq!(main, "解码  24-bit / 176.4 kHz · ALAC");
+        assert_eq!(detail, "输出  32-bit float / 48 kHz");
+        report.output = None;
+        assert_eq!(report.live_lines().unwrap().2, "输出  未报告");
+        report.decode = None;
+        report.output = Some("ASIO · 24-bit / 88.2 kHz".into());
+        let (_, main, detail) = report.live_lines().unwrap();
+        assert_eq!(main, "输出  24-bit / 88.2 kHz");
+        assert_eq!(detail, "解码  未报告");
+        report.output = Some("ASIO · 18-bit / 44.1 kHz".into());
+        assert_eq!(report.output_format(), Some(("ASIO", "18-bit / 44.1 kHz")));
+        for invalid in ["ASIO · 24-bit / 96–192 kHz", "WASAPI · 0-bit / 0 kHz", "未知 · 24-bit / 48 kHz"] {
+            report.output = Some(invalid.into());
+            assert!(report.live_lines().is_none());
+        }
+    }
+
+    #[test]
+    fn inspector_quality_does_not_promote_preferences_or_loopback_to_a_live_format() {
+        let snap = LiveVisualizerSnapshot {
+            active_signal: true,
+            cutoff_hz: 40_000.0,
+            sample_rate: 192_000,
+            bit_depth: 32,
+            ..Default::default()
+        };
+        let prefs = AudioPrefs::default();
+        let empty = InspectorAudio::default();
+        let (status, tier, detail) = empty.card_lines(true, "", None, None, &prefs, &snap);
+        assert_eq!(status, "未在播放");
+        assert!(tier.starts_with("偏好"));
+        assert_eq!(detail, "实际规格未报告");
+        let (_, tier, _) = empty.card_lines(true, "Playing", None, Some("最高 192 kHz"), &prefs, &snap);
+        assert_eq!(tier, "目录可选");
+        let mut stream = StreamAudioSpecs {
+            codec: "ALAC".into(),
+            codec_label: "ALAC (Apple Lossless)".into(),
+            sample_rate_hz: 44_100,
+            bit_depth: Some(16),
+            hires_catalog_trait: true,
+            bitrate_kbps: 818,
+            ..Default::default()
+        };
+        let lines = empty.card_lines(true, "Playing", Some(&stream), None, &prefs, &snap);
+        assert_eq!(lines.0, "预期规格 · 正在播放");
+        assert_eq!(lines.1, "无损");
+        assert_eq!(lines.2, "16-bit / 44.1 kHz · ALAC");
+        stream.available_variants.push(crate::audio_viz::HlsStreamVariant {
+            codec: "ALAC".into(),
+            sample_rate_hz: Some(44_100),
+            avg_bitrate_kbps: 818,
+            ..Default::default()
+        });
+        let live = InspectorAudio { decode: Some("96 kHz".into()), output: None };
+        let paused = live.card_lines(true, "Paused", Some(&stream), None, &prefs, &snap);
+        assert_eq!(paused.0, "HLS 预期 · 已暂停");
+        assert_eq!(paused.2, "16-bit / 44.1 kHz · ALAC · 818 kbps");
+        let playing = live.card_lines(true, "Playing", Some(&stream), None, &prefs, &snap);
+        assert_eq!(playing.1, "解码  96 kHz");
+        assert_eq!(playing.2, "输出  未报告");
+    }
 
     struct VizStyleFlagsGuard;
 

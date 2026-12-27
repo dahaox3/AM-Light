@@ -2104,7 +2104,8 @@ void SendAgentEvent(ammod::ipc::MessageType type, ammod::ipc::RuntimeState state
                     const std::wstring& detail = {},
                     const std::wstring& displayFormat = {},
                     std::uint64_t contextToken = 0, std::uint64_t eventEpoch = 0,
-                    std::uint32_t activeSampleRate = 0) {
+                    std::uint32_t activeSampleRate = 0,
+                    std::uint64_t playbackItem = 0, std::uint64_t playbackRevision = 0) {
     using namespace ammod::ipc;
     if (!g_ipcConnected.load()) return;
     auto message = NewMessage(type, Role::Agent);
@@ -2115,6 +2116,12 @@ void SendAgentEvent(ammod::ipc::MessageType type, ammod::ipc::RuntimeState state
     message.error = category;
     message.activeSampleRate = activeSampleRate;
     CopyText(message.endpointId, endpoint);
+    // Active reports identify the transport snapshot observed by this stream.
+    // A format without an unambiguous queue item is still an endpoint status.
+    if (state == RuntimeState::Active && playbackItem && playbackRevision) {
+        message.generation = playbackRevision;
+        CopyText(message.endpointName, L"pqi:" + std::to_wstring(playbackItem));
+    }
     CopyText(message.format, displayFormat.empty() ? FormatText(format) : displayFormat);
     CopyText(message.detail, detail);
     std::lock_guard lock(g_outboundMutex);
@@ -2156,6 +2163,20 @@ void AudioCoreRuntimeEventCallback(void*, const ammod::audio_v2::AudioCoreRuntim
                        ammod::ipc::ErrorCategory::None, {}, {}, snapshot.contextToken, snapshot.epoch);
         break;
     }
+    case ammod::audio_v2::AudioCoreRuntimeEvent::EndpointWaiting: {
+        SendAgentEvent(ammod::ipc::MessageType::StatusChanged,
+                       ammod::ipc::RuntimeState::Initializing, true, {}, nullptr, result,
+                       ammod::ipc::CategorizeAudioError(result), L"endpoint_busy_retry", {},
+                       snapshot.contextToken, snapshot.epoch);
+        break;
+    }
+    case ammod::audio_v2::AudioCoreRuntimeEvent::EndpointReleased: {
+        SendAgentEvent(ammod::ipc::MessageType::StatusChanged,
+                       ammod::ipc::RuntimeState::WaitingForStream, true, {}, nullptr, S_OK,
+                       ammod::ipc::ErrorCategory::None, L"endpoint_released", {},
+                       snapshot.contextToken, snapshot.epoch);
+        break;
+    }
     case ammod::audio_v2::AudioCoreRuntimeEvent::Active: {
         const auto& format = snapshot.outputFormat;
         const auto sourceBits = format.sourceValidBits == 0
@@ -2171,7 +2192,12 @@ void AudioCoreRuntimeEventCallback(void*, const ammod::audio_v2::AudioCoreRuntim
             std::to_wstring(format.channels) + L" validBits=" +
             std::to_wstring(format.validBits) + L" containerBits=" +
             std::to_wstring(format.containerBits) + L" sourceBits=" +
-            std::to_wstring(sourceBits) + L" encoding=signed-int interleaved=1}");
+            std::to_wstring(sourceBits) +
+            (format.encoding == ammod::audio_v2::PcmEncoding::IeeeFloat ?
+                L" encoding=float" : L" encoding=signed-int") +
+            (snapshot.asio ? L" backend=ASIO interleaved=0" : L" backend=WASAPI interleaved=1") +
+            L" periodFrames=" + std::to_wstring(snapshot.stats.sink.endpointPeriodFrames) +
+            L" outputLatencyFrames=" + std::to_wstring(snapshot.stats.sink.outputLatencyFrames) + L"}");
         Log(L"audio core v2 active qpc=" + std::to_wstring(CurrentQpc()));
         const auto& sourceFormat = snapshot.sourceFormat;
         const bool resampled = snapshot.resampled;
@@ -2186,8 +2212,11 @@ void AudioCoreRuntimeEventCallback(void*, const ammod::audio_v2::AudioCoreRuntim
                  << (static_cast<double>(pcm.sampleRate) / 1000.0) << L" kHz";
             return text.str();
         };
-        const auto displayFormat = converted
-            ? describe(sourceFormat) + L" -> " + describe(format) : describe(format);
+        auto sourceDescription = sourceFormat;
+        sourceDescription.validBits = ammod::audio_v2::EffectiveSourceValidBits(sourceFormat);
+        const auto displayFormat = (snapshot.asio ? L"ASIO / " : L"WASAPI / ") +
+            ((converted || sourceDescription.validBits != format.validBits)
+                ? describe(sourceDescription) + L" -> " + describe(format) : describe(format));
         Log(L"audio core v2 output " + displayFormat +
             L" resampled=" + std::to_wstring(resampled) +
             L" depthReduced=" + std::to_wstring(depthReduced) +
@@ -2197,11 +2226,14 @@ void AudioCoreRuntimeEventCallback(void*, const ammod::audio_v2::AudioCoreRuntim
                        ammod::ipc::RuntimeState::Active, true, snapshot.endpointId, nullptr, S_OK,
                        ammod::ipc::ErrorCategory::None,
                        (floatOutput || !sourceMappingExact) ? L"converted" : depthReduced ? (resampled ? L"resampled-requantized" : L"requantized") :
-                           (resampled ? L"resampled" : L"native"), displayFormat, snapshot.contextToken, snapshot.epoch, format.sampleRate);
+                           (resampled ? L"resampled" : L"native"), displayFormat, snapshot.contextToken, snapshot.epoch, format.sampleRate,
+                       snapshot.playbackItem, snapshot.playbackRevision);
         break;
     }
     case ammod::audio_v2::AudioCoreRuntimeEvent::Faulted: {
         const bool playbackRejected = ammod::audio::IsPlaybackRejection(result);
+        const bool releaseFailed = result == ammod::audio::kEndpointStopFailed ||
+            result == ammod::audio::kEndpointDisposeFailed;
         if (!playbackRejected) {
             // Runtime already retired this generation. Publication must never
             // acquire the P0 producer lock or disable a later audio generation.
@@ -2223,8 +2255,9 @@ void AudioCoreRuntimeEventCallback(void*, const ammod::audio_v2::AudioCoreRuntim
                 HResultText(result));
         }
         SendAgentEvent(ammod::ipc::MessageType::AttemptFailed,
-                       ammod::ipc::RuntimeState::WaitingForStream,
-                       true, {}, nullptr, result,
+                       releaseFailed ? ammod::ipc::RuntimeState::FailedOff
+                                     : ammod::ipc::RuntimeState::WaitingForStream,
+                       !releaseFailed, {}, nullptr, result,
                        ammod::ipc::CategorizeAudioError(result),
                        playbackRejected ? L"audio_core_v2_playback_rejected"
                                         : L"audio_core_v2_faulted", {}, snapshot.contextToken, snapshot.epoch);
@@ -3891,7 +3924,9 @@ DWORD WINAPI PipeClientLoop(void*) {
             g_audioCoreGate.SetUiEnabled(false);
             g_nativeP0Puller.DisableForUiOff();
             g_audioCoreRuntime.SetUiEnabled(false);
+            g_audioCoreRuntime.ResetTransportSession();
             auto hello = NewMessage(MessageType::Hello, Role::Agent);
+            CopyText(hello.detail, kAudioContract);
             hello.agentPid = GetCurrentProcessId();
             if (!WriteMessage(pipe, hello)) g_ipcConnected.store(false);
         }
@@ -3900,6 +3935,8 @@ DWORD WINAPI PipeClientLoop(void*) {
         // threads; drop anything older than the latest generation seen on this
         // connection.
         std::uint64_t lastStatusGeneration = 0;
+        bool negotiated = false;
+        bool routeRejected = false;
 
         Message incoming{};
         while (g_ipcConnected.load()) {
@@ -3913,9 +3950,13 @@ DWORD WINAPI PipeClientLoop(void*) {
                 if (GetLastError() == ERROR_TIMEOUT) continue;
                 break;
             }
-            if (incoming.type == MessageType::HelloAck && incoming.minor < 2) {
-                Log(L"broker lacks scoped audio-event support; connection retired");
+            if (!IsAudioBrokerMessage(incoming, negotiated)) {
+                Log(L"broker does not match the AM-Light audio contract");
                 break;
+            }
+            if (incoming.type == MessageType::HelloAck) {
+                negotiated = true;
+                continue;
             }
             if (incoming.type == MessageType::StatusChanged) {
                 if (incoming.generation < lastStatusGeneration) {
@@ -3927,6 +3968,32 @@ DWORD WINAPI PipeClientLoop(void*) {
                 lastStatusGeneration = incoming.generation;
                 AcceptBrokerEventContext(incoming);
                 const bool enabled = incoming.enabledIntent != 0;
+                if (!enabled) {
+                    routeRejected = false;
+                } else {
+                    if (routeRejected) continue;
+                    GUID selected{};
+                    const size_t length = wcsnlen_s(incoming.endpointId, kEndpointIdChars);
+                    HRESULT route = length < kEndpointIdChars
+                        ? ammod::audio_v2::PlaybackSink::ResolveRoute(
+                              std::wstring_view(incoming.endpointId, length), selected)
+                        : E_INVALIDARG;
+                    if (SUCCEEDED(route)) route = g_audioCoreRuntime.SetOutputDevice(selected);
+                    if (FAILED(route)) {
+                        // A missing or malformed ASIO selection is never an
+                        // instruction to fall through to the default WASAPI device.
+                        routeRejected = true;
+                        g_ipcEnabled.store(false, std::memory_order_release);
+                        g_audioCoreGate.SetUiEnabled(false);
+                        g_audioCoreRuntime.SetUiEnabled(false, false);
+                        SendAgentEvent(MessageType::AttemptFailed, RuntimeState::FailedOff,
+                                       false, {}, nullptr, route,
+                                       route == HRESULT_FROM_WIN32(ERROR_BUSY)
+                                           ? ErrorCategory::DeviceChanged : CategorizeAudioError(route),
+                                       L"output_route_rejected");
+                        continue;
+                    }
+                }
                 const auto hardwareBufferMs = incoming.hardwareBufferMs
                     ? incoming.hardwareBufferMs : 20u;
                 g_audioCoreRuntime.SetHardwareBufferMilliseconds(hardwareBufferMs);
@@ -3935,7 +4002,8 @@ DWORD WINAPI PipeClientLoop(void*) {
                 g_ipcEnabled.store(enabled, std::memory_order_release);
                 if (!enabled) g_nativeP0Puller.DisableForUiOff();
                 g_audioCoreGate.SetUiEnabled(enabled);
-                g_audioCoreRuntime.SetUiEnabled(enabled);
+                g_audioCoreRuntime.SetUiEnabled(enabled, true,
+                    !enabled && incoming.state == RuntimeState::DisablePending);
                 Log(L"broker status received enabled=" +
                     std::to_wstring(incoming.enabledIntent) + L" state=" +
                     std::to_wstring(static_cast<unsigned>(incoming.state)) +

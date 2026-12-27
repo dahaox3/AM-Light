@@ -94,7 +94,21 @@ pub struct PostUpdateSummary {
 pub const BUILD_CHANNEL: &str = env!("AM_LIGHT_BUILD_CHANNEL");
 pub const BUILD_TIME: &str = env!("AM_LIGHT_BUILD_TIME");
 
+/// Local builds are kept separate from upstream's rolling installer. A manual
+/// check is still available, and the user's normal update settings are unchanged.
+pub fn is_apple_rust_channel(channel: &str) -> bool {
+    channel.trim().eq_ignore_ascii_case("apple-rust")
+}
+
 pub fn format_display_version(pkg_version: &str, build_channel: &str, build_time: &str) -> String {
+    if is_apple_rust_channel(build_channel) {
+        let revision = build_time.trim();
+        return if revision.is_empty() {
+            "Apple Rust".into()
+        } else {
+            format!("Apple Rust · {revision}")
+        };
+    }
     let ver = normalize_version(pkg_version);
     if build_channel.trim().eq_ignore_ascii_case("dev") {
         let ts = build_time.trim();
@@ -1481,6 +1495,9 @@ pub fn build_silent_update_args(
 /// instance: the installer closes a running AM Light.
 /// Returns `true` if a staged newer installer was spawned in silent-update mode (caller should exit immediately).
 pub fn try_launch_pending_silent_update_on_startup(current_version: &str) -> bool {
+    if is_apple_rust_channel(BUILD_CHANNEL) {
+        return false;
+    }
     if std::env::args().skip(1).any(|a| {
         a.eq_ignore_ascii_case("--no-auto-update") || a.eq_ignore_ascii_case("--skip-auto-update")
     }) {
@@ -2431,6 +2448,9 @@ mod tests {
 
     #[test]
     fn format_display_version_handles_release_and_dev_timestamp() {
+        assert_eq!(format_display_version("0.4.1", "apple-rust", "5ff123a"), "Apple Rust · 5ff123a");
+        assert_eq!(format_display_version("0.4.1", "apple-rust", ""), "Apple Rust");
+        assert!(!is_apple_rust_channel("release"));
         assert_eq!(format_display_version("0.4.1", "release", ""), "v0.4.1");
         assert_eq!(format_display_version("v0.4.1", "", "2026-12-22 22:30"), "v0.4.1");
         assert_eq!(format_display_version("0.4.1", "dev", ""), "v0.4.1-dev");

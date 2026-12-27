@@ -1094,9 +1094,16 @@ impl AppUi {
                     }
                 };
                 if self.settings.playback_backend == PlaybackBackend::AppleMusicNative
-                    && self.settings.am_exclusive_enabled
+                    && (self.settings.am_exclusive_enabled
+                        || self.exclusive_release_failed()
+                        || self.am_exclusive_status.phase == crate::am_exclusive::ExclusiveRuntimePhase::DisablePending)
                 {
-                    format!("{} · {dev}", i18n::translate_ui_text("独占输出"))
+                    if self.am_exclusive_status.phase == crate::am_exclusive::ExclusiveRuntimePhase::Active
+                        && !self.am_exclusive_status.external_broker {
+                        self.exclusive_device_label()
+                    } else {
+                        self.am_exclusive_status_summary().0
+                    }
                 } else if self.is_local_bitperfect_ui_eligible()
                     && self.settings.local_bitperfect_enabled
                 {

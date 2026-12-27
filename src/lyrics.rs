@@ -5490,16 +5490,33 @@ pub fn save_manual_lyrics(
 /// Imported lyrics for the track, looked up by ID and then by title and artist because an import
 /// can happen before the track ID is known. Blocking file access: call it off the UI thread.
 fn load_manual_lyrics(adam_id: Option<&str>, title: &str, artist: &str) -> Option<ParsedLyrics> {
+    let key = make_lyrics_cache_key(adam_id, title, artist);
+    let meta = make_lyrics_cache_key(None, title, artist);
+    load_bound_manual_lyrics(&key, Some(&meta))
+}
+
+/// In the native edition the second key must be an alias from the current
+/// library descriptor. Never search for another edition by title or artist.
+pub(crate) fn load_bound_manual_lyrics(key: &str, alias: Option<&str>) -> Option<ParsedLyrics> {
     let dir = crate::paths::manual_lyrics_dir()?;
     let forgotten = FORGOTTEN_MANUAL_LYRICS.lock().ok()?;
-    [
-        make_lyrics_cache_key(adam_id, title, artist),
-        make_lyrics_cache_key(None, title, artist),
-    ]
-    .iter()
-    .filter(|k| !forgotten.contains(*k))
-    .find_map(|k| read_manual_lyrics_entry(&dir, k))
-    .map(|e| e.lyrics)
+    std::iter::once(key).chain(alias)
+        .filter(|k| !forgotten.contains(*k))
+        .find_map(|k| read_manual_lyrics_entry(&dir, k))
+        .map(|e| e.lyrics)
+}
+
+pub(crate) fn apple_lyrics_alias_key(id: Option<&str>) -> Option<String> {
+    #[cfg(target_os = "windows")]
+    {
+        let alias = crate::am_agent::active_lyrics_id_alias(id?.trim())?;
+        Some(make_lyrics_cache_key(Some(&alias), "", ""))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = id;
+        None
+    }
 }
 
 /// Gives up the imported lyrics of a track so the automatic sources apply again.
@@ -5507,10 +5524,18 @@ pub fn forget_manual_lyrics(adam_id: Option<&str>, title: &str, artist: &str) {
     let Some(dir) = crate::paths::manual_lyrics_dir() else {
         return;
     };
-    let keys = [
+    let mut keys = vec![
         make_lyrics_cache_key(adam_id, title, artist),
         make_lyrics_cache_key(None, title, artist),
     ];
+    keys.extend(apple_lyrics_alias_key(adam_id));
+    if let Ok(mut cache) = LYRICS_CACHE.lock() {
+        for key in &keys {
+            if cache.entries.get(key).is_some_and(|e| e.imported) {
+                cache.entries.remove(key);
+            }
+        }
+    }
     if let Ok(mut forgotten) = FORGOTTEN_MANUAL_LYRICS.lock() {
         forgotten.extend(keys.iter().cloned());
     }
@@ -5570,8 +5595,14 @@ pub fn is_non_music_bili_audio(title: &str, album: &str) -> bool {
 
 const LYRICS_CACHE_CAP: usize = 48;
 
+struct CachedLyricsEntry {
+    value: Option<ParsedLyrics>,
+    stamp: u64,
+    imported: bool,
+}
+
 struct LyricsLruCache {
-    entries: HashMap<String, (Option<ParsedLyrics>, u64)>,
+    entries: HashMap<String, CachedLyricsEntry>,
     clock: u64,
 }
 
@@ -5586,30 +5617,38 @@ impl LyricsLruCache {
     fn get(&mut self, key: &str) -> Option<Option<ParsedLyrics>> {
         let entry = self.entries.get_mut(key)?;
         self.clock = self.clock.wrapping_add(1);
-        entry.1 = self.clock;
-        Some(entry.0.clone())
+        entry.stamp = self.clock;
+        Some(entry.value.clone())
     }
 
     fn insert(&mut self, key: String, val: Option<ParsedLyrics>) {
+        self.insert_with_origin(key, val, false);
+    }
+
+    fn insert_with_origin(&mut self, key: String, val: Option<ParsedLyrics>, imported: bool) {
         self.clock = self.clock.wrapping_add(1);
-        let stamp = self.clock;
+        let entry = CachedLyricsEntry { value: val, stamp: self.clock, imported };
         if let Some(existing) = self.entries.get_mut(&key) {
-            existing.0 = val;
-            existing.1 = stamp;
+            // A late network response must not undo an explicit import.
+            // Rematching evicts the import first.
+            if existing.imported && !imported {
+                return;
+            }
+            *existing = entry;
             return;
         }
         while self.entries.len() >= LYRICS_CACHE_CAP {
             let Some(evict_k) = self
                 .entries
                 .iter()
-                .min_by_key(|(_, (_, ts))| *ts)
+                .min_by_key(|(_, entry)| entry.stamp)
                 .map(|(k, _)| k.clone())
             else {
                 break;
             };
             self.entries.remove(&evict_k);
         }
-        self.entries.insert(key, (val, stamp));
+        self.entries.insert(key, entry);
     }
 
     fn len(&self) -> usize {
@@ -5653,8 +5692,22 @@ pub fn cache_manual_lyrics(key: &str, parsed: ParsedLyrics) {
     if let Ok(mut g) = LYRICS_CACHE.lock() {
         let scoped = format!("{key}#src:");
         g.entries.retain(|k, _| !k.starts_with(&scoped));
-        g.insert(key.to_string(), Some(parsed));
+        g.insert_with_origin(key.to_string(), Some(parsed), true);
     }
+}
+
+pub(crate) fn cached_imported_lyrics(key: &str) -> Option<ParsedLyrics> {
+    let mut cache = LYRICS_CACHE.lock().ok()?;
+    if !cache.entries.get(key)?.imported {
+        return None;
+    }
+    cache.get(key).flatten()
+}
+
+pub(crate) fn is_cached_import(key: &str) -> bool {
+    LYRICS_CACHE.lock().is_ok_and(|cache| {
+        cache.entries.get(key).is_some_and(|entry| entry.imported)
+    })
 }
 
 pub fn get_cached_lyrics(key: &str) -> Option<Option<ParsedLyrics>> {
@@ -5669,13 +5722,13 @@ pub fn lyrics_cache_len() -> usize {
 /// so real-time filesystem watcher edits take effect immediately on reload.
 pub fn invalidate_local_lyrics_cache() {
     if let Ok(mut g) = LYRICS_CACHE.lock() {
-        g.entries.retain(|k, (val, _)| {
+        g.entries.retain(|k, entry| {
             let is_local_key = k.starts_with("id:local:")
                 || k.starts_with("id:webdav:")
                 || k.starts_with("id:subsonic:")
                 || k.starts_with("meta:")
                 || k.starts_with("manual:");
-            let is_local_src = val.as_ref().is_some_and(|p| {
+            let is_local_src = entry.value.as_ref().is_some_and(|p| {
                 p.source_name.contains("本地")
                     || p.source_name.contains("内嵌")
                     || p.source_name.contains("词库")
@@ -11928,6 +11981,28 @@ mod tests {
 #[cfg(test)]
 mod manual_lyrics_tests {
     use super::*;
+
+    #[test]
+    fn apple_edition_saved_import_requires_the_exact_id_or_verified_alias() {
+        let _guard = crate::paths::ScopedTestDataDir::temp_unique("apple_edition_manual");
+        let mine = parse_any_lyrics_file("[00:01.00]mine").unwrap();
+        let first = "id:i.fixtureA";
+        let known = "id:9937613288";
+        save_manual_lyrics(first, &mine, None);
+        save_manual_lyrics("meta:song|artist", &mine, None);
+        assert!(load_bound_manual_lyrics(first, None).is_some());
+        assert!(load_bound_manual_lyrics(known, None).is_none());
+        assert!(load_bound_manual_lyrics(known, Some("id:i.fixtureB")).is_none());
+        assert!(load_bound_manual_lyrics(known, Some(first)).is_some());
+        // Auto on other backends still supports imports made before acquiring an ID.
+        assert!(load_manual_lyrics(Some("9937613288"), "Song", "Artist").is_some());
+        cache_manual_lyrics(first, mine);
+        put_cache_bounded(first, None);
+        assert!(cached_imported_lyrics(first).is_some());
+        forget_manual_lyrics(Some("i.fixtureA"), "Song", "Artist");
+        assert!(cached_imported_lyrics(first).is_none());
+        assert!(load_bound_manual_lyrics(known, Some(first)).is_none());
+    }
 
     async fn fetch(pref: LyricsSourcePref, id: &str) -> Option<ParsedLyrics> {
         fetch_lyrics_with_pref_ex(

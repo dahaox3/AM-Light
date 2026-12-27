@@ -2014,7 +2014,9 @@ pub(in crate::app_ui) fn ui_action_label(act: &UiAction) -> &'static str {
         UiAction::SelectOutputDevice(_) | UiAction::SelectFollowSystemDefaultOutput => {
             "SelectOutputDevice"
         }
-        UiAction::ToggleOutputDevicePopover | UiAction::CloseOutputDevicePopover => {
+        UiAction::SelectAmExclusiveEndpoint(_) => "SelectAmExclusiveEndpoint",
+        UiAction::ToggleOutputDevicePopover | UiAction::ToggleAmExclusiveEndpointPopover
+            | UiAction::CloseOutputDevicePopover => {
             "OutputDevicePopover"
         }
         UiAction::ToggleSidebarFooterPopover | UiAction::CloseSidebarFooterPopover => {

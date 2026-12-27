@@ -2,7 +2,7 @@
 
 AM Light is licensed under the **MIT License** (see [LICENSE](LICENSE)).
 
-The following permissive open-source projects and assets are acknowledged for design/endpoint reference, inspiration, bundled font distribution, or optional Windows native audio-hook integration. Core AM Light backends and UI are written natively in Rust, alongside two small Windows C/C++ native helper DLLs (`c_proxy/amp_proxy.dll` for COM marshaling and `c_proxy/am_exclusive_hook.dll` derived from AMExclusive for optional Apple Music Native WASAPI Exclusive output).
+The following permissive open-source projects and assets are acknowledged for design/endpoint reference, inspiration, bundled font distribution, or optional Windows native audio-hook integration. Core AM Light backends and UI are written natively in Rust, alongside two small Windows C/C++ native helper DLLs (`c_proxy/amp_proxy.dll` for COM marshaling and the embedded AMExclusive-derived Windows audio helper for Apple Music Native WASAPI Exclusive and optional ASIO output).
 
 ---
 
@@ -114,8 +114,9 @@ SOFTWARE.
 ## 5. AMExclusive
 
 - **Repository**: <https://github.com/AntiOblivionis/AMExclusive>
+- **ASIO reference**: [AMExclusive audio_v2](https://github.com/dahaox3/AMExclusive/tree/e8df16bdd04dc97491526de3759915834b86d959/mod/src/audio_v2). The Rust implementation adapts the driver ABI and output behavior under the MIT license. See [the ASIO notice](c_proxy/am_exclusive/rust_audio/NOTICE) or `NOTICE-ASIO.txt` in the portable package. No separate AMExclusive controller, manufacturer driver or ASIO SDK is included.
 - **License**: MIT License
-- **Usage**: Provides the WASAPI Exclusive output (SRC bypass), bit-perfect PCM tap, optional compatible format conversion, and lossless quality-lock audio hook embedded in AM Light's Apple Music Native backend (`c_proxy/am_exclusive/`, `c_proxy/am_exclusive_hook.dll`, and the protocol-compatible Rust broker in `src/am_exclusive.rs`).
+- **Usage**: Provides the upstream Windows audio helper for Apple Music Native, including PCM delivery, optional format conversion and WASAPI Exclusive output. The x64 MSVC build compiles `c_proxy/am_exclusive/` with `c_proxy/am_exclusive/rust_audio/` in Cargo's `OUT_DIR` and embeds that DLL alongside the Rust broker in `src/am_exclusive.rs`. The checked-in `c_proxy/am_exclusive_hook.dll` remains the legacy fallback for other supported targets.
 
 ```text
 MIT License

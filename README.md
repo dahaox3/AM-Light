@@ -4,6 +4,8 @@
 
 # AM Light
 
+**Apple Rust 开发分支** · [改动、构建和使用说明](docs/apple-rust.md) · 本页的 Release 按钮指向上游发行版。
+
 基于 Rust、Direct2D 与 DirectComposition 的 Windows 多后端桌面音乐播放器。
 
 <p>
@@ -65,7 +67,7 @@
   </tr>
 </table>
 
-## v0.4.1 更新要点
+## 上游 v0.4.1 历史更新要点
 
 历史版本的完整更新记录见 [GitHub Releases](https://github.com/N20xDuli/AM-Light/releases)。
 
@@ -89,7 +91,7 @@
 
 | 播放后端 | 播放链路 | 主要能力 |
 | :--- | :--- | :--- |
-| **Apple Music 原生** | Microsoft Store 版 `AMPLibraryAgent` | Hi-Res 无损与 ALAC、内置 WASAPI 独占输出（绕过 SRC）、DRM 一键修复、个人资料库同步 |
+| **Apple Music 原生** | Microsoft Store 版 `AMPLibraryAgent` | Hi-Res 无损与 ALAC、内置 WASAPI 独占输出、可选 ASIO（x64 MSVC）、DRM 一键修复、个人资料库同步 |
 | **Apple Music 网页版（不推荐）** | Edge 静默后台引擎 + MusicKit JS | 音质上限 AAC 256 kbps 且依赖本机 Edge 进程，优先使用 Apple Music 原生后端 |
 | **网易云音乐** | MediaFoundation + WASAPI | 扫码与 Cookie 登录、每日推荐、听歌记录、心动模式、一起听、YRC 逐字歌词、歌曲评论 |
 | **QQ 音乐** | MediaFoundation + WASAPI | QQ 与微信扫码登录、Cookie 登录、每日 30 首、排行榜、最近播放、Hi-Res 无损、歌曲评论 |

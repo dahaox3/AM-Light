@@ -405,6 +405,7 @@ impl AppUi {
             devices: Vec::new(),
             binaural: BinauralStatus::default(),
             am_exclusive_status: crate::am_exclusive::status_snapshot(),
+            exclusive_picker: Default::default(),
             last_am_exclusive_rev: crate::am_exclusive::state_rev(),
             shuffle_on: false,
             repeat_on: false,
@@ -1213,11 +1214,15 @@ impl AppUi {
 
     pub fn sync_am_exclusive_config(&mut self) {
         let is_am_native = self.is_am_exclusive_ui_eligible();
-        crate::am_exclusive::sync_config(
+        if is_am_native && !self.settings.am_exclusive_endpoint.is_empty() {
+            self.exclusive_picker.ensure_drivers();
+        }
+        crate::am_exclusive::sync_output_config(
             self.settings.am_exclusive_enabled,
             is_am_native,
             self.settings.am_exclusive_hardware_buffer_ms,
             self.settings.am_exclusive_allow_resampling,
+            &self.settings.am_exclusive_endpoint,
         );
         self.am_exclusive_status = crate::am_exclusive::status_snapshot();
         self.last_am_exclusive_rev = crate::am_exclusive::state_rev();
@@ -1226,25 +1231,34 @@ impl AppUi {
     pub fn am_exclusive_status_summary(&self) -> (String, Color) {
         use crate::am_exclusive::ExclusiveRuntimePhase;
         let st = &self.am_exclusive_status;
-        if !self.settings.am_exclusive_enabled {
-            return (
-                "绕过 Windows 混音器直出音频硬件".to_string(),
-                Theme::text_muted(),
-            );
+        if self.exclusive_release_failed() {
+            let msg = if st.last_error_text.trim().is_empty() {
+                crate::am_exclusive::localize_error_category(st.last_error_code, st.last_hresult)
+            } else {
+                st.last_error_text.clone()
+            };
+            return (msg, Theme::accent());
+        }
+        if st.external_broker && st.phase != ExclusiveRuntimePhase::DisablePending {
+            return ("请先关闭其他程序的独占输出".into(), Theme::signal_amber());
+        }
+        if !self.settings.am_exclusive_enabled
+            && !matches!(st.phase, ExclusiveRuntimePhase::FailedOff | ExclusiveRuntimePhase::DisablePending)
+        {
+            return (Self::EXCLUSIVE_VOLUME_NOTE.to_string(), Theme::text_secondary());
         }
         match st.phase {
             ExclusiveRuntimePhase::Active => {
                 let fmt = st.format_text.trim();
-                let txt = if fmt.is_empty() {
-                    if st.external_broker {
-                        "独占输出中（AMExclusive）".to_string()
-                    } else {
-                        "独占输出中".to_string()
-                    }
-                } else if st.mode_detail.eq_ignore_ascii_case("compatible") {
-                    format!("独占输出中 · {fmt}（已转换）")
-                } else {
-                    format!("独占输出中 · {fmt}")
+                let converted = matches!(
+                    st.mode_detail.trim().to_ascii_lowercase().as_str(),
+                    "compatible" | "converted" | "resampled" | "requantized" | "resampled-requantized"
+                );
+                let txt = match (fmt.is_empty(), converted) {
+                    (true, false) => "独占输出中".to_string(),
+                    (true, true) => "独占输出中（已转换）".to_string(),
+                    (false, true) => format!("独占输出中 · {fmt}（已转换）"),
+                    (false, false) => format!("独占输出中 · {fmt}"),
                 };
                 (txt, Theme::signal_green())
             }
@@ -1252,7 +1266,7 @@ impl AppUi {
                 let msg = if !st.last_error_text.trim().is_empty() {
                     st.last_error_text.clone()
                 } else {
-                    "独占输出失败，已使用共享模式".to_string()
+                    "未能启动独占输出".to_string()
                 };
                 (msg, Theme::accent())
             }
@@ -1577,6 +1591,9 @@ impl AppUi {
     }
 
     pub(in crate::app_ui) fn trigger_update_check_async(&mut self, manual: bool) {
+        if !manual && updater::is_apple_rust_channel(updater::BUILD_CHANNEL) {
+            return;
+        }
         if self.update_checking || self.wake_hwnd == 0 {
             return;
         }
@@ -3760,6 +3777,7 @@ impl AppUi {
                 self.settings.reduce_transparency.hash(&mut ch);
                 self.settings.window_corner_radius.to_bits().hash(&mut ch);
                 self.settings.am_exclusive_enabled.hash(&mut ch);
+                self.settings.am_exclusive_endpoint.hash(&mut ch);
                 self.settings.am_exclusive_hardware_buffer_ms.hash(&mut ch);
                 self.settings.am_exclusive_allow_resampling.hash(&mut ch);
                 self.settings.local_bitperfect_enabled.hash(&mut ch);
@@ -3773,6 +3791,9 @@ impl AppUi {
                 self.global_hotkey_fallback_active.hash(&mut ch);
                 std::mem::discriminant(&self.am_exclusive_status.phase).hash(&mut ch);
                 self.am_exclusive_status.format_text.hash(&mut ch);
+                self.am_exclusive_status.mode_detail.hash(&mut ch);
+                self.am_exclusive_status.external_broker.hash(&mut ch);
+                self.am_exclusive_status.last_error_text.hash(&mut ch);
                 self.am_exclusive_status.last_error_code.hash(&mut ch);
                 std::mem::discriminant(&self.settings.close_window_action).hash(&mut ch);
                 self.am_native_guide_expanded.hash(&mut ch);

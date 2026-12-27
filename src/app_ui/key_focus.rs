@@ -1089,6 +1089,9 @@ impl AppUi {
         shift: bool,
         is_repeat: bool,
     ) -> bool {
+        if !ctrl && !alt && self.output_device_popover_visible_in_main() && self.exclusive_device_key(vk, shift) {
+            return true;
+        }
         if matches!(vk, VK_RETURN | VK_SPACE) {
             // They act when their character arrives, in `activate_key_focus`.
             self.key_focus.held = is_repeat;

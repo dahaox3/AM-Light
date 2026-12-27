@@ -1671,8 +1671,9 @@ pub struct LyricsViewState {
     /// Unified lyrics-page audio quality badge configuration (normal + narrow modes).
     pub audio_quality_badge_cfg: crate::d2d_renderer::AudioQualityBadgeConfig,
     pub source_pref: LyricsSourcePref,
-    /// Use the actual Apple catalog ID until the listener explicitly cycles sources.
-    pub follow_apple_source: bool,
+    /// None follows the playing Apple edition, with per-song imports taking precedence.
+    /// Keep explicit choices here independent of the other backends.
+    pub(crate) apple_source_pref: Option<LyricsSourcePref>,
     pub sync_offset_sec: f64,
     /// Non-zero offsets the user set, by track key, oldest first.
     pub remembered_offsets: Vec<(String, f64)>,
@@ -1833,7 +1834,7 @@ impl Default for LyricsViewState {
             auto_emphasis_fx: LyricsEmphasisEffectConfig::glow_only(),
             audio_quality_badge_cfg: crate::d2d_renderer::AudioQualityBadgeConfig::default(),
             source_pref: LyricsSourcePref::Auto,
-            follow_apple_source: true,
+            apple_source_pref: None,
             sync_offset_sec: 0.0,
             remembered_offsets: Vec::new(),
             synced_playhead_sec: 0.0,
@@ -4125,9 +4126,11 @@ impl LyricsViewState {
             let stepped = self.last_track_key == next && self.end_latched_playhead.is_none();
             self.custom_stage_track_key = next;
             new_song && !stepped
-        } else if id.is_none() && meta_changed {
-            // Metadata arrived before a new key. The previous song's saved offset is invalid.
-            self.sync_offset_sec = 0.0;
+        } else if meta_changed {
+            // A library ID can resolve before the new title arrives. Recheck the live ID's
+            // own offset once the title distinguishes a song change from an in-place upgrade.
+            // Without a live ID the visible key can still belong to the previous song.
+            self.sync_offset_sec = id.and_then(|_| self.remembered_offset(prev)).unwrap_or(0.0);
             true
         } else {
             false
@@ -7952,6 +7955,25 @@ mod custom_stage_tests {
         assert_eq!(frame(&mut view, &state, ""), 0.0);
         assert_eq!(view.end_latched_playhead, None);
         assert_eq!(view.sync_offset_sec, 0.0);
+    }
+
+    #[test]
+    fn late_title_distinguishes_a_song_change_from_a_library_id_upgrade() {
+        let mut view = LyricsViewState::default();
+        let mut state = sample();
+        state.adam_id = Some("i.library".into());
+        view.set_offset_for_track("id:i.library", 0.7);
+        assert_eq!(frame(&mut view, &state, "id:i.library"), 0.7);
+        state.adam_id = Some("2".into());
+        assert_eq!(frame(&mut view, &state, "id:2"), 0.7);
+        view.end_latched_playhead = Some(180.0);
+        state.title = "Second".into();
+        assert_eq!(frame(&mut view, &state, "id:2"), 0.0);
+        assert_eq!(view.end_latched_playhead, None);
+        assert_eq!(view.remembered_offset("id:i.library"), Some(0.7));
+        view.set_offset_for_track("id:2", 0.3);
+        state.title = "Second (Remaster)".into();
+        assert_eq!(frame(&mut view, &state, "id:2"), 0.3);
     }
 
     #[test]

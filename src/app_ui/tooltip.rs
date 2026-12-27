@@ -208,7 +208,6 @@ impl AppUi {
             || self.show_settings_overlay
             || self.context_menu.is_some()
             || self.show_more_popover
-            || self.show_volume_popover
             || self.show_output_device_popover
             || self.show_sidebar_footer_popover
             || (self.bili_video_stage.open && self.bili_video_stage.active_popover.is_some())
@@ -225,12 +224,23 @@ impl AppUi {
             keys,
             cut: false,
         };
+        let caution = !self.bili_video_stage.open && self.exclusive_volume_caution();
+        let volume_tip = (Self::EXCLUSIVE_VOLUME_NOTE, "");
+        if self.show_volume_popover {
+            // Anchor above the open slider so the note never covers its thumb.
+            return (caution && self.volume_popover_rect.w > 0.0
+                && (self.volume_popover_rect.contains(x, y) || self.volume_popover_anchor.contains(x, y)))
+                .then(|| button(self.volume_popover_rect, volume_tip));
+        }
         if self.show_lyrics_overlay && !self.bili_video_stage.open {
             if !self.lyrics_open_spring.is_settled_norm() || self.has_blocking_modal_above_lyrics() {
                 return None;
             }
             let zones = &self.lyrics_view.hit_zones;
             let zone = zones.iter().rev().find(|z| z.rect.contains(x, y))?;
+            if caution && matches!(zone.action, LyricsHitAction::ScrubVolumeBar(_)) {
+                return Some(button(zone.rect, volume_tip));
+            }
             return self
                 .tip_for_lyrics(&zone.action)
                 .filter(|_| small(zone.rect))
@@ -240,6 +250,15 @@ impl AppUi {
             return None;
         }
         let hit = self.hit_regions.iter().rev().find(|h| h.rect.contains(x, y))?;
+        if caution {
+            match &hit.action {
+                UiAction::ScrubPopoverVolume(_) => return Some(button(hit.rect, volume_tip)),
+                UiAction::ToggleBiliMute => {
+                    return Some(button(hit.rect, (Self::EXCLUSIVE_VOLUME_NOTE, self.tip_mute().0)));
+                }
+                _ => {}
+            }
+        }
         if small(hit.rect) {
             if let Some(tip) = self.tip_for_action(&hit.action) {
                 return Some(button(hit.rect, tip));
@@ -551,6 +570,37 @@ mod tests {
                 assert!(b.bottom() <= anchor.y || b.y >= pointer_y + POINTER_H, "{b:?} {anchor:?}");
             }
         }
+    }
+
+    #[test]
+    fn exclusive_volume_tip_follows_slider_and_never_changes_the_volume() {
+        let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("exclusive_volume_tip");
+        let mut ui = AppUi::new(0);
+        ui.route_trans = 1.0;
+        ui.is_window_focused = true;
+        ui.show_settings_overlay = false;
+        ui.settings.playback_backend = PlaybackBackend::AppleMusicNative;
+        ui.settings.am_exclusive_enabled = false;
+        ui.am_exclusive_status = Default::default();
+        let before = ui.settings.playback_volume;
+        let slider = RectF::new(100.0, 240.0, 112.0, 32.0);
+        ui.hit_regions = vec![HitRegion { rect: slider, action: UiAction::ScrubPopoverVolume(slider) }];
+        ui.mouse_pos = (110.0, 250.0);
+        assert!(ui.tooltip_spot().is_none());
+        ui.settings.am_exclusive_enabled = true;
+        assert_eq!(ui.tooltip_spot().unwrap().label.as_ref(), AppUi::EXCLUSIVE_VOLUME_NOTE);
+
+        ui.show_volume_popover = true;
+        ui.volume_popover_rect = RectF::new(96.0, 100.0, 38.0, 132.0);
+        ui.mouse_pos = (110.0, 150.0);
+        assert_eq!(ui.tooltip_spot().unwrap().rect, ui.volume_popover_rect);
+        ui.mouse_pos = (240.0, 150.0);
+        assert!(ui.tooltip_spot().is_none());
+        ui.show_volume_popover = false;
+        ui.playing_backend = Some(PlaybackBackend::Local);
+        ui.mouse_pos = (110.0, 250.0);
+        assert!(ui.tooltip_spot().is_none());
+        assert_eq!(ui.settings.playback_volume, before);
     }
 
     #[test]

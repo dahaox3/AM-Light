@@ -30,6 +30,20 @@ double BesselI0(double value) noexcept {
 
 } // namespace
 
+// Called only after the previous endpoint joined all callbacks. Keep FIR,
+// dither, and staged samples intact if the driver changed its period on Play.
+HRESULT ResampledPcmSource::ReservePeriod(std::uint32_t frames) noexcept {
+    if (!source_ || !frames || frames > kMaximumOutputFrames) return E_INVALIDARG;
+    if (frames <= maxOutputFrames_) return S_OK;
+    try {
+        staged_.resize(static_cast<std::size_t>(frames) * kSupportedChannels);
+    } catch (...) {
+        return E_OUTOFMEMORY;
+    }
+    maxOutputFrames_ = frames;
+    return S_OK;
+}
+
 HRESULT ResampledPcmSource::Configure(QueuedPcmSource& source,
                                      const PcmFormat& input,
                                      const PcmFormat& output,
@@ -142,9 +156,7 @@ bool ResampledPcmSource::CanProvide(std::uint32_t capacityFrames) const noexcept
 
 std::size_t ResampledPcmSource::AvailableFrames() const noexcept {
     if (!source_) return 0;
-    const auto pending = PendingSourceFrames();
-    const auto queued = source_->AvailableFrames();
-    const auto total = queued > SIZE_MAX - pending ? SIZE_MAX : queued + pending;
+    const auto total = source_->PendingSourceFrames();
     // Divide first to make the diagnostic safe even for very long streams.
     return (total / input_.sampleRate) * output_.sampleRate +
         (total % input_.sampleRate) * output_.sampleRate / input_.sampleRate;
@@ -296,6 +308,7 @@ HRESULT ResampledPcmSource::Fill(std::int32_t* destination, std::uint32_t capaci
     }
     endOfStream = outputEnded_ && stagedFrames_ == 0;
     UpdatePending();
+    source_->CommitDelivery(PendingSourceFrames());
     return S_OK;
 }
 

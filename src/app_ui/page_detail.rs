@@ -376,6 +376,9 @@ impl AppUi {
                     .set_immersive_viewport(win_rect, self.immersive_viz_hud_alpha);
             }
             self.viz_state.apple_music_source = self.effective_playing_backend().is_apple_music();
+            self.viz_state.set_inspector_agent_track(
+                (self.effective_playing_backend() == PlaybackBackend::AppleMusicNative).then_some(&self.smtc),
+            );
             self.viz_state.draw(
                 r,
                 viz_area,

@@ -2257,14 +2257,16 @@ impl AppUi {
         if on_screen(y, h, view_h) {
             let mut next = row_cursor(cx, Self::draw_settings_card(r, cx, y, cw, "", h), cw);
             let device_row = next(ROW_H);
-            self.output_device_popover_anchor = device_row;
+            if !self.exclusive_picker.exclusive {
+                self.output_device_popover_anchor = device_row;
+            }
             let device = self.output_device_row_display_value();
             self.draw_ipad_value_row(
                 r,
                 device_row,
                 "音频输出设备",
                 &device,
-                Some(if self.show_output_device_popover {
+                Some(if self.show_output_device_popover && !self.exclusive_picker.exclusive {
                     SfIcon::ChevronDown
                 } else {
                     SfIcon::ChevronRight
@@ -2335,6 +2337,7 @@ impl AppUi {
         view_h: f32,
     ) -> f32 {
         let exclusive = self.settings.am_exclusive_enabled;
+        let wasapi = self.settings.am_exclusive_endpoint.is_empty();
         let connected = self.agent_status.connected;
         let atmos = self.audio_prefs.dolby_atmos_setting;
         // Never reliable, so it is only offered while a value other than 自动 is stored.
@@ -2342,8 +2345,9 @@ impl AppUi {
         let h = 54.0
             + 54.0
             + if connected { DEP_H } else { 0.0 }
-            + NOTE_H
-            + if exclusive { NOTE_H + DEP_H } else { 0.0 }
+            + NOTE_H * 2.0
+            + if exclusive { NOTE_H } else { 0.0 }
+            + if exclusive && wasapi { DEP_H } else { 0.0 }
             + ROW_H * 2.0
             + if show_atmos { 54.0 } else { 0.0 };
         let header = "Apple Music";
@@ -2392,21 +2396,49 @@ impl AppUi {
                 [("断开连接", Some(UiAction::DisconnectBuiltinService))],
             );
         }
-        let exclusive_state = if exclusive {
-            self.am_exclusive_status_summary().0
-        } else {
-            String::new()
-        };
+        let can_choose = self.can_select_exclusive_device();
+        let exclusive_state = self.exclusive_switch_summary().0;
         self.draw_settings_toggle_row(
             r,
             next(NOTE_H),
             RowKind::Next,
             SettingsToggleId::AudioAmExclusive,
-            "WASAPI 独占输出 (绕过 SRC)",
+            if wasapi { "WASAPI 独占输出 (绕过 SRC)" } else { self.exclusive_title() },
             &exclusive_state,
             exclusive,
             UiAction::ToggleAmExclusiveMode,
         );
+        let device = next(NOTE_H);
+        if self.exclusive_picker.exclusive {
+            self.output_device_popover_anchor = device;
+        }
+        let title = if can_choose {
+            "独占输出设备"
+        } else if self.exclusive_release_failed() {
+            "独占输出设备（需重启播放服务）"
+        } else if self.am_exclusive_status.external_broker {
+            "独占输出设备（其他程序正在使用）"
+        } else if exclusive {
+            "独占输出设备（请先关闭独占）"
+        } else {
+            "独占输出设备（等待释放）"
+        };
+        Self::draw_settings_row_text(
+            r, device, RowKind::Dependent, title, &self.exclusive_device_label(),
+            device.right() - if can_choose { 40.0 } else { 18.0 },
+        );
+        if can_choose {
+            let hover = self.draw_settings_row_highlight(r, device);
+            r.draw_icon(
+                if self.exclusive_picker_open() { SfIcon::ChevronDown } else { SfIcon::ChevronRight },
+                RectF::new(device.right() - 28.0, device.center_y() - 6.5, 13.0, 13.0),
+                Theme::ink(0.34 + 0.31 * hover),
+            );
+            self.hit_regions.push(HitRegion {
+                rect: device,
+                action: UiAction::ToggleAmExclusiveEndpointPopover,
+            });
+        }
         if exclusive {
             self.draw_settings_toggle_row(
                 r,
@@ -2418,6 +2450,8 @@ impl AppUi {
                 self.settings.am_exclusive_allow_resampling,
                 UiAction::ToggleAmExclusiveAllowResampling,
             );
+        }
+        if exclusive && wasapi {
             let buffer = self.settings.am_exclusive_hardware_buffer_ms;
             self.draw_settings_segmented_row(
                 r,

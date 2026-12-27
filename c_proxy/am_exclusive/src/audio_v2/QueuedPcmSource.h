@@ -6,6 +6,7 @@
 #include "LocalFloatIntegerizer.h"
 #include "PcmQueue.h"
 
+#include <atomic>
 #include <cstdint>
 
 namespace ammod::audio_v2 {
@@ -32,8 +33,11 @@ public:
                     BitPerfectVerifier* verifier = nullptr,
                     PcmMappingPolicy mappingPolicy = PcmMappingPolicy::ExactSourceInteger) noexcept
         : queue_(queue), format_(format), mediaGeneration_(mediaGeneration),
-          verifier_(verifier), mappingPolicy_(mappingPolicy) {}
+          verifier_(verifier), mappingPolicy_(mappingPolicy),
+          consumedFrames_(queue.RetiredFrames()), deliveredFrames_(queue.RetiredFrames()) {}
 
+    // Only the consumer inspects the front block, partial cursor and end
+    // marker. Other threads use the snapshots below.
     bool CanProvide(std::uint32_t capacityFrames) const noexcept override {
         if (capacityFrames == 0 || ended_) return true;
         const auto queued = queue_.QueuedFrames();
@@ -57,14 +61,28 @@ public:
     }
 
     std::size_t AvailableFrames() const noexcept override {
-        if (ended_) return 0;
-        const auto queued = queue_.QueuedFrames();
-        return queued > blockOffsetFrames_ ? queued - blockOffsetFrames_ : 0;
+        return RemainingAfter(consumedFrames_);
+    }
+
+    // Includes converter lookahead and any staged output. Moving a queue
+    // block into the converter cannot turn a non-empty stream into zero.
+    std::size_t PendingSourceFrames() const noexcept {
+        return RemainingAfter(deliveredFrames_);
+    }
+
+    void CommitDelivery(std::size_t stagedSourceFrames) noexcept {
+        const auto consumed = consumedFrames_.load(std::memory_order_relaxed);
+        // Fractional SRC rounding may represent one extra source frame.
+        const auto delivered = consumed > stagedSourceFrames ? consumed - stagedSourceFrames : 0;
+        if (delivered > deliveredFrames_.load(std::memory_order_relaxed))
+            deliveredFrames_.store(delivered, std::memory_order_release);
     }
 
     HRESULT Fill(std::int32_t* destination, std::uint32_t capacityFrames,
                  std::uint32_t& writtenFrames, bool& endOfStream) noexcept override {
-        return FillInternal(destination, capacityFrames, writtenFrames, endOfStream, false);
+        const auto hr = FillInternal(destination, capacityFrames, writtenFrames, endOfStream, false);
+        if (SUCCEEDED(hr)) CommitDelivery(0);
+        return hr;
     }
 
     // The SRC consumes one queue block at a time so it can finish a filter
@@ -80,9 +98,29 @@ public:
                             true, stopAtDiscontinuity);
     }
 
-    const QueuedPcmSourceStats& Stats() const noexcept { return stats_; }
+    QueuedPcmSourceStats Stats() const noexcept {
+        QueuedPcmSourceStats stats{};
+        stats.mappingFailures = mappingFailures_.load(std::memory_order_acquire);
+        stats.clippedSamples = clippedSamples_.load(std::memory_order_acquire);
+        stats.nonFiniteSamples = nonFiniteSamples_.load(std::memory_order_acquire);
+        stats.integerizedSamples = integerizedSamples_.load(std::memory_order_acquire);
+        return stats;
+    }
 
 private:
+    std::size_t RemainingAfter(const std::atomic<std::uint64_t>& counter) const noexcept {
+        // Read the single consumer's lower bound first. A racing producer
+        // can add work to this observation, but it cannot subtract it twice.
+        const auto position = counter.load(std::memory_order_acquire);
+        return static_cast<std::size_t>(queue_.PublishedFrames() - position);
+    }
+
+    static void Advance(std::atomic<std::uint64_t>& total, std::uint64_t delta) noexcept {
+        // Single consumer. A plain release store avoids locked RMW operations.
+        if (delta) total.store(total.load(std::memory_order_relaxed) + delta,
+                               std::memory_order_release);
+    }
+
     HRESULT FillInternal(std::int32_t* destination, std::uint32_t capacityFrames,
                          std::uint32_t& writtenFrames, bool& endOfStream,
                          bool singleBlock, bool stopAtDiscontinuity = false) noexcept {
@@ -100,6 +138,9 @@ private:
             PcmBlock* block = queue_.Front();
             if (!block) {
                 if (queue_.EndOfStreamSealed()) {
+                    // A final producer block can land after the first empty
+                    // observation. Acquire the seal before deciding EOF.
+                    if (queue_.Front()) continue;
                     ended_ = true;
                     endOfStream = true;
                     return S_OK;
@@ -132,26 +173,24 @@ private:
             if (mappingPolicy_ == PcmMappingPolicy::LocalFloat32ToPcm32 ||
                 mappingPolicy_ == PcmMappingPolicy::DecodedLossyFloat32ToPcm32) {
                 LocalFloatIntegerizerStats integerizer{};
-                if (!IntegerizeLocalFloatInterleaved(
+                const auto mapped = IntegerizeLocalFloatInterleaved(
                         block->samples.data() + inputOffset,
                         destination + outputOffset,
                         static_cast<std::size_t>(take) * kSupportedChannels,
-                        integerizer)) {
-                    ++stats_.mappingFailures;
-                    stats_.integerizedSamples += integerizer.samples;
-                    stats_.clippedSamples += integerizer.clippedSamples;
-                    stats_.nonFiniteSamples += integerizer.nonFiniteSamples;
+                        integerizer);
+                Advance(integerizedSamples_, integerizer.samples);
+                Advance(clippedSamples_, integerizer.clippedSamples);
+                Advance(nonFiniteSamples_, integerizer.nonFiniteSamples);
+                if (!mapped) {
+                    Advance(mappingFailures_, 1);
                     return E_FAIL;
                 }
-                stats_.integerizedSamples += integerizer.samples;
-                stats_.clippedSamples += integerizer.clippedSamples;
-                stats_.nonFiniteSamples += integerizer.nonFiniteSamples;
             } else {
                 if (!MapP0Interleaved(block->samples.data() + inputOffset,
                                       destination + outputOffset,
                                       static_cast<std::size_t>(take) * kSupportedChannels,
                                       EffectiveSourceValidBits(block->format))) {
-                    ++stats_.mappingFailures;
+                    Advance(mappingFailures_, 1);
                     return E_FAIL;
                 }
                 if (verifier_ && !verifier_->VerifyBlockSpan(
@@ -162,6 +201,7 @@ private:
 
             blockOffsetFrames_ += take;
             writtenFrames += take;
+            Advance(consumedFrames_, take);
             if (blockOffsetFrames_ != block->frames) continue;
 
             const bool blockEnd = block->endOfStream;
@@ -219,7 +259,10 @@ private:
     std::uint32_t blockOffsetFrames_{};
     bool firstBlock_{true};
     bool ended_{};
-    QueuedPcmSourceStats stats_{};
+    std::atomic<std::uint64_t> consumedFrames_{};
+    std::atomic<std::uint64_t> deliveredFrames_{};
+    std::atomic<std::uint64_t> mappingFailures_{}, integerizedSamples_{};
+    std::atomic<std::uint64_t> clippedSamples_{}, nonFiniteSamples_{};
 };
 
 } // namespace ammod::audio_v2

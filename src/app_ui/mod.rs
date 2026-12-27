@@ -255,6 +255,7 @@ use detail_parts::*;
 mod dialog_buttons;
 use dialog_buttons::{dialog_button_width, dialog_buttons_height, layout_dialog_buttons};
 mod empty_state;
+mod exclusive_output;
 mod fetch;
 mod helpers;
 mod input;
@@ -542,6 +543,7 @@ pub struct AppUi {
     pub devices: Vec<AudioOutputDevice>,
     pub binaural: BinauralStatus,
     pub am_exclusive_status: crate::am_exclusive::ExclusiveStatusSnapshot,
+    exclusive_picker: exclusive_output::ExclusivePicker,
     last_am_exclusive_rev: u64,
     /// Must stay `false` by default per requirement: "空间音频风味等的开关和设置默认隐藏"
     pub shuffle_on: bool,

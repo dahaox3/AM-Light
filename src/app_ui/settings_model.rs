@@ -1166,10 +1166,13 @@ pub struct AppSettings {
     /// Enable AudioLink derivative reactivity on OsuCircle full-stage rising triangles.
     #[serde(default = "default_true")]
     pub osu_tri_audiolink: bool,
-    /// Enable embedded WASAPI Exclusive (SRC bypass) output for the Apple Music Native backend.
+    /// Enable exclusive output for the Apple Music Native backend.
     #[serde(default)]
     pub am_exclusive_enabled: bool,
-    /// Hardware buffer period in milliseconds (`1..=100`, default `20`) for Apple Music Exclusive output.
+    /// Empty for default WASAPI, otherwise a registered ASIO driver CLSID.
+    #[serde(default)]
+    pub am_exclusive_endpoint: String,
+    /// WASAPI hardware buffer period in milliseconds (`1..=100`, default `20`).
     #[serde(default = "default_am_exclusive_hardware_buffer_ms")]
     pub am_exclusive_hardware_buffer_ms: u32,
     /// Allow compatible resampling/format fallback when the hardware device rejects the exact stream format.
@@ -1544,6 +1547,7 @@ impl Default for AppSettings {
             kiai_sensitivity: crate::audio_viz::ChorusSensitivity::Aggressive,
             osu_tri_audiolink: true,
             am_exclusive_enabled: false,
+            am_exclusive_endpoint: String::new(),
             am_exclusive_hardware_buffer_ms: default_am_exclusive_hardware_buffer_ms(),
             am_exclusive_allow_resampling: false,
             local_bitperfect_enabled: false,

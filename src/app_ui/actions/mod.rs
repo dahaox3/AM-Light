@@ -2724,7 +2724,20 @@ impl AppUi {
                 self.set_banner("已恢复默认快捷键".to_string(), false);
             }
             UiAction::ToggleAmExclusiveMode => {
+                if self.exclusive_picker_open() {
+                    self.show_output_device_popover = false;
+                }
                 let next_on = !self.settings.am_exclusive_enabled;
+                if next_on && self.exclusive_release_failed() {
+                    self.set_banner(self.am_exclusive_status_summary().0, true);
+                    return;
+                }
+                // The engine rejects a new request while the old device drains.
+                // Keep the saved switch in sync with that decision.
+                if next_on && self.am_exclusive_status.phase == crate::am_exclusive::ExclusiveRuntimePhase::DisablePending {
+                    self.set_banner("正在释放设备…".into(), false);
+                    return;
+                }
                 self.settings.am_exclusive_enabled = next_on;
                 let mut disabled_binaural = false;
                 if next_on && (self.binaural.active || self.binaural.config.enabled) {
@@ -2739,9 +2752,11 @@ impl AppUi {
                 }
                 if next_on && disabled_binaural {
                     self.set_banner(
-                        "已开启 WASAPI 独占输出，双耳空间渲染已关闭".to_string(),
+                        "已请求独占输出，双耳空间渲染已关闭".to_string(),
                         false,
                     );
+                } else if next_on && self.exclusive_volume_caution() {
+                    self.set_banner(Self::EXCLUSIVE_VOLUME_NOTE.into(), false);
                 }
             }
             UiAction::ToggleLocalBitPerfect => {
@@ -2763,6 +2778,9 @@ impl AppUi {
                 }
             }
             UiAction::SetAmExclusiveHardwareBufferMs(ms) => {
+                if !self.settings.am_exclusive_endpoint.is_empty() {
+                    return;
+                }
                 let clamped = crate::am_exclusive::clamp_hardware_buffer_ms(ms);
                 self.settings.am_exclusive_hardware_buffer_ms = clamped;
                 self.sync_am_exclusive_config();
@@ -2829,23 +2847,9 @@ impl AppUi {
                     Self::post_ui_wake(hwnd);
                 });
             }
-            UiAction::ToggleOutputDevicePopover => {
-                self.show_output_device_popover = !self.show_output_device_popover;
-                if self.show_output_device_popover {
-                    self.show_queue_popover = false;
-                    self.show_more_popover = false;
-                    self.show_sidebar_footer_popover = false;
-                    self.context_menu = None;
-                    self.output_device_scroll_y = 0.0;
-                    self.output_device_scroll_target_y = 0.0;
-                    self.output_device_scroll_vel_y = 0.0;
-                    Self::trigger_open_spring(
-                        &mut self.output_device_popover_open_spring,
-                        self.settings.reduce_motion,
-                    );
-                    self.refresh_output_devices_if_stale();
-                }
-            }
+            UiAction::ToggleOutputDevicePopover => self.toggle_device_picker(false),
+            UiAction::ToggleAmExclusiveEndpointPopover => self.toggle_device_picker(true),
+            UiAction::SelectAmExclusiveEndpoint(endpoint) => self.select_exclusive_device(endpoint),
             UiAction::CloseOutputDevicePopover => {
                 self.show_output_device_popover = false;
             }
@@ -6505,9 +6509,9 @@ impl AppUi {
                     }
                     let msg = match (disabled_am_exclusive, disabled_bitperfect) {
                         (true, true) => {
-                            "已开启双耳空间渲染，WASAPI 独占输出和无损直通已关闭"
+                            "已开启双耳空间渲染，独占输出和无损直通已关闭"
                         }
-                        (true, false) => "已开启双耳空间渲染，WASAPI 独占输出已关闭",
+                        (true, false) => "已开启双耳空间渲染，独占输出已关闭",
                         (false, true) => "已开启双耳空间渲染，无损直通已关闭",
                         (false, false) => unreachable!(),
                     };

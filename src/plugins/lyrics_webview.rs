@@ -3984,7 +3984,6 @@ pub struct LyricsWebViewHost {
     cmd_rx: Option<Receiver<WebViewLyricsCommand>>,
     last_state: WebViewMountState,
     last_clock: Option<WebViewClockState>,
-    last_clock_instant: Option<Instant>,
 }
 
 impl Default for LyricsWebViewHost {
@@ -4001,7 +4000,6 @@ impl LyricsWebViewHost {
             cmd_rx: None,
             last_state: WebViewMountState::Unmounted,
             last_clock: None,
-            last_clock_instant: None,
         }
     }
 
@@ -4154,7 +4152,6 @@ impl LyricsWebViewHost {
     pub fn unmount(&mut self) {
         self.cmd_rx = None;
         self.last_clock = None;
-        self.last_clock_instant = None;
         let Some(mut active) = self.session.take() else {
             self.last_state = WebViewMountState::Unmounted;
             return;
@@ -4374,33 +4371,27 @@ impl LyricsWebViewHost {
         out
     }
 
-    /// Pushes a playback clock update, freezing the acoustic position smoothly across play -> pause.
-    pub fn push_clock(&mut self, mut clock: WebViewClockState) {
-        let now_inst = Instant::now();
-        let was_playing = self
-            .last_clock
-            .as_ref()
-            .is_some_and(|c| c.playing && !c.paused);
-        if was_playing && (!clock.playing || clock.paused) {
-            if let (Some(prev), Some(prev_inst)) = (&self.last_clock, self.last_clock_instant) {
-                let dt_ms = now_inst.saturating_duration_since(prev_inst).as_secs_f64() * 1000.0;
-                let frozen = prev.evaluate_ms(prev.anchor_unix_ms + dt_ms);
-                // If caller handed back the raw uncompensated anchor, snap without jumping back.
-                if (clock.anchor_pos_ms - prev.anchor_pos_ms).abs() < 250.0 {
-                    clock.anchor_pos_ms = frozen;
-                }
-            }
-            clock.acoustic_latency_ms = 0.0;
-        }
-        let clean = clock.sanitized();
+    /// A pause/resume, rate or display change must reach a low-traffic WebView
+    /// even when the normal 120 ms periodic clock is not due yet.
+    pub(crate) fn stage_clock_changed(&self, playing: bool, rate: f64, fps: u32) -> bool {
+        self.last_clock.as_ref().is_none_or(|prev| {
+            prev.playing != playing || prev.playback_rate != rate || prev.display_fps != Some(fps)
+        })
+    }
+
+    /// The native lyric clock already freezes on pause and compensates latency.
+    /// Projecting an older packet here would discard a small paused seek, or
+    /// advance by all the wall time spent in a minimized window.
+    pub fn push_clock(&mut self, clock: WebViewClockState) {
         if let Some(ref active) = self.session {
+            let clean = clock.sanitized();
             active.bridge.push_clock(clean.clone());
             self.last_clock = Some(clean);
-            self.last_clock_instant = Some(now_inst);
         }
     }
 
     pub fn push_track(&mut self, track: WebViewTrackState) {
+        self.last_clock = None;
         if let Some(ref active) = self.session {
             active.bridge.push_track(track);
         }
@@ -5385,6 +5376,23 @@ mod tests {
         let json = serde_json::to_value(&paused).unwrap();
         assert_eq!(json["displayFps"], 60);
         assert!(json.get("foliaHandwriting").is_none());
+    }
+
+    #[test]
+    fn webview_overlay_freezes_the_reported_anchor_and_refreshes_on_track_changes() {
+        let mut host = LyricsWebViewHost::new();
+        let mut playing = WebViewClockState::for_stage(0.110, 200.0, true, 120, "other", false);
+        playing.playback_rate = 2.0;
+        assert_eq!(playing.evaluate_ms(playing.anchor_unix_ms + 100.0), 310.0);
+        host.last_clock = Some(playing);
+        assert!(!host.stage_clock_changed(true, 2.0, 120));
+        assert!(host.stage_clock_changed(false, 2.0, 120));
+        assert!(host.stage_clock_changed(true, 1.0, 120));
+        assert!(host.stage_clock_changed(true, 2.0, 60));
+        host.push_track(WebViewTrackState::default());
+        assert!(host.stage_clock_changed(true, 2.0, 120));
+        let paused = WebViewClockState::for_stage(0.040, 200.0, false, 120, "other", false).sanitized();
+        assert_eq!(paused.evaluate_ms(paused.anchor_unix_ms + 60_000.0), 40.0);
     }
 
     #[test]

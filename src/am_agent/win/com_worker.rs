@@ -2268,17 +2268,8 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                         connect_if_needed,
                         reply,
                     }) => {
-                        let cached_hit = SHARED.read().ok().and_then(|s| {
-                            s.agent_lyrics_cache.get(&adam_id).cloned().or_else(|| {
-                                if s.requested_track_id.as_deref() == Some(adam_id.as_str()) {
-                                    s.adam_id
-                                        .as_ref()
-                                        .and_then(|aid| s.agent_lyrics_cache.get(aid).cloned())
-                                } else {
-                                    None
-                                }
-                            })
-                        });
+                        let cached_hit = SHARED.read().ok()
+                            .and_then(|s| cached_agent_lyrics(&s, &adam_id));
                         if let Some(hit) = cached_hit {
                             let _ = reply.send(Ok(Some(hit)));
                             continue;
@@ -2301,60 +2292,19 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                             continue;
                         };
 
-                        // Build exact `descriptor` for Command 5023 (`DoGetLyricsAsync@AMPPlaybackAgentShim`):
-                        // Prefer the active queue item's descriptor when `storeAdamID` or `requested_track_id`
-                        // (`i.xxxx`) matches `adam_id` (or when `adam_id` is non-numeric on an active item);
-                        // otherwise construct a store song descriptor from `adam_id` (or resolved `s.adam_id`).
-                        let is_numeric_req = adam_id.trim().bytes().all(|b| b.is_ascii_digit());
-                        let maybe_desc = SHARED
-                            .read()
-                            .ok()
-                            .and_then(|s| {
-                                let matches_active =
-                                    s.adam_id.as_deref() == Some(adam_id.as_str())
-                                        || s.requested_track_id.as_deref()
-                                            == Some(adam_id.as_str())
-                                        || (!is_numeric_req
-                                            && s.active
-                                            && s.current_descriptor.is_some());
-                                if matches_active {
-                                    if let Some(d) = s.current_descriptor.clone() {
-                                        return Some(d);
-                                    }
-                                    if let Some(resolved_i64) =
-                                        s.adam_id.as_deref().and_then(|a| a.parse::<i64>().ok())
-                                    {
-                                        return Some(PlistValue::dict([
-                                            (
-                                                "kind",
-                                                PlistValue::String("song".to_string()),
-                                            ),
-                                            (
-                                                "identifiers",
-                                                PlistValue::dict([(
-                                                    "storeAdamID",
-                                                    PlistValue::Int(resolved_i64),
-                                                )]),
-                                            ),
-                                        ]));
-                                    }
-                                }
-                                None
-                            })
+                        // A library ID cannot be fabricated from an unrelated active item.
+                        // A positive numeric request can stand alone without a live descriptor.
+                        let maybe_desc = SHARED.read().ok()
+                            .and_then(|s| active_lyrics_descriptor(&s, &adam_id).cloned())
                             .or_else(|| {
-                                let aid_i64 = adam_id.trim().parse::<i64>().ok()?;
+                                let aid = adam_id.trim().parse::<i64>().ok().filter(|&n| n > 0)?;
                                 Some(PlistValue::dict([
                                     ("kind", PlistValue::String("song".to_string())),
-                                    (
-                                        "identifiers",
-                                        PlistValue::dict([(
-                                            "storeAdamID",
-                                            PlistValue::Int(aid_i64),
-                                        )]),
-                                    ),
+                                    ("identifiers", PlistValue::dict([
+                                        ("storeAdamID", PlistValue::Int(aid)),
+                                    ])),
                                 ]))
                             });
-
                         let Some(desc) = maybe_desc else {
                             let _ = reply.send(Ok(None));
                             continue;
@@ -2420,19 +2370,6 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                                             body.clone(),
                                             is_ttml,
                                         );
-                                        if snap.requested_track_id.as_deref()
-                                            == Some(adam_id.as_str())
-                                        {
-                                            if let Some(resolved_aid) = snap.adam_id.clone() {
-                                                if resolved_aid != adam_id {
-                                                    snap.cache_lyrics_bounded(
-                                                        resolved_aid,
-                                                        body.clone(),
-                                                        is_ttml,
-                                                    );
-                                                }
-                                            }
-                                        }
                                     }
                                     let _ = reply.send(Ok(Some((body, is_ttml))));
                                 } else {

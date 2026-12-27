@@ -5307,6 +5307,9 @@ impl AppUi {
             vol,
             self.player_fx.get(Fx::Muted),
         );
+        if self.exclusive_volume_caution() {
+            r.fill_circle(btn.right() - 5.0, btn.y + 5.0, 2.4, Theme::signal_amber());
+        }
         self.hit_regions.push(HitRegion {
             rect: btn,
             action: UiAction::ToggleBiliMute,

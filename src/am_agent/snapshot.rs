@@ -197,6 +197,48 @@ pub(in crate::am_agent) fn log_playback_mismatch(rec: &MismatchLogRecord) {
     );
 }
 
+/// Only fields explicitly reported by this playback event belong in the decode row.
+/// StreamAudioSpecs is enriched with catalogue, preference, and bitrate estimates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct InspectorDecode {
+    pub sample_rate_hz: u32,
+    pub bit_depth: Option<u16>,
+    pub codec: Option<&'static str>,
+}
+
+#[derive(Clone, Debug)]
+struct InspectorFormatReport {
+    agent_pid: u32,
+    adam_id: String,
+    pqi_id: u64,
+    track_started_at: Instant,
+    observed_at: Instant,
+    preferences: (bool, i64, i64),
+    decode: InspectorDecode,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct InspectorPlayback {
+    pub pqi_id: u64,
+    pub track_started_at: Instant,
+    pub decode: Option<InspectorDecode>,
+}
+
+/// The broker may reconnect after the last playback notification. Replay only
+/// a settled snapshot of this agent, never a pending selection or optimistic UI state.
+pub(crate) fn exclusive_transport_snapshot(agent_pid: u32) -> Option<(bool, u64)> {
+    let snap = SHARED.try_read().ok()?;
+    snap.exclusive_transport(agent_pid)
+}
+
+pub(crate) fn inspector_playback(
+    agent_pid: u32,
+    adam_id: &str,
+    title: &str,
+) -> Option<InspectorPlayback> {
+    SHARED.try_read().ok()?.inspector_playback(agent_pid, adam_id, title)
+}
+
 #[derive(Clone, Debug)]
 pub(in crate::am_agent) struct SharedSnapshot {
     pub(in crate::am_agent) connected: bool,
@@ -242,6 +284,7 @@ pub(in crate::am_agent) struct SharedSnapshot {
     pub(in crate::am_agent) live_agent_sample_rate: Option<u32>,
     pub(in crate::am_agent) live_agent_bit_depth: Option<u16>,
     pub(in crate::am_agent) live_agent_format: Option<String>,
+    inspector_format: Option<InspectorFormatReport>,
     pub(in crate::am_agent) volume: f64,
     pub(in crate::am_agent) prefs: AudioPrefs,
     pub(in crate::am_agent) stream_specs: Option<crate::audio_viz::StreamAudioSpecs>,
@@ -300,6 +343,7 @@ impl Default for SharedSnapshot {
             live_agent_sample_rate: None,
             live_agent_bit_depth: None,
             live_agent_format: None,
+            inspector_format: None,
             volume: 0.75,
             prefs: AudioPrefs::default(),
             stream_specs: None,
@@ -313,6 +357,108 @@ impl Default for SharedSnapshot {
             pending_mismatches: VecDeque::new(),
             recent_mismatches: VecDeque::new(),
         }
+    }
+}
+
+#[cfg(test)]
+mod inspector_quality_tests {
+    use super::*;
+
+    fn playing(now: Instant) -> SharedSnapshot {
+        SharedSnapshot {
+            connected: true,
+            active: true,
+            status: "Playing".into(),
+            title: "Title".into(),
+            adam_id: Some("123".into()),
+            agent_pid: Some(42),
+            pqi_id: Some(8),
+            track_started_at: Some(now),
+            anchor_instant: Some(now),
+            settled_play_epoch: 1,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn exclusive_endpoint_reconnect_ignores_pending_and_unrelated_players() {
+        let mut snap = playing(Instant::now());
+        assert_eq!(snap.exclusive_transport(42), Some((true, 8)));
+        assert_eq!(snap.exclusive_transport(41), None);
+        snap.pending_play_tracks = true;
+        assert_eq!(snap.exclusive_transport(42), None);
+        snap.pending_play_tracks = false;
+        snap.status = "Paused".into();
+        snap.desired_playing = false;
+        assert_eq!(snap.exclusive_transport(42), Some((false, 8)));
+        snap.desired_playing = true;
+        assert_eq!(snap.exclusive_transport(42), None);
+    }
+
+    #[test]
+    fn inspector_quality_requires_explicit_audio_fields_and_a_matching_item() {
+        let now = Instant::now();
+        let mut state = playing(now);
+        let catalog = PlistValue::dict([
+            ("sampleRate", PlistValue::UInt(192_000)),
+            ("bitDepth", PlistValue::UInt(24)),
+        ]);
+        let event = PlistValue::dict([
+            ("audioFormatSampleRate", PlistValue::UInt(44_100)),
+            ("audioFormatBitDepth", PlistValue::UInt(16)),
+            ("audioFormat", PlistValue::String("alac".into())),
+        ]);
+        state.record_inspector_format(&PlistValue::Null, Some(&catalog), Some(8), None, now);
+        state.record_inspector_format(&event, None, None, None, now);
+        state.record_inspector_format(&event, None, Some(7), None, now);
+        state.record_inspector_format(&event, None, Some(8), Some("456"), now);
+        assert!(state.inspector_playback(42, "123", "Title").unwrap().decode.is_none());
+        state.record_inspector_format(&event, None, Some(8), Some("123"), now);
+        let actual = state.inspector_playback(42, "123", "Title").unwrap().decode.unwrap();
+        assert_eq!(actual.sample_rate_hz, 44_100);
+        assert_eq!(actual.bit_depth, Some(16));
+        assert_eq!(actual.codec, Some("ALAC"));
+        let partial = PlistValue::dict([("audioFormatSampleRate", PlistValue::UInt(48_000))]);
+        state.record_inspector_format(&partial, Some(&catalog), Some(8), None, now);
+        let actual = state.inspector_playback(42, "123", "Title").unwrap().decode.unwrap();
+        assert_eq!(actual.sample_rate_hz, 48_000);
+        assert_eq!(actual.bit_depth, None);
+        assert_eq!(actual.codec, None);
+    }
+
+    #[test]
+    fn inspector_quality_rejects_inactive_transitions_and_old_reports() {
+        let now = Instant::now();
+        let mut state = playing(now);
+        let event = PlistValue::dict([("audioFormatSampleRate", PlistValue::UInt(96_000))]);
+        state.record_inspector_format(&event, None, Some(8), None, now);
+        assert!(state.inspector_playback(42, "123", "Title").unwrap().decode.is_some());
+        assert!(state.inspector_playback(76, "123", "Title").is_none());
+        assert!(state.inspector_playback(42, "456", "Title").is_none());
+        assert!(state.inspector_playback(42, "123", "Other").is_none());
+        for mutate in [
+            (|s: &mut SharedSnapshot| s.connected = false) as fn(&mut SharedSnapshot),
+            |s| s.active = false,
+            |s| s.status = "Paused".into(),
+            |s| s.transition_from_pqi = Some(8),
+            |s| s.pending_play_tracks = true,
+            |s| s.awaiting_audio_onset = true,
+            |s| s.scrubber_indeterminate = true,
+            |s| s.seeking_in_flight = 1,
+            |s| s.anchor_instant = None,
+        ] {
+            let mut unstable = state.clone();
+            mutate(&mut unstable);
+            assert!(unstable.inspector_playback(42, "123", "Title").is_none());
+        }
+        state.pqi_id = Some(9);
+        assert!(state.inspector_playback(42, "123", "Title").unwrap().decode.is_none());
+        state.pqi_id = Some(8);
+        state.track_started_at = Some(now + Duration::from_millis(1));
+        assert!(state.inspector_playback(42, "123", "Title").unwrap().decode.is_none());
+        state.track_started_at = Some(now);
+        state.prefs.lossless_enabled = !state.prefs.lossless_enabled;
+        assert!(state.inspector_playback(42, "123", "Title").unwrap().decode.is_none());
     }
 }
 
@@ -340,6 +486,107 @@ pub(in crate::am_agent) fn format_specs_badge(sp: &crate::audio_viz::StreamAudio
 }
 
 impl SharedSnapshot {
+    fn exclusive_transport(&self, agent_pid: u32) -> Option<(bool, u64)> {
+        if agent_pid == 0 || self.agent_pid != Some(agent_pid) || !self.connected
+            || !self.active || self.pending_play_tracks || self.transition_from_pqi.is_some()
+            || self.awaiting_audio_onset || self.scrubber_indeterminate || self.seeking_in_flight != 0
+        {
+            return None;
+        }
+        let playing = match self.status.as_str() {
+            "Playing" => true,
+            "Paused" if !self.desired_playing => false,
+            _ => return None,
+        };
+        Some((playing, self.pqi_id.filter(|&id| id != 0)?))
+    }
+
+    fn inspector_preferences(&self) -> (bool, i64, i64) {
+        (
+            self.prefs.lossless_enabled,
+            self.prefs.streaming_audio_quality,
+            self.prefs.dolby_atmos_setting,
+        )
+    }
+
+    pub(in crate::am_agent) fn record_inspector_format(
+        &mut self,
+        root: &PlistValue,
+        media: Option<&PlistValue>,
+        event_pqi: Option<u64>,
+        event_id: Option<&str>,
+        now: Instant,
+    ) {
+        let field = |key: &str| root.get(key).or_else(|| media.and_then(|m| m.get(key)));
+        let Some(rate) = field("audioFormatSampleRate") else { return };
+        let (Some(agent_pid), Some(pqi_id), Some(start), Some(id)) =
+            (self.agent_pid, self.pqi_id, self.track_started_at, self.adam_id.as_deref())
+        else { return };
+        if event_pqi.is_none() && event_id.is_none()
+            || event_pqi.is_some_and(|pqi| pqi != pqi_id)
+            || event_id.is_some_and(|aid| aid != id)
+            || self.transition_from_pqi.is_some()
+            || self.pending_play_tracks
+        {
+            return;
+        }
+        let Some(rate) = rate.as_u64().filter(|v| (8_000..=768_000).contains(v)) else {
+            self.inspector_format = None;
+            return;
+        };
+        let bits = field("audioFormatBitDepth")
+            .and_then(PlistValue::as_u64)
+            .filter(|b| matches!(*b, 8 | 16 | 20 | 24 | 32 | 64));
+        let fmt = field("audioFormat").and_then(PlistValue::as_str).unwrap_or("").trim();
+        let codec = ["ALAC", "AAC", "PCM", "FLAC", "AC-3", "EC-3", "AC-4"]
+            .into_iter()
+            .find(|name| fmt.eq_ignore_ascii_case(name));
+        self.inspector_format = Some(InspectorFormatReport {
+            agent_pid,
+            adam_id: id.to_owned(),
+            pqi_id,
+            track_started_at: start,
+            observed_at: now,
+            preferences: self.inspector_preferences(),
+            decode: InspectorDecode {
+                sample_rate_hz: rate as u32,
+                bit_depth: bits.map(|b| b as u16),
+                codec,
+            },
+        });
+    }
+
+    fn inspector_playback(
+        &self,
+        agent_pid: u32,
+        adam_id: &str,
+        title: &str,
+    ) -> Option<InspectorPlayback> {
+        if !self.connected || !self.is_playback_settled_for_queue_next()
+            || self.status != "Playing" || self.awaiting_audio_onset || self.scrubber_indeterminate
+            || self.seeking_in_flight != 0 || self.anchor_instant.is_none()
+            || agent_pid == 0 || self.agent_pid != Some(agent_pid)
+            || adam_id.is_empty() || is_transient_placeholder_dbid(adam_id)
+            || self.adam_id.as_deref() != Some(adam_id)
+            || title.trim().is_empty() || self.title.trim() != title.trim()
+        {
+            return None;
+        }
+        let pqi_id = self.pqi_id.filter(|&id| id != 0)?;
+        let track_started_at = self.track_started_at?;
+        // Format events have no periodic heartbeat. Expire a report on a session,
+        // item or quality change, even if the new song has exactly the same title.
+        let decode = self.inspector_format.as_ref().filter(|report| {
+            report.agent_pid == agent_pid
+                && report.adam_id == adam_id
+                && report.pqi_id == pqi_id
+                && report.track_started_at == track_started_at
+                && report.observed_at >= track_started_at
+                && report.preferences == self.inspector_preferences()
+        }).map(|report| report.decode);
+        Some(InspectorPlayback { pqi_id, track_started_at, decode })
+    }
+
     pub(in crate::am_agent) fn current_position_sec(&self) -> f64 {
         let mut pos = self.anchor_pos_sec;
         // Never advance playhead while FairPlay / HLS ALAC stream is still buffering (`awaiting_audio_onset`
@@ -359,6 +606,7 @@ impl SharedSnapshot {
     /// The `AMPLibraryAgent` session is gone without a clean shutdown. The song and queue stay so
     /// that Play can resume them, so the playhead is frozen where it stopped.
     pub(in crate::am_agent) fn mark_connection_lost(&mut self) {
+        self.inspector_format = None;
         self.anchor_pos_sec = self.current_position_sec();
         self.anchor_instant = None;
         self.connected = false;

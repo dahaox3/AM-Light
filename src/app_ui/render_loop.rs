@@ -3599,18 +3599,27 @@ impl AppUi {
                                 if let Some(enabled) = handwriting {
                                     self.apply_folia_handwriting(&plugin_id, enabled);
                                 }
-                                if self.webview_last_clock_push.is_none_or(|t| {
-                                    now.duration_since(t) >= std::time::Duration::from_millis(120)
-                                }) {
+                                let rate = if self.effective_playing_backend().uses_native_stream_player() {
+                                    native_player::get_playback_rate()
+                                } else {
+                                    1.0
+                                };
+                                let fps = self.effective_frame_pacing().1;
+                                if self.lyrics_webview_host.stage_clock_changed(is_playing, rate, fps)
+                                    || self.webview_last_clock_push.is_none_or(|t| {
+                                        now.duration_since(t) >= std::time::Duration::from_millis(120)
+                                    })
+                                {
                                     self.webview_last_clock_push = Some(now);
-                                    let clock = WebViewClockState::for_stage(
+                                    let mut clock = WebViewClockState::for_stage(
                                         synced_pos,
                                         self.smtc.duration_sec,
                                         is_playing,
-                                        self.effective_frame_pacing().1,
+                                        fps,
                                         &plugin_id,
                                         self.settings.folia_handwriting,
                                     );
+                                    clock.playback_rate = rate;
                                     self.lyrics_webview_host.push_clock(clock);
                                 }
                                 let ctx = WebViewStageRenderContext {

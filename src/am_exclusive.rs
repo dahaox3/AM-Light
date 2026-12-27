@@ -1,15 +1,9 @@
-//! Windows WASAPI Exclusive (SRC bypass) audio engine integration for AM-Light's
-//! Apple Music Native backend, compatible with AntiOblivionis/AMExclusive IPC protocol 2.3.
-//!
-//! Architecture:
-//! - Pure wire layout (`WireIpcMessage`, 1680 bytes), UTF-16 framing, error localization,
-//!   and protocol state machine (`ExclusiveStateMachine`) live in platform-neutral Rust so
-//!   every invariant can be unit-tested deterministically without OS side effects.
-//! - On Windows (outside test sandboxes), a lazily-started runtime runs either:
-//!   - Embedded Named Pipe Broker (`Role::Broker`) + background DLL injector targeting
-//!     verified same-session `AMPLibraryAgent.exe`, OR
-//!   - External Controller (`Role::Controller`) attaching seamlessly if a standalone
-//!     `AMExclusive` broker already owns `\\.\pipe\AppleMusicExclusive.v1.<UserSID>`.
+//! Exclusive WASAPI / ASIO audio for the Apple Music Native backend.
+//! The x64 MSVC host and its audio engine share a versioned contract.
+//! When a different broker owns audio, leave it alone. In particular, never
+//! copy preferences to a standalone controller or turn it off on shutdown.
+
+pub mod drivers;
 
 use once_cell::sync::Lazy;
 use std::collections::VecDeque;
@@ -19,7 +13,9 @@ use std::time::{Duration, Instant};
 
 pub const IPC_MAGIC: u32 = 0x5049_4D41; // "AMIP" little-endian
 pub const IPC_PROTOCOL_MAJOR: u16 = 2;
-pub const IPC_PROTOCOL_MINOR: u16 = 3;
+pub const ASIO_AVAILABLE: bool = cfg!(all(windows, target_arch = "x86_64", target_env = "msvc"));
+pub const IPC_PROTOCOL_MINOR: u16 = if ASIO_AVAILABLE { 4 } else { 3 };
+const AUDIO_CONTRACT: &str = "AMLIGHT_AUDIO_24";
 pub const IPC_ENDPOINT_ID_CHARS: usize = 256;
 pub const IPC_ENDPOINT_NAME_CHARS: usize = 128;
 pub const IPC_FORMAT_CHARS: usize = 160;
@@ -87,6 +83,7 @@ pub const WIRE_ERR_UNSUPPORTED_LOCAL_INT32: u16 = 22;
 pub const WIRE_ERR_BIT_PERFECT_FORMAT_UNAVAILABLE: u16 = 23;
 pub const WIRE_ERR_EXCLUSIVE_FORMAT_UNAVAILABLE: u16 = 24;
 pub const WIRE_ERR_ENDPOINT_DRAIN_TIMEOUT: u16 = 25;
+pub const WIRE_ERR_ENDPOINT_RELEASE_FAILED: u16 = 26;
 
 const MAX_PENDING_TRANSPORT_EVENTS: usize = 64;
 const DISABLE_PENDING_SETTLE_TIMEOUT: Duration = Duration::from_millis(1500);
@@ -131,7 +128,7 @@ pub struct WireFileTime {
     pub dw_high_date_time: u32,
 }
 
-/// Wire-compatible representation of `ammod::ipc::Message` (protocol 2.3, 1680 bytes).
+/// Wire-compatible representation of `ammod::ipc::Message` (protocol 2.4, 1680 bytes).
 #[repr(C, packed)]
 #[derive(Clone, Copy)]
 pub struct WireIpcMessage {
@@ -219,6 +216,14 @@ impl WireIpcMessage {
             && bytes == std::mem::size_of::<Self>() as u32
             && msg_type != WIRE_MSG_INVALID
             && role != WIRE_ROLE_UNKNOWN
+    }
+
+    fn compatible_agent(&self) -> bool {
+        self.is_valid()
+            && self.msg_type == WIRE_MSG_HELLO
+            && self.role == WIRE_ROLE_AGENT
+            && self.minor == IPC_PROTOCOL_MINOR
+            && (!ASIO_AVAILABLE || self.decode_detail() == AUDIO_CONTRACT)
     }
 
     pub fn set_format(&mut self, text: &str) {
@@ -374,11 +379,11 @@ pub fn localize_error_category(err: u16, hr: i32) -> String {
                 return String::new();
             }
         }
-        WIRE_ERR_PROTOCOL_VERSION_MISMATCH => "独占输出失败",
+        WIRE_ERR_PROTOCOL_VERSION_MISMATCH => "独占组件版本不匹配，请退出旧版并重启 Apple Music 播放服务",
         WIRE_ERR_MALFORMED_MESSAGE => "独占输出失败",
         WIRE_ERR_ACCESS_DENIED => "没有权限使用独占输出",
         WIRE_ERR_PIPE_UNAVAILABLE => "独占输出失败",
-        WIRE_ERR_BROKER_UNAVAILABLE => "独占输出失败",
+        WIRE_ERR_BROKER_UNAVAILABLE => "其他程序正在管理独占输出，请先退出后重试",
         WIRE_ERR_UI_VERSION_UNSUPPORTED => "当前 Apple Music 版本不支持独占输出",
         WIRE_ERR_HOOK_LOAD_FAILED => "独占输出组件无法加载，可能被安全软件阻止",
         WIRE_ERR_AGENT_NOT_FOUND => "等待 Apple Music 启动",
@@ -400,7 +405,8 @@ pub fn localize_error_category(err: u16, hr: i32) -> String {
             "设备不支持此采样率或位深，可开启“允许兼容转换”"
         }
         WIRE_ERR_EXCLUSIVE_FORMAT_UNAVAILABLE => "输出设备不支持独占输出",
-        WIRE_ERR_ENDPOINT_DRAIN_TIMEOUT => "正在重试…",
+        WIRE_ERR_ENDPOINT_DRAIN_TIMEOUT => "等待音频设备排空超时",
+        WIRE_ERR_ENDPOINT_RELEASE_FAILED => "设备释放失败，请重启 AM-Light 和 Apple Music 播放服务",
         _ => "独占输出失败",
     };
 
@@ -475,20 +481,30 @@ struct ConfigDiff {
     resampling_changed: bool,
 }
 
-/// Pure, platform-neutral state machine for AM-Exclusive broker/controller coordination.
+struct OutputRequest<'a> {
+    enabled: bool,
+    buffer_ms: u32,
+    allow_resampling: bool,
+    endpoint: &'a str,
+    registered: bool,
+}
+
+/// Pure, platform-neutral state machine for the embedded audio engine.
 struct ExclusiveStateMachine {
     snapshot: ExclusiveStatusSnapshot,
     broker_status_generation: u64,
     current_intent_token: WireGuid,
-    last_external_broker_generation: u64,
+    broker_ready: bool,
+    failed_release_pid: Option<u32>,
+    output_endpoint: String,
+    playing_item: Option<u64>,
+    playing_revisions: Option<(u64, u64)>,
+    output_observation: Option<(u64, Instant)>,
     next_transport_epoch: u64,
     pending_arm_epoch: Option<u64>,
     active_seek_epoch: u64,
     disable_pending_since: Option<Instant>,
     config_dirty_for_agent: bool,
-    pending_controller_buffer_push: bool,
-    pending_controller_resampling_push: bool,
-    pending_controller_enabled_push: bool,
     pending_transport: VecDeque<(ExclusiveTransportEvent, u64)>,
 }
 
@@ -498,15 +514,17 @@ impl ExclusiveStateMachine {
             snapshot: ExclusiveStatusSnapshot::default(),
             broker_status_generation: 0,
             current_intent_token: fallback_non_zero_guid(),
-            last_external_broker_generation: 0,
+            broker_ready: false,
+            failed_release_pid: None,
+            output_endpoint: String::new(),
+            playing_item: None,
+            playing_revisions: None,
+            output_observation: None,
             next_transport_epoch: 0,
             pending_arm_epoch: None,
             active_seek_epoch: 0,
             disable_pending_since: None,
             config_dirty_for_agent: false,
-            pending_controller_buffer_push: false,
-            pending_controller_resampling_push: false,
-            pending_controller_enabled_push: false,
             pending_transport: VecDeque::new(),
         }
     }
@@ -543,6 +561,8 @@ impl ExclusiveStateMachine {
         self.snapshot.allow_resampling = allow_resampling;
 
         if enabled_changed {
+            self.playing_item = None;
+            self.output_observation = None;
             self.current_intent_token = if rotated_token.is_zero() {
                 fallback_non_zero_guid()
             } else {
@@ -557,7 +577,9 @@ impl ExclusiveStateMachine {
                 self.snapshot.phase = if sandbox {
                     ExclusiveRuntimePhase::WaitingForAgent
                 } else if self.snapshot.external_broker {
-                    ExclusiveRuntimePhase::Connecting
+                    self.snapshot.last_error_code = WIRE_ERR_BROKER_UNAVAILABLE;
+                    self.snapshot.last_error_text = localize_error_category(WIRE_ERR_BROKER_UNAVAILABLE, 0);
+                    ExclusiveRuntimePhase::FailedOff
                 } else if self.snapshot.connected_agent_pid.is_some() {
                     ExclusiveRuntimePhase::WaitingForStream
                 } else {
@@ -570,8 +592,7 @@ impl ExclusiveStateMachine {
                 self.pending_arm_epoch = None;
                 self.active_seek_epoch = 0;
                 let has_live_session = !sandbox
-                    && (self.snapshot.connected_agent_pid.is_some()
-                        || self.snapshot.external_broker)
+                    && self.snapshot.connected_agent_pid.is_some()
                     && !matches!(
                         self.snapshot.phase,
                         ExclusiveRuntimePhase::Off
@@ -590,15 +611,6 @@ impl ExclusiveStateMachine {
 
         if !sandbox {
             self.config_dirty_for_agent = true;
-            if buffer_changed {
-                self.pending_controller_buffer_push = true;
-            }
-            if resampling_changed {
-                self.pending_controller_resampling_push = true;
-            }
-            if enabled_changed {
-                self.pending_controller_enabled_push = true;
-            }
         }
 
         ConfigDiff {
@@ -609,15 +621,73 @@ impl ExclusiveStateMachine {
         }
     }
 
+    fn apply_route(
+        &mut self,
+        request: OutputRequest<'_>,
+        token: WireGuid,
+        sandbox: bool,
+    ) -> bool {
+        // A binding lasts for a complete enable/disable cycle. Never hot-swap
+        // a callback driver while a previous stream may still own its buffers.
+        if self.failed_release_pid.is_some() {
+            return false;
+        }
+        if request.enabled && (self.snapshot.phase == ExclusiveRuntimePhase::DisablePending
+            || (self.snapshot.desired_enabled && self.output_endpoint != request.endpoint))
+        {
+            return false;
+        }
+        let invalid = request.enabled && !request.endpoint.is_empty() && !request.registered;
+        let active = request.enabled && !invalid;
+        let starting = active && !self.snapshot.desired_enabled;
+        let mut changed = self.apply_config(
+            active, request.buffer_ms, request.allow_resampling, token, sandbox,
+        ).changed;
+        if invalid {
+            changed |= self.on_runtime_error(
+                WIRE_ERR_ENDPOINT_UNAVAILABLE, 0, ExclusiveRuntimePhase::FailedOff,
+            );
+        } else if !active && !self.snapshot.desired_enabled
+            && self.snapshot.phase == ExclusiveRuntimePhase::FailedOff
+            && self.snapshot.last_error_code == WIRE_ERR_ENDPOINT_UNAVAILABLE
+        {
+            changed |= self.on_runtime_error(WIRE_ERR_NONE, 0, ExclusiveRuntimePhase::Off);
+        }
+        if active && self.output_endpoint != request.endpoint {
+            self.output_endpoint = request.endpoint.to_owned();
+            changed = true;
+        }
+        if starting && !sandbox && self.snapshot.connected_agent_pid.is_some() {
+            self.replay_transport();
+        }
+        changed
+    }
+
+    fn replay_transport(&mut self) {
+        let Some(pid) = self.snapshot.connected_agent_pid else { return };
+        if !self.snapshot.desired_enabled || crate::paths::is_test_sandbox() {
+            return;
+        }
+        if let Some((playing, queue_item)) = crate::am_agent::exclusive_transport_snapshot(pid) {
+            self.enqueue_transport(ExclusiveTransportEvent::PlaybackState { playing, queue_item });
+        }
+    }
+
     fn on_agent_connected(&mut self, agent_pid: u32, intent_token: WireGuid) {
         self.snapshot.external_broker = false;
         self.snapshot.connected_agent_pid = Some(agent_pid);
+        self.output_observation = None;
         self.current_intent_token = if intent_token.is_zero() {
             fallback_non_zero_guid()
         } else {
             intent_token
         };
         self.broker_status_generation = 0;
+        if self.failed_release_pid == Some(agent_pid) {
+            self.config_dirty_for_agent = true;
+            return;
+        }
+        self.failed_release_pid = None;
         self.snapshot.format_text.clear();
         self.snapshot.mode_detail.clear();
         self.snapshot.last_error_code = WIRE_ERR_NONE;
@@ -630,14 +700,24 @@ impl ExclusiveStateMachine {
             ExclusiveRuntimePhase::Off
         };
         self.config_dirty_for_agent = true;
+        self.replay_transport();
     }
 
     fn on_agent_disconnected(&mut self) {
+        self.output_observation = None;
+        self.playing_item = None;
+        self.playing_revisions = None;
+        self.pending_transport.clear();
+        self.pending_arm_epoch = None;
+        self.active_seek_epoch = 0;
         let was_connected = self.snapshot.connected_agent_pid.take().is_some();
         self.snapshot.format_text.clear();
         self.snapshot.mode_detail.clear();
         self.disable_pending_since = None;
         self.config_dirty_for_agent = false;
+        if self.failed_release_pid.is_some() {
+            return;
+        }
         if self.snapshot.desired_enabled {
             self.snapshot.phase = ExclusiveRuntimePhase::WaitingForAgent;
             if was_connected {
@@ -667,12 +747,20 @@ impl ExclusiveStateMachine {
         msg.generation = self.broker_status_generation;
         msg.state = if self.snapshot.desired_enabled {
             WIRE_STATE_WAITING_FOR_STREAM
+        } else if ASIO_AVAILABLE && self.snapshot.phase == ExclusiveRuntimePhase::DisablePending {
+            // The pipe worker may coalesce On -> Off before the first write.
+            // Request one acknowledgement even from an already idle runtime.
+            // Ordinary Off snapshots on connect must remain silent.
+            WIRE_STATE_DISABLE_PENDING
         } else {
             WIRE_STATE_OFF
         };
         msg.hardware_buffer_ms = self.snapshot.hardware_buffer_ms;
         msg.enabled_intent = u8::from(self.snapshot.desired_enabled);
         msg.allow_resampling = u8::from(self.snapshot.allow_resampling);
+        if self.snapshot.desired_enabled {
+            msg.endpoint_id = encode_utf16_fixed_buf(&self.output_endpoint);
+        }
         msg
     }
 
@@ -684,7 +772,7 @@ impl ExclusiveStateMachine {
         }
         let role = msg.role;
         let msg_type = msg.msg_type;
-        if role != WIRE_ROLE_AGENT {
+        if role != WIRE_ROLE_AGENT || msg.minor != IPC_PROTOCOL_MINOR {
             return false;
         }
         if !matches!(msg_type, WIRE_MSG_STATUS_CHANGED | WIRE_MSG_ATTEMPT_FAILED) {
@@ -692,12 +780,38 @@ impl ExclusiveStateMachine {
         }
 
         let req_id = msg.request_id;
-        if req_id != self.current_intent_token {
+        if req_id != self.current_intent_token || Some(msg.sender_pid) != self.snapshot.connected_agent_pid {
             return false;
         }
 
+        if self.failed_release_pid.is_some() {
+            return false;
+        }
         let prev = self.snapshot.clone();
+        if msg.error == WIRE_ERR_ENDPOINT_RELEASE_FAILED {
+            // A driver can fail to relinquish its device even after the user
+            // turned output off. Keep the fault visible until a fresh service.
+            self.failed_release_pid = self.snapshot.connected_agent_pid;
+            self.snapshot.desired_enabled = false;
+            self.disable_pending_since = None;
+            self.playing_item = None;
+            self.playing_revisions = None;
+            self.output_observation = None;
+            self.pending_transport.clear();
+            self.on_runtime_error(msg.error, msg.hresult, ExclusiveRuntimePhase::FailedOff);
+            return self.snapshot != prev;
+        }
         let wire_state = msg.state;
+        // The last callback of the previous stream can cross the instant
+        // when the agent adopts the new request ID. Only an explicit Off
+        // confirms the release. A late probe must not allow a re-enable.
+        if !self.snapshot.desired_enabled
+            && (msg_type != WIRE_MSG_STATUS_CHANGED || wire_state != WIRE_STATE_OFF)
+        {
+            return false;
+        }
+        let previous_item = self.output_observation.map(|(item, _)| item);
+        self.output_observation = None;
         let wire_err = msg.error;
         let wire_hr = msg.hresult;
         let fmt_text = msg.decode_format().trim().to_string();
@@ -710,6 +824,17 @@ impl ExclusiveStateMachine {
                 self.snapshot.phase = next_phase;
                 match next_phase {
                     ExclusiveRuntimePhase::Active => {
+                        let endpoint = msg.endpoint_id;
+                        let route = decode_utf16_fixed_buf(&endpoint);
+                        let matches = if self.output_endpoint.is_empty() {
+                            !route.starts_with("asio:") && !fmt_text.starts_with("ASIO / ")
+                        } else {
+                            route.eq_ignore_ascii_case(&self.output_endpoint) && fmt_text.starts_with("ASIO / ")
+                        };
+                        if !matches {
+                            return self.on_runtime_error(WIRE_ERR_DEVICE_CHANGED, 0, ExclusiveRuntimePhase::FailedOff);
+                        }
+                        self.output_observation = self.correlated_item(msg).map(|item| (item, Instant::now()));
                         self.disable_pending_since = None;
                         self.snapshot.format_text = fmt_text;
                         self.snapshot.mode_detail = detail_text;
@@ -735,7 +860,11 @@ impl ExclusiveStateMachine {
                     _ => {
                         self.snapshot.format_text = fmt_text;
                         self.snapshot.mode_detail = detail_text;
-                        if wire_err != WIRE_ERR_NONE || wire_hr < 0 {
+                        if wire_err == WIRE_ERR_NONE && wire_hr >= 0 {
+                            self.snapshot.last_error_code = WIRE_ERR_NONE;
+                            self.snapshot.last_hresult = 0;
+                            self.snapshot.last_error_text.clear();
+                        } else {
                             self.snapshot.last_error_code = wire_err;
                             self.snapshot.last_hresult = wire_hr;
                             self.snapshot.last_error_text =
@@ -745,9 +874,6 @@ impl ExclusiveStateMachine {
                 }
             }
             WIRE_MSG_ATTEMPT_FAILED => {
-                if !self.snapshot.desired_enabled {
-                    return false;
-                }
                 self.snapshot.phase = if wire_state == WIRE_STATE_FAILED_OFF {
                     ExclusiveRuntimePhase::FailedOff
                 } else {
@@ -762,126 +888,64 @@ impl ExclusiveStateMachine {
             _ => {}
         }
 
-        self.snapshot != prev
+        self.snapshot != prev || self.output_observation.map(|(item, _)| item) != previous_item
     }
 
-    fn on_external_broker_connected(&mut self) -> bool {
-        let prev = self.snapshot.clone();
-        self.snapshot.external_broker = true;
-        self.last_external_broker_generation = 0;
-        self.pending_controller_buffer_push = true;
-        self.pending_controller_resampling_push = true;
-        self.pending_controller_enabled_push = true;
-        self.disable_pending_since = None;
-        self.snapshot.last_error_code = WIRE_ERR_NONE;
-        self.snapshot.last_hresult = 0;
-        self.snapshot.last_error_text.clear();
-        self.snapshot.phase = if self.snapshot.desired_enabled {
-            ExclusiveRuntimePhase::Connecting
-        } else {
-            ExclusiveRuntimePhase::Off
-        };
-        self.snapshot != prev
+    // A delayed Active can arrive after a new Playing (even for the same
+    // recording). Only the agent that observed our current transport interval
+    // can identify its own output as a measurement of this queue entry.
+    fn correlated_item(&self, msg: &WireIpcMessage) -> Option<u64> {
+        let item = self.playing_item?;
+        let (first, latest) = self.playing_revisions?;
+        let revision = msg.generation;
+        if revision == 0 || !(first..=latest).contains(&revision) {
+            return None;
+        }
+        let tag = msg.endpoint_name;
+        (decode_utf16_fixed_buf(&tag) == format!("pqi:{item}")).then_some(item)
     }
 
-    fn on_external_broker_disconnected(&mut self) -> bool {
-        let prev = self.snapshot.clone();
-        self.snapshot.external_broker = false;
-        self.snapshot.connected_agent_pid = None;
-        self.snapshot.format_text.clear();
-        self.snapshot.mode_detail.clear();
-        self.disable_pending_since = None;
-        self.snapshot.phase = if self.snapshot.desired_enabled {
-            ExclusiveRuntimePhase::WaitingForAgent
-        } else {
-            ExclusiveRuntimePhase::Off
-        };
-        self.snapshot != prev
-    }
-
-    /// Mirrors an incoming `StatusChanged` / `AttemptFailed` from an external standalone
-    /// `AMExclusive` Broker (`Role::Broker`). Filters stale generations strictly.
-    fn on_external_broker_message(&mut self, msg: &WireIpcMessage) -> bool {
-        if !msg.is_valid() {
-            return false;
-        }
-        let role = msg.role;
-        let msg_type = msg.msg_type;
-        if role != WIRE_ROLE_BROKER {
-            return false;
-        }
-        if !matches!(msg_type, WIRE_MSG_STATUS_CHANGED | WIRE_MSG_ATTEMPT_FAILED) {
-            return false;
-        }
-
-        let gen = msg.generation;
-        if gen < self.last_external_broker_generation {
-            return false;
-        }
-        self.last_external_broker_generation = gen;
-
-        let prev = self.snapshot.clone();
-        self.snapshot.external_broker = true;
-        let agent_pid = msg.agent_pid;
-        self.snapshot.connected_agent_pid = (agent_pid != 0).then_some(agent_pid);
-
-        let wire_state = msg.state;
-        let wire_err = msg.error;
-        let wire_hr = msg.hresult;
-        let fmt_text = msg.decode_format().trim().to_string();
-        let detail_text = msg.decode_detail().trim().to_string();
-
-        if msg_type == WIRE_MSG_ATTEMPT_FAILED {
-            if self.snapshot.desired_enabled {
-                self.snapshot.phase = if wire_state == WIRE_STATE_FAILED_OFF {
-                    ExclusiveRuntimePhase::FailedOff
-                } else {
-                    ExclusiveRuntimePhase::WaitingForStream
-                };
-                self.snapshot.format_text.clear();
-                self.snapshot.mode_detail.clear();
-                self.snapshot.last_error_code = wire_err;
-                self.snapshot.last_hresult = wire_hr;
-                self.snapshot.last_error_text = logged_error_text(wire_err, wire_hr);
-            }
-        } else {
-            let next_phase = map_wire_runtime_state(wire_state, self.snapshot.desired_enabled);
-            self.snapshot.phase = next_phase;
-            if next_phase == ExclusiveRuntimePhase::Active {
-                self.disable_pending_since = None;
-                self.snapshot.format_text = fmt_text;
-                self.snapshot.mode_detail = detail_text;
-                self.snapshot.last_error_code = WIRE_ERR_NONE;
-                self.snapshot.last_hresult = 0;
-                self.snapshot.last_error_text.clear();
-            } else if next_phase == ExclusiveRuntimePhase::Off {
-                self.disable_pending_since = None;
-                self.snapshot.format_text.clear();
-                self.snapshot.mode_detail.clear();
-                if wire_err == WIRE_ERR_NONE && wire_hr >= 0 {
-                    self.snapshot.last_error_code = WIRE_ERR_NONE;
-                    self.snapshot.last_hresult = 0;
-                    self.snapshot.last_error_text.clear();
-                } else {
-                    self.snapshot.last_error_code = wire_err;
-                    self.snapshot.last_hresult = wire_hr;
-                    self.snapshot.last_error_text = logged_error_text(wire_err, wire_hr);
-                }
-            } else {
-                self.snapshot.format_text = fmt_text;
-                self.snapshot.mode_detail = detail_text;
-                if wire_err != WIRE_ERR_NONE || wire_hr < 0 {
-                    self.snapshot.last_error_code = wire_err;
-                    self.snapshot.last_hresult = wire_hr;
-                    self.snapshot.last_error_text = logged_error_text(wire_err, wire_hr);
-                }
+    // Never attach to an unrelated controller. Block the watcher until we own
+    // the broker, including during startup and after another player exits.
+    fn broker_ownership(&mut self, owned: bool) -> bool {
+        let previous = self.snapshot.clone();
+        self.broker_ready = owned;
+        self.snapshot.external_broker = !owned;
+        if self.snapshot.desired_enabled {
+            if !owned {
+                self.on_runtime_error(WIRE_ERR_BROKER_UNAVAILABLE, 0, ExclusiveRuntimePhase::FailedOff);
+                self.pending_transport.clear();
+                self.playing_item = None;
+                self.output_observation = None;
+            } else if self.snapshot.last_error_code == WIRE_ERR_BROKER_UNAVAILABLE {
+                self.on_runtime_error(WIRE_ERR_NONE, 0, ExclusiveRuntimePhase::WaitingForAgent);
             }
         }
+        previous != self.snapshot
+    }
 
-        self.snapshot != prev
+    fn confirmed_output(&self, pid: u32, item: u64, since: Instant) -> Option<String> {
+        let (observed_item, observed_at) = self.output_observation?;
+        if item == 0 || pid == 0 || item != observed_item || observed_at < since
+            || !self.snapshot.desired_enabled || self.snapshot.external_broker
+            || self.snapshot.phase != ExclusiveRuntimePhase::Active
+            || self.snapshot.connected_agent_pid != Some(pid) || self.playing_item != Some(item)
+        {
+            return None;
+        }
+        let (device, format) = self.snapshot.format_text.split_once(" / ")?;
+        let expected = if self.output_endpoint.is_empty() { "WASAPI" } else { "ASIO" };
+        if device != expected || format.is_empty() {
+            return None;
+        }
+        let output = format.rsplit(" -> ").next()?;
+        Some(format!("{device} · {output}"))
     }
 
     fn on_runtime_error(&mut self, err_code: u16, hr: i32, phase: ExclusiveRuntimePhase) -> bool {
+        if self.failed_release_pid.is_some() && err_code != WIRE_ERR_ENDPOINT_RELEASE_FAILED {
+            return false;
+        }
         let prev = self.snapshot.clone();
         self.snapshot.phase = phase;
         self.snapshot.last_error_code = err_code;
@@ -902,9 +966,10 @@ impl ExclusiveStateMachine {
                 .is_some_and(|t0| now.saturating_duration_since(t0) >= DISABLE_PENDING_SETTLE_TIMEOUT)
         {
             self.disable_pending_since = None;
-            self.snapshot.phase = ExclusiveRuntimePhase::Off;
-            self.snapshot.format_text.clear();
-            self.snapshot.mode_detail.clear();
+            // Never advertise a free endpoint while the driver call may be
+            // blocked. Remain pending until Off, a fault, or disconnection.
+            self.snapshot.last_error_code = WIRE_ERR_TIMEOUT;
+            self.snapshot.last_error_text = localize_error_category(WIRE_ERR_TIMEOUT, 0);
             return true;
         }
         false
@@ -950,7 +1015,21 @@ impl ExclusiveStateMachine {
     }
 
     fn enqueue_transport(&mut self, ev: ExclusiveTransportEvent) -> u64 {
+        let next = match ev {
+            ExclusiveTransportEvent::PlaybackState { playing: true, queue_item } if queue_item != 0 => Some(queue_item),
+            ExclusiveTransportEvent::SeekBegin | ExclusiveTransportEvent::SeekCommit => self.playing_item,
+            _ => None,
+        };
         let gen = self.allocate_transport_generation(ev);
+        if self.playing_item != next {
+            self.output_observation = None;
+            self.playing_item = next;
+            self.playing_revisions = next.map(|_| (gen, gen));
+        } else if matches!(ev, ExclusiveTransportEvent::PlaybackState { playing: true, .. }) {
+            if let Some((_, latest)) = self.playing_revisions.as_mut() {
+                *latest = gen;
+            }
+        }
         if self.pending_transport.len() >= MAX_PENDING_TRANSPORT_EVENTS {
             // Drop oldest non-SeekCommit entry if saturated.
             if let Some(pos) = self
@@ -1095,7 +1174,17 @@ pub fn register_wake_hwnd(hwnd: usize) {
     WAKE_HWND.store(hwnd, Ordering::Release);
 }
 
-/// Fast, short-lock read of the current WASAPI Exclusive runtime status for the UI render loop.
+/// An output report from a previous track, a different agent or a paused
+/// queue is not evidence about the track shown in the quality inspector.
+pub(crate) fn live_output_for_agent(
+    agent_pid: u32,
+    pqi_id: u64,
+    track_started_at: Instant,
+) -> Option<String> {
+    ENGINE_STATE.try_lock().ok()?.confirmed_output(agent_pid, pqi_id, track_started_at)
+}
+
+/// Fast, short-lock read of the exclusive audio status for the UI render loop.
 pub fn status_snapshot() -> ExclusiveStatusSnapshot {
     lock_state().snapshot()
 }
@@ -1113,49 +1202,56 @@ pub fn sync_config(
     hardware_buffer_ms: u32,
     allow_resampling: bool,
 ) {
-    let effective_enabled = enabled && backend_is_am_native;
-    let clamped_ms = clamp_hardware_buffer_ms(hardware_buffer_ms);
+    sync_output_config(enabled, backend_is_am_native, hardware_buffer_ms, allow_resampling, "");
+}
+
+/// Empty selects the Windows default in WASAPI exclusive mode. Any other
+/// endpoint has to match a registered, canonical x64 ASIO driver exactly.
+pub fn sync_output_config(
+    enabled: bool,
+    backend_is_am_native: bool,
+    hardware_buffer_ms: u32,
+    allow_resampling: bool,
+    endpoint: &str,
+) {
+    let requested = enabled && backend_is_am_native;
     let sandbox = crate::paths::is_test_sandbox();
-
-    EFFECTIVE_ENABLED.store(effective_enabled, Ordering::Release);
-
-    let rotated_token = win_runtime::new_non_zero_guid();
-    let diff = {
+    let retained = requested && !endpoint.is_empty() && {
+        let st = lock_state();
+        st.snapshot.desired_enabled && st.output_endpoint == endpoint
+    };
+    // Avoid registry IO on the render path. The audio engine also revalidates
+    // the selected driver before opening it. A corrupt ID never means WASAPI.
+    let registered = retained || (requested && !endpoint.is_empty() && ASIO_AVAILABLE
+        && !sandbox && drivers::is_registered(endpoint));
+    let request = OutputRequest {
+        enabled: requested, buffer_ms: hardware_buffer_ms,
+        allow_resampling, endpoint, registered,
+    };
+    let token = win_runtime::new_non_zero_guid();
+    let (changed, active) = {
         let mut st = lock_state();
-        st.apply_config(
-            effective_enabled,
-            clamped_ms,
-            allow_resampling,
-            rotated_token,
-            sandbox,
-        )
+        let changed = st.apply_route(request, token, sandbox);
+        let active = st.snapshot.desired_enabled;
+        EFFECTIVE_ENABLED.store(active, Ordering::Release);
+        (changed, active)
     };
 
-    if diff.changed {
+    if changed {
         bump_state_rev();
     }
-
-    if sandbox {
-        if diff.changed {
-            wake_ui();
-        }
-        return;
-    }
-
-    if effective_enabled {
+    if !sandbox && active {
         win_runtime::ensure_runtime_started();
     }
-
-    if diff.changed {
-        if WORKER_STARTED.load(Ordering::Acquire) {
+    if changed {
+        if !sandbox && WORKER_STARTED.load(Ordering::Acquire) {
             win_runtime::signal_runtime_wake();
         }
         wake_ui();
     }
 }
 
-/// Emits a non-blocking transport intent to the active `AMPLibraryAgent.exe` hook (or
-/// external `AMExclusive` broker). O(1) atomic no-op when disabled or never started.
+/// Emits an intent to the embedded audio engine, never to an external broker.
 pub fn notify_transport(ev: ExclusiveTransportEvent) {
     if !EFFECTIVE_ENABLED.load(Ordering::Acquire) || !WORKER_STARTED.load(Ordering::Acquire) {
         return;
@@ -1165,7 +1261,9 @@ pub fn notify_transport(ev: ExclusiveTransportEvent) {
     }
     {
         let mut st = lock_state();
-        st.enqueue_transport(ev);
+        if st.snapshot.desired_enabled && !st.snapshot.external_broker {
+            st.enqueue_transport(ev);
+        }
     }
     win_runtime::signal_runtime_wake();
 }
@@ -1201,15 +1299,16 @@ mod win_runtime {
     use std::sync::Condvar;
     use std::thread;
 
+    #[cfg(all(target_arch = "x86_64", target_env = "msvc"))]
+    const AM_EXCLUSIVE_HOOK_DLL_BYTES: &[u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/am_exclusive_hook.dll"));
+    #[cfg(not(all(target_arch = "x86_64", target_env = "msvc")))]
     const AM_EXCLUSIVE_HOOK_DLL_BYTES: &[u8] = include_bytes!("../c_proxy/am_exclusive_hook.dll");
     const APPLE_MUSIC_PACKAGE_FAMILY: &str = "AppleInc.AppleMusicWin_nzyj5cx40ttqa";
 
     type Handle = *mut c_void;
     const INVALID_HANDLE_VALUE: Handle = -1isize as Handle;
 
-    const GENERIC_READ: u32 = 0x8000_0000;
-    const GENERIC_WRITE: u32 = 0x4000_0000;
-    const OPEN_EXISTING: u32 = 3;
     const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
     const FILE_FLAG_FIRST_PIPE_INSTANCE: u32 = 0x0008_0000;
     const PIPE_ACCESS_DUPLEX: u32 = 0x0000_0003;
@@ -1222,10 +1321,8 @@ mod win_runtime {
     const ERROR_SUCCESS: u32 = 0;
     const ERROR_ACCESS_DENIED: u32 = 5;
     const ERROR_BAD_LENGTH: u32 = 24;
-    const ERROR_BROKEN_PIPE: u32 = 109;
     const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
     const ERROR_PIPE_BUSY: u32 = 231;
-    const ERROR_NO_DATA: u32 = 232;
     const ERROR_MORE_DATA: u32 = 234;
     const ERROR_PIPE_CONNECTED: u32 = 535;
     const ERROR_IO_PENDING: u32 = 997;
@@ -1367,22 +1464,7 @@ mod win_runtime {
         fn ConnectNamedPipe(h_named_pipe: Handle, lp_overlapped: *mut Overlapped) -> i32;
         fn DisconnectNamedPipe(h_named_pipe: Handle) -> i32;
         fn WaitNamedPipeW(lp_named_pipe_name: *const u16, n_time_out: u32) -> i32;
-        fn SetNamedPipeHandleState(
-            h_named_pipe: Handle,
-            lp_mode: *const u32,
-            lp_max_collection_count: *const u32,
-            lp_collect_data_timeout: *const u32,
-        ) -> i32;
         fn GetNamedPipeClientProcessId(pipe: Handle, client_process_id: *mut u32) -> i32;
-        fn CreateFileW(
-            lp_file_name: *const u16,
-            dw_desired_access: u32,
-            dw_share_mode: u32,
-            lp_security_attributes: *const SecurityAttributes,
-            dw_creation_disposition: u32,
-            dw_flags_and_attributes: u32,
-            h_template_file: Handle,
-        ) -> Handle;
         fn ReadFile(
             h_file: Handle,
             lp_buffer: *mut c_void,
@@ -2311,8 +2393,17 @@ mod win_runtime {
         if hello_type != WIRE_MSG_HELLO
             || hello_role != WIRE_ROLE_AGENT
             || hello_sender_pid != client_pid
-            || hello_minor < 2
+            || !hello.compatible_agent()
         {
+            if hello_type == WIRE_MSG_HELLO && hello_role == WIRE_ROLE_AGENT
+                && hello_sender_pid == client_pid && EFFECTIVE_ENABLED.load(Ordering::Acquire)
+                && lock_state().on_runtime_error(
+                    WIRE_ERR_PROTOCOL_VERSION_MISMATCH, 0, ExclusiveRuntimePhase::FailedOff,
+                )
+            {
+                bump_state_rev();
+                wake_ui();
+            }
             crate::logger::warn(
                 "am_exclusive",
                 &format!(
@@ -2324,6 +2415,9 @@ mod win_runtime {
 
         let mut ack = make_timestamped_message(WIRE_MSG_HELLO_ACK, WIRE_ROLE_BROKER, hello_req_id);
         ack.agent_pid = client_pid;
+        if ASIO_AVAILABLE {
+            ack.set_detail(AUDIO_CONTRACT);
+        }
         if !write_message_overlapped(pipe, &ack, write_ev, 1_000) {
             return;
         }
@@ -2572,282 +2666,6 @@ mod win_runtime {
         }
     }
 
-    fn flush_external_controller_outbound(pipe: Handle, write_ev: Handle) -> bool {
-        let (push_buf, push_res, push_en, enabled, buf_ms, allow_res, intents) = {
-            let mut st = lock_state();
-            let pb = std::mem::take(&mut st.pending_controller_buffer_push);
-            let pr = std::mem::take(&mut st.pending_controller_resampling_push);
-            let pe = std::mem::take(&mut st.pending_controller_enabled_push);
-            let mut intents = Vec::new();
-            while let Some(item) = st.pending_transport.pop_front() {
-                intents.push(item);
-            }
-            (
-                pb,
-                pr,
-                pe,
-                st.snapshot.desired_enabled,
-                st.snapshot.hardware_buffer_ms,
-                st.snapshot.allow_resampling,
-                intents,
-            )
-        };
-
-        let my_pid = unsafe { GetCurrentProcessId() };
-        if push_buf {
-            let mut msg = make_timestamped_message(
-                WIRE_MSG_SET_HARDWARE_BUFFER,
-                WIRE_ROLE_CONTROLLER,
-                new_non_zero_guid(),
-            );
-            msg.ui_pid = my_pid;
-            msg.hardware_buffer_ms = buf_ms;
-            if !write_message_overlapped(pipe, &msg, write_ev, 500) {
-                return false;
-            }
-        }
-        if push_res {
-            let mut msg = make_timestamped_message(
-                WIRE_MSG_SET_ALLOW_RESAMPLING,
-                WIRE_ROLE_CONTROLLER,
-                new_non_zero_guid(),
-            );
-            msg.ui_pid = my_pid;
-            msg.allow_resampling = u8::from(allow_res);
-            if !write_message_overlapped(pipe, &msg, write_ev, 500) {
-                return false;
-            }
-        }
-        if push_en {
-            let mut msg = make_timestamped_message(
-                WIRE_MSG_SET_ENABLED,
-                WIRE_ROLE_CONTROLLER,
-                new_non_zero_guid(),
-            );
-            msg.ui_pid = my_pid;
-            msg.enabled_intent = u8::from(enabled);
-            msg.hardware_buffer_ms = buf_ms;
-            msg.allow_resampling = u8::from(allow_res);
-            if !write_message_overlapped(pipe, &msg, write_ev, 500) {
-                return false;
-            }
-        }
-        for (ev, gen) in intents {
-            let mut msg = make_timestamped_message(
-                WIRE_MSG_TRANSPORT_INTENT,
-                WIRE_ROLE_CONTROLLER,
-                new_non_zero_guid(),
-            );
-            msg.ui_pid = my_pid;
-            msg.generation = gen;
-            msg.set_detail(&format_transport_intent_detail(ev));
-            if !write_message_overlapped(pipe, &msg, write_ev, 300) {
-                return false;
-            }
-        }
-        true
-    }
-
-    fn run_external_controller_session(
-        pipe_name_w: &[u16],
-        read_ev: Handle,
-        write_ev: Handle,
-        wake_ev: Handle,
-    ) -> bool {
-        let Some(pipe) = OwnedHandle::new(unsafe {
-            CreateFileW(
-                pipe_name_w.as_ptr(),
-                GENERIC_READ | GENERIC_WRITE,
-                0,
-                null(),
-                OPEN_EXISTING,
-                FILE_FLAG_OVERLAPPED,
-                null_mut(),
-            )
-        }) else {
-            return false;
-        };
-
-        let mode = PIPE_READMODE_MESSAGE;
-        if unsafe { SetNamedPipeHandleState(pipe.raw(), &mode, null(), null()) == 0 } {
-            return false;
-        }
-
-        let my_pid = unsafe { GetCurrentProcessId() };
-        let mut hello = make_timestamped_message(
-            WIRE_MSG_HELLO,
-            WIRE_ROLE_CONTROLLER,
-            new_non_zero_guid(),
-        );
-        hello.ui_pid = my_pid;
-        if !write_message_overlapped(pipe.raw(), &hello, write_ev, 1_000) {
-            return false;
-        }
-        let Some(ack) = read_message_overlapped_timeout(pipe.raw(), read_ev, wake_ev, 2_000) else {
-            return false;
-        };
-        let ack_type = ack.msg_type;
-        let ack_role = ack.role;
-        if ack_type != WIRE_MSG_HELLO_ACK || ack_role != WIRE_ROLE_BROKER {
-            return false;
-        }
-
-        if lock_state().on_external_broker_connected() {
-            bump_state_rev();
-            wake_ui();
-        }
-        crate::logger::info(
-            "am_exclusive",
-            "Attached as Role::Controller to external standalone AMExclusive broker",
-        );
-
-        if !flush_external_controller_outbound(pipe.raw(), write_ev) {
-            if lock_state().on_external_broker_disconnected() {
-                bump_state_rev();
-                wake_ui();
-            }
-            return true;
-        }
-        let mut get_status = make_timestamped_message(
-            WIRE_MSG_GET_STATUS,
-            WIRE_ROLE_CONTROLLER,
-            new_non_zero_guid(),
-        );
-        get_status.ui_pid = my_pid;
-        let _ = write_message_overlapped(pipe.raw(), &get_status, write_ev, 500);
-
-        let mut raw = [0u8; 1680];
-        let mut read_ov = Overlapped::with_event(read_ev);
-        let mut read_pending = false;
-
-        loop {
-            if STOP_REQUESTED.load(Ordering::Acquire) {
-                break;
-            }
-            if !read_pending {
-                unsafe {
-                    let _ = ResetEvent(read_ev);
-                    read_ov = Overlapped::with_event(read_ev);
-                    let mut bytes_read: u32 = 0;
-                    let ok = ReadFile(
-                        pipe.raw(),
-                        raw.as_mut_ptr() as *mut c_void,
-                        raw.len() as u32,
-                        &mut bytes_read,
-                        &mut read_ov,
-                    );
-                    if ok != 0 {
-                        if bytes_read as usize == raw.len() {
-                            let incoming = WireIpcMessage::from_bytes(&raw);
-                            if incoming.is_valid() {
-                                let t = incoming.msg_type;
-                                if t == WIRE_MSG_GOODBYE {
-                                    break;
-                                }
-                                if lock_state().on_external_broker_message(&incoming) {
-                                    bump_state_rev();
-                                    wake_ui();
-                                }
-                            }
-                            continue;
-                        } else {
-                            break;
-                        }
-                    }
-                    let gle = GetLastError();
-                    if gle == ERROR_IO_PENDING {
-                        read_pending = true;
-                    } else if gle == ERROR_MORE_DATA {
-                        continue;
-                    } else if matches!(gle, ERROR_BROKEN_PIPE | ERROR_NO_DATA) {
-                        break;
-                    } else {
-                        break;
-                    }
-                }
-            }
-
-            let handles = [read_ev, wake_ev];
-            let wait_ms = broker_wait_timeout_ms();
-            let wait = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, wait_ms) };
-            match wait {
-                WAIT_OBJECT_0 => {
-                    read_pending = false;
-                    let mut bytes_read: u32 = 0;
-                    let ok = unsafe {
-                        GetOverlappedResult(pipe.raw(), &mut read_ov, &mut bytes_read, 0) != 0
-                    };
-                    if !ok || bytes_read as usize != raw.len() {
-                        break;
-                    }
-                    let incoming = WireIpcMessage::from_bytes(&raw);
-                    if incoming.is_valid() {
-                        let t = incoming.msg_type;
-                        if t == WIRE_MSG_GOODBYE {
-                            break;
-                        }
-                        if lock_state().on_external_broker_message(&incoming) {
-                            bump_state_rev();
-                            wake_ui();
-                        }
-                    }
-                }
-                w if w == WAIT_OBJECT_0 + 1 => {
-                    unsafe {
-                        let _ = ResetEvent(wake_ev);
-                    }
-                    if STOP_REQUESTED.load(Ordering::Acquire) {
-                        break;
-                    }
-                    if !flush_external_controller_outbound(pipe.raw(), write_ev) {
-                        break;
-                    }
-                }
-                WAIT_TIMEOUT => {
-                    if !flush_external_controller_outbound(pipe.raw(), write_ev) {
-                        break;
-                    }
-                    if lock_state().settle_disable_pending_if_expired(Instant::now()) {
-                        bump_state_rev();
-                        wake_ui();
-                    }
-                }
-                _ => break,
-            }
-        }
-
-        if STOP_REQUESTED.load(Ordering::Acquire) {
-            let mut disable = make_timestamped_message(
-                WIRE_MSG_SET_ENABLED,
-                WIRE_ROLE_CONTROLLER,
-                new_non_zero_guid(),
-            );
-            disable.ui_pid = my_pid;
-            disable.enabled_intent = 0;
-            let _ = write_message_overlapped(pipe.raw(), &disable, write_ev, 150);
-            let mut bye = make_timestamped_message(
-                WIRE_MSG_GOODBYE,
-                WIRE_ROLE_CONTROLLER,
-                new_non_zero_guid(),
-            );
-            bye.ui_pid = my_pid;
-            let _ = write_message_overlapped(pipe.raw(), &bye, write_ev, 100);
-            unsafe {
-                let _ = FlushFileBuffers(pipe.raw());
-            }
-        }
-
-        if read_pending {
-            cancel_and_drain_overlapped(pipe.raw(), &mut read_ov);
-        }
-
-        if lock_state().on_external_broker_disconnected() {
-            bump_state_rev();
-            wake_ui();
-        }
-        true
-    }
-
     fn broker_thread_main() {
         let _exit_signal = BrokerExitSignal;
         let Some(sid) = current_user_sid() else {
@@ -2912,6 +2730,10 @@ mod win_runtime {
             };
 
             if let Some(server_pipe) = OwnedHandle::new(raw_pipe) {
+                if lock_state().broker_ownership(true) {
+                    bump_state_rev();
+                    wake_ui();
+                }
                 notify_watcher();
                 run_embedded_broker_loop(
                     server_pipe,
@@ -2929,10 +2751,11 @@ mod win_runtime {
                 || gle == ERROR_PIPE_BUSY
                 || unsafe { WaitNamedPipeW(pipe_name_w.as_ptr(), 150) != 0 };
             if external_detected {
-                if !run_external_controller_session(&pipe_name_w, read_ev.raw(), write_ev.raw(), wake_ev)
-                {
-                    thread::sleep(Duration::from_millis(500));
+                if lock_state().broker_ownership(false) {
+                    bump_state_rev();
+                    wake_ui();
                 }
+                unsafe { WaitForSingleObject(wake_ev, 1_000); }
             } else {
                 if lock_state().on_runtime_error(
                     WIRE_ERR_PIPE_UNAVAILABLE,
@@ -2968,7 +2791,7 @@ mod win_runtime {
             let (should_watch, buf_ms, allow_res) = {
                 let st = lock_state();
                 (
-                    st.snapshot.desired_enabled
+                    st.broker_ready && st.snapshot.desired_enabled
                         && st.snapshot.connected_agent_pid.is_none()
                         && !st.snapshot.external_broker,
                     st.snapshot.hardware_buffer_ms,
@@ -3188,7 +3011,7 @@ mod tests {
     use std::mem::{offset_of, size_of};
 
     #[test]
-    fn wire_ipc_message_size_and_offsets_match_cpp_protocol_2_2() {
+    fn wire_ipc_message_size_and_offsets_match_cpp_protocol_2_4() {
         assert_eq!(size_of::<WireGuid>(), 16);
         assert_eq!(size_of::<WireFileTime>(), 8);
         assert_eq!(size_of::<WireIpcMessage>(), 1680);
@@ -3324,7 +3147,7 @@ mod tests {
         assert!(bp.contains("允许兼容转换"));
         assert!(!bp.contains("0x"));
 
-        for code in 1..=WIRE_ERR_ENDPOINT_DRAIN_TIMEOUT {
+        for code in 1..=WIRE_ERR_ENDPOINT_RELEASE_FAILED {
             let text = localize_error_category(code, 0);
             assert!(!text.is_empty(), "missing localization for error code {code}");
         }
@@ -3407,40 +3230,185 @@ mod tests {
     }
 
     #[test]
-    fn external_broker_mode_filters_stale_generations() {
+    fn exclusive_endpoint_contract_and_legacy_rejection() {
+        let mut hello = WireIpcMessage::new(WIRE_MSG_HELLO, WIRE_ROLE_AGENT, 111, WireGuid::ZERO);
+        hello.set_detail(AUDIO_CONTRACT);
+        assert!(hello.compatible_agent());
+        hello.minor = IPC_PROTOCOL_MINOR - 1;
+        assert!(!hello.compatible_agent());
+        hello.minor = IPC_PROTOCOL_MINOR;
+        hello.set_detail("foreign");
+        assert_eq!(hello.compatible_agent(), !ASIO_AVAILABLE);
+        hello.set_detail(AUDIO_CONTRACT);
+        hello.role = WIRE_ROLE_UI;
+        assert!(!hello.compatible_agent());
+        hello.role = WIRE_ROLE_AGENT;
+        hello.msg_type = WIRE_MSG_HEARTBEAT;
+        assert!(!hello.compatible_agent());
+    }
+
+    const ASIO_FIXTURE: &str = "asio:{01234567-89AB-CDEF-0123-ABCDEF012345}";
+
+    fn request(enabled: bool, endpoint: &str, registered: bool) -> OutputRequest<'_> {
+        OutputRequest { enabled, buffer_ms: 20, allow_resampling: false, endpoint, registered }
+    }
+
+    #[test]
+    fn exclusive_endpoint_rejects_missing_drivers_and_prevents_hot_swap() {
         let mut sm = ExclusiveStateMachine::new();
-        sm.apply_config(true, 20, false, fallback_non_zero_guid(), false);
-        assert!(sm.on_external_broker_connected());
-        assert!(sm.snapshot().external_broker);
+        let token = fallback_non_zero_guid();
+        assert!(sm.apply_route(request(true, ASIO_FIXTURE, false), token, false));
+        assert!(!sm.snapshot.desired_enabled);
+        assert_eq!(sm.snapshot.phase, ExclusiveRuntimePhase::FailedOff);
+        assert_eq!(sm.snapshot.last_error_code, WIRE_ERR_ENDPOINT_UNAVAILABLE);
+        assert_eq!(sm.build_broker_status_message(1).enabled_intent, 0);
+        assert!(sm.apply_route(request(false, ASIO_FIXTURE, false), token, false));
+        assert_eq!(sm.snapshot.phase, ExclusiveRuntimePhase::Off);
+        assert!(sm.apply_route(request(true, ASIO_FIXTURE, true), token, false));
+        sm.on_agent_connected(222, token);
+        let msg = sm.build_broker_status_message(1);
+        assert_eq!(msg.enabled_intent, 1);
+        let endpoint = msg.endpoint_id;
+        assert_eq!(decode_utf16_fixed_buf(&endpoint), ASIO_FIXTURE);
+        assert!(!sm.apply_route(request(true, "", false), token, false));
+        assert_eq!(sm.output_endpoint, ASIO_FIXTURE);
+        assert!(sm.apply_route(request(false, "", false), token, false));
+        assert_eq!(sm.snapshot.phase, ExclusiveRuntimePhase::DisablePending);
+        assert!(!sm.apply_route(request(true, "", false), token, false));
+        let mut off = WireIpcMessage::new(WIRE_MSG_STATUS_CHANGED, WIRE_ROLE_AGENT, 222, token);
+        off.state = WIRE_STATE_OFF;
+        assert!(sm.on_agent_message(&off));
+        assert!(sm.apply_route(request(true, "", false), token, false));
+        let next = sm.build_broker_status_message(1);
+        let default = next.endpoint_id;
+        assert_eq!(decode_utf16_fixed_buf(&default), "");
+        assert_eq!(next.enabled_intent, 1);
+    }
 
-        let mut newer = WireIpcMessage::new(
-            WIRE_MSG_STATUS_CHANGED,
-            WIRE_ROLE_BROKER,
-            500,
-            fallback_non_zero_guid(),
-        );
-        newer.generation = 10;
-        newer.agent_pid = 8888;
-        newer.state = WIRE_STATE_ACTIVE;
-        newer.set_format("24-bit / 96 kHz");
-        newer.set_detail("native");
-        assert!(sm.on_external_broker_message(&newer));
-        assert_eq!(sm.snapshot().phase, ExclusiveRuntimePhase::Active);
-        assert_eq!(sm.snapshot().connected_agent_pid, Some(8888));
-        assert_eq!(sm.snapshot().format_text, "24-bit / 96 kHz");
+    #[test]
+    fn exclusive_endpoint_coalesced_toggle_requests_only_the_current_off_ack() {
+        let mut sm = ExclusiveStateMachine::new();
+        let token = |data1| WireGuid { data1, ..WireGuid::ZERO };
+        sm.on_agent_connected(7, token(1));
+        let initial = sm.build_broker_status_message(1);
+        assert!(initial.state == WIRE_STATE_OFF);
 
-        // Stale generation 9 must be rejected!
-        let mut stale = WireIpcMessage::new(
-            WIRE_MSG_STATUS_CHANGED,
-            WIRE_ROLE_BROKER,
-            500,
-            fallback_non_zero_guid(),
-        );
-        stale.generation = 9;
-        stale.state = WIRE_STATE_PROBING;
-        assert!(!sm.on_external_broker_message(&stale));
-        assert_eq!(sm.snapshot().phase, ExclusiveRuntimePhase::Active);
-        assert_eq!(sm.snapshot().format_text, "24-bit / 96 kHz");
+        // No broker write between the two UI commands.
+        assert!(sm.apply_route(request(true, "", false), token(2), false));
+        assert!(sm.apply_route(request(false, "", false), token(3), false));
+        let last = sm.build_broker_status_message(1);
+        let acknowledged_id = last.request_id;
+        assert_eq!(acknowledged_id, token(3));
+        assert!(last.enabled_intent == 0);
+        assert!(last.state == if ASIO_AVAILABLE { WIRE_STATE_DISABLE_PENDING } else { WIRE_STATE_OFF });
+
+        let mut ack = WireIpcMessage::new(WIRE_MSG_STATUS_CHANGED, WIRE_ROLE_AGENT, 7, token(2));
+        ack.state = WIRE_STATE_OFF;
+        assert!(!sm.on_agent_message(&ack));
+        assert_eq!(sm.snapshot.phase, ExclusiveRuntimePhase::DisablePending);
+        ack.request_id = token(3);
+        for phase in [WIRE_STATE_WAITING_FOR_STREAM, WIRE_STATE_PROBING, WIRE_STATE_ACTIVE] {
+            ack.state = phase;
+            assert!(!sm.on_agent_message(&ack));
+            assert_eq!(sm.snapshot.phase, ExclusiveRuntimePhase::DisablePending);
+            assert!(!sm.apply_route(request(true, "", false), token(4), false));
+        }
+        ack.state = WIRE_STATE_OFF;
+        assert!(sm.on_agent_message(&ack));
+        assert_eq!(sm.snapshot.phase, ExclusiveRuntimePhase::Off);
+        assert!(!sm.config_dirty_for_agent);
+        assert!(!sm.on_agent_message(&ack));
+        assert!(sm.build_broker_status_message(1).state == WIRE_STATE_OFF);
+        assert!(sm.apply_route(request(true, "", false), token(4), false));
+    }
+
+    #[test]
+    fn exclusive_endpoint_close_failure_survives_disable_and_same_service_reconnect() {
+        let mut sm = ExclusiveStateMachine::new();
+        let token = fallback_non_zero_guid();
+        sm.apply_route(request(true, ASIO_FIXTURE, true), token, false);
+        sm.on_agent_connected(7, token);
+        sm.apply_route(request(false, "", false), token, false);
+        let later = Instant::now() + Duration::from_secs(10);
+        assert!(sm.settle_disable_pending_if_expired(later));
+        assert_eq!(sm.snapshot.phase, ExclusiveRuntimePhase::DisablePending);
+        let mut report = WireIpcMessage::new(WIRE_MSG_ATTEMPT_FAILED, WIRE_ROLE_AGENT, 7, token);
+        report.error = WIRE_ERR_ENDPOINT_RELEASE_FAILED;
+        report.state = WIRE_STATE_FAILED_OFF;
+        assert!(sm.on_agent_message(&report));
+        assert_eq!(sm.snapshot.phase, ExclusiveRuntimePhase::FailedOff);
+        assert!(!sm.apply_route(request(true, "", false), token, false));
+        sm.on_agent_disconnected();
+        sm.on_agent_connected(7, token);
+        assert_eq!(sm.snapshot.last_error_code, WIRE_ERR_ENDPOINT_RELEASE_FAILED);
+        assert_eq!(sm.build_broker_status_message(1).enabled_intent, 0);
+        sm.on_agent_disconnected();
+        sm.on_agent_connected(8, token);
+        assert_eq!(sm.snapshot.phase, ExclusiveRuntimePhase::Off);
+        assert_eq!(sm.snapshot.last_error_code, WIRE_ERR_NONE);
+    }
+
+    #[test]
+    fn exclusive_endpoint_live_quality_requires_a_matching_fresh_session() {
+        let mut sm = ExclusiveStateMachine::new();
+        let token = fallback_non_zero_guid();
+        let started = Instant::now();
+        sm.apply_route(request(true, ASIO_FIXTURE, true), token, false);
+        sm.on_agent_connected(7, token);
+        let mut active = WireIpcMessage::new(WIRE_MSG_STATUS_CHANGED, WIRE_ROLE_AGENT, 7, token);
+        active.state = WIRE_STATE_ACTIVE;
+        active.endpoint_id = encode_utf16_fixed_buf(ASIO_FIXTURE);
+        active.set_format("ASIO / 24-bit / 176.4 kHz -> 32-bit float / 48 kHz");
+        assert!(sm.on_agent_message(&active));
+        assert_eq!(sm.confirmed_output(7, 123, started), None);
+        let first = sm.enqueue_transport(ExclusiveTransportEvent::PlaybackState { playing: true, queue_item: 123 });
+        assert_eq!(sm.confirmed_output(7, 123, started), None);
+        sm.on_agent_message(&active);
+        assert_eq!(sm.confirmed_output(7, 123, started), None);
+        active.generation = first;
+        active.endpoint_name = encode_utf16_fixed_buf("pqi:123");
+        sm.enqueue_transport(ExclusiveTransportEvent::PlaybackState { playing: true, queue_item: 123 });
+        assert!(sm.on_agent_message(&active));
+        assert_eq!(sm.confirmed_output(7, 123, started).as_deref(), Some("ASIO · 32-bit float / 48 kHz"));
+        assert_eq!(sm.confirmed_output(9, 123, started), None);
+        assert_eq!(sm.confirmed_output(7, 131, started), None);
+        assert_eq!(sm.confirmed_output(7, 123, started + Duration::from_secs(1)), None);
+        sm.enqueue_transport(ExclusiveTransportEvent::SelectionArm);
+        assert_eq!(sm.confirmed_output(7, 123, started), None);
+        let new_revision = sm.enqueue_transport(ExclusiveTransportEvent::PlaybackState { playing: true, queue_item: 131 });
+        sm.on_agent_message(&active);
+        assert_eq!(sm.confirmed_output(7, 131, started), None);
+        active.endpoint_name = encode_utf16_fixed_buf("pqi:131");
+        sm.on_agent_message(&active);
+        assert_eq!(sm.confirmed_output(7, 131, started), None);
+        active.generation = new_revision;
+        sm.on_agent_message(&active);
+        assert!(sm.confirmed_output(7, 131, started).is_some());
+        active.endpoint_id = encode_utf16_fixed_buf("asio:{99999999-1111-2222-3333-444444444444}");
+        sm.on_agent_message(&active);
+        assert_eq!(sm.confirmed_output(7, 131, started), None);
+        assert_eq!(sm.snapshot.phase, ExclusiveRuntimePhase::FailedOff);
+        active.set_format("WASAPI / 16-bit / 44.1 kHz");
+        sm.on_agent_message(&active);
+        assert_eq!(sm.confirmed_output(7, 131, started), None);
+        sm.on_agent_disconnected();
+        assert_eq!(sm.confirmed_output(7, 131, started), None);
+    }
+
+    #[test]
+    fn external_broker_is_never_taken_over() {
+        let mut sm = ExclusiveStateMachine::new();
+        sm.apply_config(true, 20, false, WireGuid::ZERO, false);
+        assert!(!sm.broker_ready);
+        assert!(sm.broker_ownership(false));
+        assert!(sm.snapshot.external_broker);
+        assert_eq!(sm.snapshot.last_error_code, WIRE_ERR_BROKER_UNAVAILABLE);
+        assert!(!sm.broker_ready);
+        assert!(sm.broker_ownership(true));
+        assert!(sm.broker_ready);
+        assert!(!sm.snapshot.external_broker);
+        assert_eq!(sm.snapshot.phase, ExclusiveRuntimePhase::WaitingForAgent);
+        assert_eq!(sm.snapshot.last_error_code, WIRE_ERR_NONE);
     }
 
     #[test]

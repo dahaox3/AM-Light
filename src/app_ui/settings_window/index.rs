@@ -47,6 +47,16 @@ const ACCOUNT: &[Need] = &[Only("不适用于当前音源", |ui| {
 const QUALITY: &[Need] = &[Only("不适用于当前音源", has_own_account)];
 const EXCLUSIVE: &[Need] = &[
     AM_NATIVE_ONLY,
+    On("独占输出", |ui| ui.settings.am_exclusive_enabled),
+];
+const EXCLUSIVE_DEVICE: &[Need] = &[
+    AM_NATIVE_ONLY,
+    Only("请先关闭其他程序的独占输出", |ui| !ui.am_exclusive_status.external_broker),
+    Only("请先关闭独占输出并等待设备释放", AppUi::can_select_exclusive_device),
+];
+const WASAPI_EXCLUSIVE: &[Need] = &[
+    AM_NATIVE_ONLY,
+    Only("仅适用于 WASAPI 默认设备", |ui| ui.settings.am_exclusive_endpoint.is_empty()),
     On("WASAPI 独占输出 (绕过 SRC)", |ui| ui.settings.am_exclusive_enabled),
 ];
 const BITPERFECT: &[Need] = &[Only("不适用于当前音源", |ui| {
@@ -168,9 +178,10 @@ index! {
         "系统媒体控制发布 (SMTC)", "耳机播控 媒体键 系统媒体卡片" => ToggleSmtcPublish,
         "音频质量", "音质 无损 Hi-Res AAC lossless" [AM_NATIVE] => SetStreamingQuality { .. },
         "播放方式", "内置播放服务 Apple Music 应用" [AM_NATIVE] => SetUseBuiltinService(_),
-        "WASAPI 独占输出 (绕过 SRC)", "独占模式 重采样" [AM_NATIVE] => ToggleAmExclusiveMode,
-        "允许兼容转换", "WASAPI 重采样" [EXCLUSIVE] => ToggleAmExclusiveAllowResampling,
-        "独占硬件缓冲区", "WASAPI 延迟" [EXCLUSIVE] => SetAmExclusiveHardwareBufferMs(_),
+        "独占输出", "独占模式 WASAPI ASIO 绕过 SRC 重采样" [AM_NATIVE] => ToggleAmExclusiveMode,
+        "独占输出设备", "ASIO 驱动 声卡 默认设备 WASAPI exclusive driver" [EXCLUSIVE_DEVICE] => ToggleAmExclusiveEndpointPopover,
+        "允许兼容转换", "WASAPI ASIO 重采样" [EXCLUSIVE] => ToggleAmExclusiveAllowResampling,
+        "独占硬件缓冲区", "WASAPI 延迟" [WASAPI_EXCLUSIVE] => SetAmExclusiveHardwareBufferMs(_),
         "音量平衡", "响度 音量忽大忽小 sound check" [AM_NATIVE] => ToggleSoundCheck,
         "歌曲交叉渐入渐出", "淡入淡出 crossfade" [AM_NATIVE] => ToggleCrossfade,
     }

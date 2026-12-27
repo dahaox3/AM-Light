@@ -284,6 +284,9 @@ impl AppUi {
                 .output_device_popover_rect
                 .contains(self.mouse_pos.0, self.mouse_pos.1)
         {
+            if self.exclusive_picker_open() {
+                self.exclusive_picker.pointer_moved();
+            }
             self.output_device_scroll_target_y = (self.output_device_scroll_target_y - px)
                 .clamp(0.0, self.output_device_max_scroll_y);
             if self.settings.reduce_motion {
@@ -594,6 +597,9 @@ impl AppUi {
         }
         if self.show_settings_overlay && !self.settings_window_view {
             return self.settings_overlay_text(ch);
+        }
+        if self.output_device_popover_visible_in_main() && self.exclusive_device_char(ch) {
+            return true;
         }
         if self.language_picker_focused() {
             self.language_picker_input(ch);
@@ -922,6 +928,9 @@ impl AppUi {
     }
 
     pub fn on_mouse_move(&mut self, x: f32, y: f32) -> bool {
+        if self.output_device_popover_visible_in_main() && self.exclusive_picker_open() && self.mouse_pos != (x, y) {
+            self.exclusive_picker.pointer_moved();
+        }
         let prev = self.mouse_pos;
         let move_eps = if self.active_drag.is_some() { 0.05 } else { 0.5 };
         let moved = (x - prev.0).abs() > move_eps || (y - prev.1).abs() > move_eps;
@@ -2055,6 +2064,7 @@ impl AppUi {
                 h.action,
                 UiAction::ToggleMorePopover
                     | UiAction::ToggleOutputDevicePopover
+                    | UiAction::ToggleAmExclusiveEndpointPopover
                     | UiAction::OpenTrackContextMenu { .. }
                     | UiAction::OpenLocalVisibleTrackContextMenu { .. }
                     | UiAction::OpenDetailContextMenu { .. }
@@ -3534,18 +3544,11 @@ impl AppUi {
                 self.execute_action(UiAction::ToggleRepeatMode);
             }
             LyricsHitAction::CycleLyricsSource => {
-                self.lyrics_view.source_pref = if self.lyrics_view.follow_apple_source
-                    && self.effective_playing_backend() == PlaybackBackend::AppleMusicNative
-                {
-                    lyrics::LyricsSourcePref::Auto
-                } else {
-                    self.lyrics_view.source_pref.next()
-                };
-                self.lyrics_view.follow_apple_source = false;
+                self.cycle_lyrics_source();
                 self.set_lyrics_offset(0.0);
                 self.attach_current_lyrics(None);
                 self.lyrics_view.invalidate_layout_cache();
-                let lbl = self.lyrics_view.source_pref.label();
+                let lbl = self.resolved_lyrics_source().label();
                 if !self.smtc.title.is_empty() {
                     let key = lyrics::make_lyrics_cache_key(
                         self.smtc.adam_id.as_deref(),
@@ -3756,6 +3759,10 @@ impl AppUi {
     }
 
     pub(in crate::app_ui) fn is_lyrics_song_current(&self, song: &LyricsImportSong) -> bool {
+        if song.key.starts_with("id:") && song.key != self.current_lyrics_key {
+            return lyrics::apple_lyrics_alias_key(self.smtc.adam_id.as_deref()).as_deref()
+                == Some(song.key.as_str());
+        }
         song.title.is_empty()
             || (song.title == self.smtc.title && song.artist == self.smtc.artist)
     }

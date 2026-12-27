@@ -7,13 +7,16 @@
 #include <audioclient.h>
 
 #include <cstdint>
+#include <string_view>
 #include <type_traits>
 
 namespace ammod::ipc {
 
 inline constexpr std::uint32_t kMagic = 0x50494D41; // "AMIP" little-endian
 inline constexpr std::uint16_t kProtocolMajor = 2;
-inline constexpr std::uint16_t kProtocolMinor = 3;
+inline constexpr std::uint16_t kProtocolMinor = 4;
+// This marker identifies the AM-Light route semantics, not peer identity.
+inline constexpr wchar_t kAudioContract[] = L"AMLIGHT_AUDIO_24";
 inline constexpr std::size_t kEndpointIdChars = 256;
 inline constexpr std::size_t kEndpointNameChars = 128;
 inline constexpr std::size_t kFormatChars = 160;
@@ -88,6 +91,7 @@ enum class ErrorCategory : std::uint16_t {
     BitPerfectFormatUnavailable,
     ExclusiveFormatUnavailable,
     EndpointDrainTimeout,
+    EndpointReleaseFailed,
 };
 
 #pragma pack(push, 1)
@@ -117,6 +121,8 @@ struct Message {
     // Protocol 2.3 reuses six reserved bytes. Older peers send zeroes.
     audio::OutputOverrides outputOverrides{};
     std::uint32_t activeSampleRate{};
+    // Broker StatusChanged in AM-Light 2.4 selects native WASAPI (empty)
+    // or a registered 64-bit ASIO driver ("asio:{CLSID}").
     wchar_t endpointId[kEndpointIdChars]{};
     wchar_t endpointName[kEndpointNameChars]{};
     wchar_t format[kFormatChars]{};
@@ -134,6 +140,15 @@ inline bool IsValid(const Message& message) noexcept {
            message.role != Role::Unknown;
 }
 
+inline bool IsAudioBrokerMessage(const Message& message, bool negotiated) noexcept {
+    if (!IsValid(message) || message.role != Role::Broker || message.minor != kProtocolMinor ||
+        message.detail[kDetailChars - 1] != 0) return false;
+    if (!negotiated)
+        return message.type == MessageType::HelloAck &&
+               std::wstring_view(message.detail) == kAudioContract;
+    return message.type != MessageType::HelloAck;
+}
+
 inline ErrorCategory CategorizeAudioError(HRESULT hr) noexcept {
     switch (hr) {
     case S_OK: return ErrorCategory::None;
@@ -144,6 +159,14 @@ inline ErrorCategory CategorizeAudioError(HRESULT hr) noexcept {
     case ammod::audio::kExclusiveFormatUnavailable:
         return ErrorCategory::ExclusiveFormatUnavailable;
     case ammod::audio::kEndpointDrainTimeout: return ErrorCategory::EndpointDrainTimeout;
+    case ammod::audio::kEndpointStopFailed:
+    case ammod::audio::kEndpointDisposeFailed: return ErrorCategory::EndpointReleaseFailed;
+    case E_INVALIDARG: return ErrorCategory::MalformedMessage;
+    case E_ACCESSDENIED: return ErrorCategory::AccessDenied;
+    case REGDB_E_CLASSNOTREG:
+    case CLASS_E_CLASSNOTAVAILABLE:
+    case HRESULT_FROM_WIN32(ERROR_NOT_FOUND):
+    case HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND): return ErrorCategory::EndpointUnavailable;
     case HRESULT_FROM_WIN32(ERROR_TIMEOUT): return ErrorCategory::Timeout;
     case AUDCLNT_E_UNSUPPORTED_FORMAT: return ErrorCategory::FormatUnsupported;
     case AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED: return ErrorCategory::ExclusiveNotAllowed;

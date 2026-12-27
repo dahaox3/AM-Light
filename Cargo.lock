@@ -28,6 +28,7 @@ name = "am-light"
 version = "0.4.1"
 dependencies = [
  "base64 0.22.1",
+ "cc",
  "embed-resource",
  "once_cell",
  "percent-encoding",

@@ -49,6 +49,7 @@ bool AudioCoreRuntime::Start(const AudioCoreRuntimeCallbacks& callbacks) noexcep
     ControlScope lock(*this);
     if (running_.load(std::memory_order_acquire)) return true;
     callbacks_ = callbacks;
+    acknowledgedOffContext_ = 0;
     AdvanceEventEpochLocked();
     rawFillCalls_.store(0, std::memory_order_release);
     fillSuccessWithData_.store(0, std::memory_order_release);
@@ -127,6 +128,7 @@ void AudioCoreRuntime::AbandonForProcessExit() noexcept {
 
 void AudioCoreRuntime::Stop() noexcept {
     if (abandoned_.load(std::memory_order_acquire)) return;
+    cancelOutput_.store(true, std::memory_order_release);
     workerStop_.store(true, std::memory_order_release);
     if (wakeEvent_) SetEvent(wakeEvent_);
     if (workerThread_) {
@@ -153,11 +155,48 @@ void AudioCoreRuntime::Stop() noexcept {
     FlushPendingEvents();
 }
 
-void AudioCoreRuntime::SetUiEnabled(bool enabled) noexcept {
+void AudioCoreRuntime::ResetTransportSession() noexcept {
     if (abandoned_.load(std::memory_order_acquire)) return;
     ControlScope lock(*this);
+    // A new broker starts its own revision sequence. Discard only transport
+    // evidence after the old output has been disabled, never issue a Play.
+    if (UiEnabled() || graphBound_) return;
+    AdvanceEventEpochLocked();
+    acknowledgedOffContext_ = 0;
+    latestPlaybackStateRevision_ = 0;
+    playbackStateAvailable_ = observedPlaybackPlaying_ = false;
+    observedPlaybackItem_ = pausedPlaybackItem_ = pausedPlaybackGeneration_ = 0;
+    boundPlaybackItem_ = retiredPlaybackItem_ = retiredOutputGeneration_ = 0;
+    playbackItemConflict_ = activeItemReported_ = false;
+    userPauseIntent_ = nativeStartedAfterUserPause_ = false;
+    resumePrebufferPending_ = resumeProducerPending_ = false;
+    resumeProducerFrames_ = 0;
+    seekFence_ = false;
+    seekRebuild_ = {};
+    latestSeekEpoch_ = seekFenceReleaseTick_ = 0;
+    directSelectionArmEpoch_.store(0, std::memory_order_release);
+    directSelectionArmGeneration_.store(0, std::memory_order_release);
+    transportSkipArmEpoch_.store(0, std::memory_order_release);
+    transportSkipArmGeneration_.store(0, std::memory_order_release);
+    directSelectionSkipEpoch_.store(0, std::memory_order_release);
+    directSelectionArmDeadlineTick_.store(0, std::memory_order_release);
+}
+
+void AudioCoreRuntime::SetUiEnabled(bool enabled, bool notifyOff, bool acknowledgeIdleOff) noexcept {
+    if (abandoned_.load(std::memory_order_acquire)) return;
+    if (!enabled) cancelOutput_.store(true, std::memory_order_release);
+    ControlScope lock(*this);
+    // A token change may have invalidated a pending failure notice. Reissue
+    // the sticky failure in the current context before considering an ACK.
+    if (FAILED(coordinator_.ReleaseError()) && !graphBound_) {
+        uiEnabled_.store(false, std::memory_order_release);
+        AdvanceEventEpochLocked();
+        Emit(AudioCoreRuntimeEvent::Faulted, coordinator_.ReleaseError());
+        return;
+    }
     const bool wasEnabled = uiEnabled_.exchange(enabled, std::memory_order_acq_rel);
     if (enabled) {
+        cancelOutput_.store(false, std::memory_order_release);
         if (!wasEnabled) {
             AdvanceEventEpochLocked();
             // State is observed even while AME is Off. Enabling exclusive
@@ -172,16 +211,25 @@ void AudioCoreRuntime::SetUiEnabled(bool enabled) noexcept {
     // The UI boundary invalidates capture before the coordinator clears its
     // queue. The short wait is on the control/pipe thread; the Apple callback
     // itself never waits for this path.
-    // The Agent receives an initial broker snapshot after connecting.  That
-    // snapshot can already be Off while the runtime is still at its default
-    // state.  Do not emit a synthetic Disabled event for that no-op path:
-    // publishing it would race the broker's persisted intent and create an
-    // Agent <-> Broker Off feedback loop.
+    // The broker can coalesce On and Off before the worker ever sees On.
+    // Only an explicit DisablePending waits for an idle acknowledgement.
+    // Initial Off and repeated same-intent settings snapshots stay silent.
+    const auto pendingContext = notifyOff && acknowledgeIdleOff && callbacks_.captureEventContext
+        ? callbacks_.captureEventContext(callbacks_.context) : 0;
     const bool hasLiveState = wasEnabled || graphUnit_ || graphConverter_ || graphBound_ ||
         graphStarted_ || nativeInitialized_ || nativeStarted_ ||
         boundConverter_.load(std::memory_order_acquire) != nullptr ||
         coordinator_.Phase() != AudioCoreGatePhase::Off;
-    if (!hasLiveState) return;
+    if (!hasLiveState) {
+        if (pendingContext && pendingContext != acknowledgedOffContext_ &&
+            coordinator_.SinkState() == WasapiSinkState::Closed &&
+            SUCCEEDED(coordinator_.ReleaseError())) {
+            AdvanceEventEpochLocked();
+            acknowledgedOffContext_ = pendingContext;
+            Emit(AudioCoreRuntimeEvent::Disabled, S_OK);
+        }
+        return;
+    }
     AdvanceEventEpochLocked();
     RetireCaptureLocked(false);
     registry_.RetireAll();
@@ -218,7 +266,19 @@ void AudioCoreRuntime::SetUiEnabled(bool enabled) noexcept {
     nativeHandoffPending_.store(false, std::memory_order_release);
     nativeGraphHandoffPending_.store(false, std::memory_order_release);
     nextTelemetryTick_ = 0;
-    Emit(AudioCoreRuntimeEvent::Disabled, S_OK);
+    if (notifyOff && SUCCEEDED(coordinator_.ReleaseError())) {
+        if (pendingContext) acknowledgedOffContext_ = pendingContext;
+        Emit(AudioCoreRuntimeEvent::Disabled, S_OK);
+    }
+}
+
+HRESULT AudioCoreRuntime::SetOutputDevice(const GUID& selected) noexcept {
+    ControlScope lock(*this);
+    if (IsEqualGUID(selected, asioDriver_)) return S_OK;
+    if (UiEnabled() || coordinator_.Phase() != AudioCoreGatePhase::Off)
+        return HRESULT_FROM_WIN32(ERROR_BUSY);
+    asioDriver_ = selected;
+    return S_OK;
 }
 
 void AudioCoreRuntime::SetHardwareBufferMilliseconds(std::uint32_t milliseconds) noexcept {
@@ -247,13 +307,14 @@ void AudioCoreRuntime::OnTransportPlayPause(std::uint64_t revision) noexcept {
     if (latestPlaybackStateRevision_ != 0 &&
         (revision == 0 || revision <= latestPlaybackStateRevision_)) return;
     if (revision != 0) latestPlaybackStateRevision_ = revision;
-    if (coordinator_.Phase() == AudioCoreGatePhase::Active &&
-        (coordinator_.SinkState() == WasapiSinkState::Running || resumePrebufferPending_)) {
+    if (!userPauseIntent_ && (coordinator_.Phase() == AudioCoreGatePhase::Active ||
+        coordinator_.Phase() == AudioCoreGatePhase::Capturing)) {
         userPauseIntent_ = true;
         resumePrebufferPending_ = false;
         resumeProducerPending_ = false;
         nativeStartedAfterUserPause_ = false;
-        coordinator_.PauseEndpoint();
+        endpointRetry_ = {};
+        Wake();
         return;
     }
 
@@ -269,6 +330,7 @@ void AudioCoreRuntime::OnTransportPlaybackUnavailable(std::uint64_t revision) no
     if (revision <= latestPlaybackStateRevision_) return;
     latestPlaybackStateRevision_ = revision;
     playbackStateAvailable_ = false;
+    activeItemReported_ = false;
 }
 
 void AudioCoreRuntime::OnTransportPlaybackState(std::uint64_t revision, bool playing,
@@ -280,7 +342,19 @@ void AudioCoreRuntime::OnTransportPlaybackState(std::uint64_t revision, bool pla
     playbackStateAvailable_ = true;
     observedPlaybackPlaying_ = playing;
     observedPlaybackItem_ = queueItem;
+    if (graphBound_ && queueItem) {
+        // An item change cannot rename the generation currently draining.
+        if (boundPlaybackItem_ && boundPlaybackItem_ != queueItem) playbackItemConflict_ = true;
+        if (!boundPlaybackItem_) {
+            boundPlaybackItem_ = queueItem;
+            if (queueItem == retiredPlaybackItem_ || endOfStreamDrainPending_ ||
+                streamingProducerDrainPending_ || pendingGraphBind_.converter ||
+                pendingLocalSuccessor_ || streamingEofCandidateConverter_.load(std::memory_order_acquire))
+                playbackItemConflict_ = true;
+        }
+    }
     if (!playing) {
+        activeItemReported_ = false;
         if (queueItem != 0 || !userPauseIntent_) pausedPlaybackItem_ = queueItem;
         pausedPlaybackGeneration_ = boundMediaGeneration_.load(std::memory_order_acquire);
     }
@@ -290,7 +364,8 @@ void AudioCoreRuntime::OnTransportPlaybackState(std::uint64_t revision, bool pla
         userPauseIntent_ = true;
         resumePrebufferPending_ = false;
         resumeProducerPending_ = false;
-        coordinator_.PauseEndpoint();
+        endpointRetry_ = {};
+        Wake();
         return;
     }
     // Apple's logical state covers every playback entry point. Native graph
@@ -328,6 +403,10 @@ void AudioCoreRuntime::OnTransportPlaybackState(std::uint64_t revision, bool pla
     if (freshNativeStart && sameItem &&
         coordinator_.SinkState() == WasapiSinkState::Running)
         pausedPlaybackGeneration_ = 0;
+    // The endpoint may precede the first declarative Playing observation.
+    // Publish that association once, only if this is still the same graph.
+    if (!activeItemReported_ && CanAttributePlaybackLocked())
+        Emit(AudioCoreRuntimeEvent::Active, S_OK);
     Wake();
 }
 
@@ -366,7 +445,6 @@ void AudioCoreRuntime::OnTransportSkip(std::uint64_t epoch) noexcept {
         transportSkipArmGeneration_.store(0, std::memory_order_release);
         const auto currentGeneration = boundMediaGeneration_.load(std::memory_order_acquire);
         if (armedGeneration == 0 || currentGeneration != armedGeneration) {
-            TryActivateLocked();
             Wake();
             return;
         }
@@ -389,7 +467,6 @@ void AudioCoreRuntime::OnTransportSkip(std::uint64_t epoch) noexcept {
             directSelectionArmGeneration_.load(std::memory_order_acquire);
         const auto currentGeneration = boundMediaGeneration_.load(std::memory_order_acquire);
         if (armedGeneration == 0 || currentGeneration != armedGeneration) {
-            TryActivateLocked();
             Wake();
             return;
         }
@@ -1506,6 +1583,12 @@ DWORD AudioCoreRuntime::WorkerMain() noexcept {
         {
             ControlScope lock(*this);
             nextDiagnosticTelemetryTick_ = 0;
+            if (graphBound_ && coordinator_.Phase() == AudioCoreGatePhase::Faulted) {
+                const auto producer = coordinator_.ProducerError();
+                const auto sink = coordinator_.Sink().Stats().lastError;
+                FailEndpointLocked(FAILED(producer) ? producer : FAILED(sink) ? sink : E_UNEXPECTED);
+                continue;
+            }
             if (graphBound_ && coordinator_.SinkState() == WasapiSinkState::Faulted) {
                 const auto sink = coordinator_.Sink().Stats();
                 HRESULT sinkError = sink.lastError;
@@ -1519,6 +1602,7 @@ DWORD AudioCoreRuntime::WorkerMain() noexcept {
                     SUCCEEDED(sink.clockReadResult);
                 if (terminalDrainTimedOut) {
                     sinkError = FinalizeEndOfStreamDrainLocked(sinkError);
+                    if (FAILED(coordinator_.ReleaseError())) continue;
                 }
                 if (!terminalDrainTimedOut || FAILED(sinkError)) {
                     if (SUCCEEDED(sinkError)) sinkError = E_UNEXPECTED;
@@ -1529,7 +1613,7 @@ DWORD AudioCoreRuntime::WorkerMain() noexcept {
                     continue;
                 }
             } else {
-                (void)FinalizeEndOfStreamDrainLocked();
+                if (FAILED(FinalizeEndOfStreamDrainLocked())) continue;
             }
             TryBindPendingGraphLocked();
             if (!graphBound_) {
@@ -1552,7 +1636,34 @@ DWORD AudioCoreRuntime::WorkerMain() noexcept {
                     }
                 }
             }
-            if (resumePrebufferPending_) TryResumePausedSinkLocked();
+            if (graphBound_ && coordinator_.Phase() == AudioCoreGatePhase::Active &&
+                coordinator_.SinkState() == WasapiSinkState::Running) {
+                const bool reset = coordinator_.Sink().ReconfigurationRequested();
+                if (reset || userPauseIntent_) {
+                    const ULONGLONG now = GetTickCount64();
+                    if (now - resetWindow_ >= 10000) {
+                        resetWindow_ = now;
+                        resetAttempts_ = 0;
+                    }
+                    if (reset && (++resetAttempts_ > 2 || coordinator_.EndOfStreamSubmitted())) {
+                        FailEndpointLocked(AUDCLNT_E_DEVICE_INVALIDATED);
+                        continue;
+                    }
+                    // A reset may mean the driver stopped generating callbacks.
+                    // A normal pause drains the final device periods first.
+                    const auto released = coordinator_.PauseEndpoint(!reset);
+                    if (FAILED(released)) {
+                        FailEndpointLocked(released);
+                        continue;
+                    }
+                    if (released == S_OK) {
+                        resumePrebufferPending_ = !userPauseIntent_;
+                        if (reset && !userPauseIntent_) endpointRetry_.due = now + 150;
+                        Emit(AudioCoreRuntimeEvent::EndpointReleased, S_OK);
+                    }
+                }
+            }
+            if (resumePrebufferPending_) TryResumePausedSinkLocked(false, true);
             TryActivateLocked();
             nativePumpBufferedFrames_.store(
                 graphBound_ ? static_cast<std::uint64_t>(coordinator_.BufferedFrames()) : 0,
@@ -1594,18 +1705,52 @@ void AudioCoreRuntime::AdvanceEventEpochLocked() noexcept {
     if (callbacks_.onEventBoundary) callbacks_.onEventBoundary(callbacks_.context, eventEpoch_);
 }
 
+bool AudioCoreRuntime::CanAttributePlaybackLocked() const noexcept {
+    const auto generation = boundMediaGeneration_.load(std::memory_order_acquire);
+    return UiEnabled() && graphBound_ && generation && playbackStateAvailable_ &&
+        observedPlaybackPlaying_ && latestPlaybackStateRevision_ && observedPlaybackItem_ &&
+        observedPlaybackItem_ == boundPlaybackItem_ && !playbackItemConflict_ &&
+        !userPauseIntent_ && !seekFence_ && !graphPaused_ && !graphControlPending_ &&
+        !endOfStreamDrainPending_ && !streamingProducerDrainPending_ &&
+        !streamingEofCandidateConverter_.load(std::memory_order_acquire) &&
+        !pendingGraphBind_.converter && !pendingLocalSuccessor_ &&
+        graphConverter_ == BoundConverter() && graphConverter_ &&
+        coordinator_.Phase() == AudioCoreGatePhase::Active &&
+        coordinator_.SinkState() == WasapiSinkState::Running &&
+        directSelectionArmGeneration_.load(std::memory_order_acquire) != generation &&
+        transportSkipArmGeneration_.load(std::memory_order_acquire) != generation;
+}
+
 bool AudioCoreRuntime::EventCurrentLocked(const AudioCoreRuntimeEventSnapshot& event) const noexcept {
     if (event.epoch != eventEpoch_) return false;
-    if (event.event == AudioCoreRuntimeEvent::Bound || event.event == AudioCoreRuntimeEvent::Active) {
+    if (event.event == AudioCoreRuntimeEvent::EndpointReleased && !graphBound_)
+        return UiEnabled() && event.mediaGeneration != 0 &&
+            event.mediaGeneration == retiredOutputGeneration_ &&
+            coordinator_.Phase() == AudioCoreGatePhase::Off && SUCCEEDED(coordinator_.ReleaseError());
+    if (event.event == AudioCoreRuntimeEvent::Bound || event.event == AudioCoreRuntimeEvent::Active ||
+        event.event == AudioCoreRuntimeEvent::EndpointWaiting ||
+        event.event == AudioCoreRuntimeEvent::EndpointReleased) {
         if (!UiEnabled() || !graphBound_ || event.converter != BoundConverter() ||
             event.mediaGeneration != boundMediaGeneration_.load(std::memory_order_acquire)) return false;
         if (event.event == AudioCoreRuntimeEvent::Active &&
-            coordinator_.Phase() != AudioCoreGatePhase::Active) return false;
+            (coordinator_.Phase() != AudioCoreGatePhase::Active || userPauseIntent_ ||
+             coordinator_.SinkState() != WasapiSinkState::Running)) return false;
+        if (event.event == AudioCoreRuntimeEvent::EndpointWaiting &&
+            (!endpointRetry_.attempts || userPauseIntent_)) return false;
+        if (event.event == AudioCoreRuntimeEvent::EndpointReleased &&
+            !coordinator_.EndpointReleased()) return false;
     }
-    return event.event != AudioCoreRuntimeEvent::Disabled || !UiEnabled();
+    return event.event != AudioCoreRuntimeEvent::Disabled ||
+        (!UiEnabled() && coordinator_.Phase() == AudioCoreGatePhase::Off &&
+         coordinator_.SinkState() == WasapiSinkState::Closed &&
+         SUCCEEDED(coordinator_.ReleaseError()));
 }
 
 void AudioCoreRuntime::Emit(AudioCoreRuntimeEvent event, HRESULT result) noexcept {
+    if (event == AudioCoreRuntimeEvent::Faulted) {
+        retiredOutputGeneration_ = 0;
+        endpointFaultEpoch_ = eventEpoch_;
+    }
     if (!callbacks_.onEvent && !callbacks_.onEventSnapshot) return;
     AudioCoreRuntimeEventSnapshot snapshot{};
     snapshot.event = event;
@@ -1617,8 +1762,21 @@ void AudioCoreRuntime::Emit(AudioCoreRuntimeEvent event, HRESULT result) noexcep
     snapshot.converter = BoundConverter();
     snapshot.outputFormat = coordinator_.OutputFormat();
     snapshot.sourceFormat = coordinator_.SourceFormat();
-    if (event == AudioCoreRuntimeEvent::Active)
-        wcsncpy_s(snapshot.endpointId, nativeEndpoint_.c_str(), _TRUNCATE);
+    snapshot.asio = IsAsioDriver(asioDriver_);
+    if (event == AudioCoreRuntimeEvent::Active) {
+        if (CanAttributePlaybackLocked()) {
+            snapshot.playbackItem = observedPlaybackItem_;
+            snapshot.playbackRevision = latestPlaybackStateRevision_;
+            activeItemReported_ = true;
+        }
+        if (snapshot.asio) {
+            wcscpy_s(snapshot.endpointId, L"asio:");
+            StringFromGUID2(asioDriver_, snapshot.endpointId + 5, 39);
+        } else {
+            wcsncpy_s(snapshot.endpointId, nativeEndpoint_.c_str(), _TRUNCATE);
+        }
+        snapshot.stats.sink = coordinator_.Sink().Stats();
+    }
     snapshot.resampled = coordinator_.IsResampling();
     snapshot.reducingBitDepth = coordinator_.IsReducingBitDepth();
     snapshot.sourceMappingExact = coordinator_.IsSourceMappingExact();
@@ -1695,10 +1853,16 @@ void AudioCoreRuntime::FlushPendingEvents() const noexcept {
         }
         if (count == 0) break;
         for (std::size_t i = 0; i < count; ++i) {
-            const auto& pending = events[i];
+            auto& pending = events[i];
             {
                 std::lock_guard lock(controlMutex_);
                 if (!EventCurrentLocked(pending)) continue;
+                if (pending.playbackItem &&
+                    (!CanAttributePlaybackLocked() || pending.playbackItem != observedPlaybackItem_)) {
+                    // Preserve a valid physical endpoint report when the
+                    // queue-item evidence alone went stale before dispatch.
+                    pending.playbackItem = pending.playbackRevision = 0;
+                }
                 // Legacy internal observers may inspect coordinator state.
                 // Fault observers must never run with the control lock.
                 if (callbacks_.onEvent && pending.event != AudioCoreRuntimeEvent::Faulted)
@@ -1788,6 +1952,7 @@ void AudioCoreRuntime::TryBindGraphLocked() noexcept {
 
     AdvanceEventEpochLocked();
     if (graphBound_) RetireCaptureLocked(true);
+    if (!UiEnabled() || FAILED(coordinator_.ReleaseError())) return;
     pendingGraphBind_ = {};
 
     const bool localSignedInt32 = ammod::audio::IsUnsupportedLocalInt32(
@@ -1810,6 +1975,7 @@ void AudioCoreRuntime::TryBindGraphLocked() noexcept {
     PcmFormat format{};
     if (!BuildFormat(snapshot, format)) return;
     AudioCoreCoordinatorConfig config{};
+    config.cancelOutput = &cancelOutput_;
     config.sink.format = format;
     config.sink.allowResampling = allowConversion;
     // A new generation after a known pause reopens the physical stream. Keep
@@ -1823,7 +1989,9 @@ void AudioCoreRuntime::TryBindGraphLocked() noexcept {
     const bool decodedLossyAac = IsLossyAacFormat(snapshot.registration.encodedFormat);
     const auto sourceBits = snapshot.registration.sourceBitDepth;
     auto candidates = audio::SelectBitPerfectFormatCandidates(sourceBits, localFloat32);
-    const auto overrideCode = audio::OverrideForSource(outputOverrides_.load(), sourceBits);
+    config.sink.asioDriver = asioDriver_;
+    const auto overrideCode = IsAsioDriver(asioDriver_) ? 0 :
+        audio::OverrideForSource(outputOverrides_.load(), sourceBits);
     if (overrideCode) {
         candidates.values[0] = audio::kOutputOverrides[overrideCode].format;
         candidates.count = 1;
@@ -1838,7 +2006,9 @@ void AudioCoreRuntime::TryBindGraphLocked() noexcept {
             static_cast<std::uint16_t>(snapshot.registration.sourceBitDepth)};
     }
     config.sink.endpointId = nativeEndpoint_;
-    config.sink.periodFrames = PeriodFrames(format.sampleRate);
+    // ASIO supplies its own period at open. A saved WASAPI buffer duration
+    // must not inflate ASIO startup or resume prebuffering.
+    config.sink.periodFrames = IsAsioDriver(asioDriver_) ? 0 : PeriodFrames(format.sampleRate);
     config.sink.alignmentRetries = 3;
     config.sink.lifecycleContext = callbacks_.context;
     config.sink.onLifecycle = callbacks_.onSinkLifecycle;
@@ -1856,8 +2026,8 @@ void AudioCoreRuntime::TryBindGraphLocked() noexcept {
     const HRESULT enable = coordinator_.Enable(config);
     if (FAILED(enable) || !tap_.BindActive(graphConverter_, format, generation) ||
         !registry_.Bind(graphConverter_, generation)) {
-        coordinator_.Disable();
-        const auto error = FAILED(enable) ? enable : E_UNEXPECTED;
+        const auto close = coordinator_.Disable();
+        const auto error = FAILED(close) ? close : FAILED(enable) ? enable : E_UNEXPECTED;
         uiEnabled_.store(false, std::memory_order_release);
         Emit(AudioCoreRuntimeEvent::Faulted, error);
         registry_.RetireAll();
@@ -1866,6 +2036,9 @@ void AudioCoreRuntime::TryBindGraphLocked() noexcept {
     boundConverter_.store(graphConverter_, std::memory_order_release);
     boundMediaGeneration_.store(generation, std::memory_order_release);
     graphBound_ = true;
+    boundPlaybackItem_ = playbackStateAvailable_ ? observedPlaybackItem_ : 0;
+    playbackItemConflict_ = boundPlaybackItem_ && boundPlaybackItem_ == retiredPlaybackItem_;
+    activeItemReported_ = false;
     if (!PromotePendingPcmLocked(graphConverter_)) {
         const HRESULT error = E_OUTOFMEMORY;
         Emit(AudioCoreRuntimeEvent::Faulted, error);
@@ -1891,10 +2064,25 @@ void AudioCoreRuntime::ExtendSeekQuietPeriodLocked() noexcept {
     seekFenceReleaseTick_ = GetTickCount64() + 500;
 }
 
-void AudioCoreRuntime::TryResumePausedSinkLocked(bool requireFreshProducer) noexcept {
-    if (userPauseIntent_ || seekFence_ ||
+bool AudioCoreRuntime::RetryEndpointLocked(HRESULT hr) noexcept {
+    if (!UiEnabled() || userPauseIntent_ || !endpointRetry_.Schedule(hr, GetTickCount64()))
+        return false;
+    Emit(AudioCoreRuntimeEvent::EndpointWaiting, hr);
+    return true;
+}
+
+void AudioCoreRuntime::FailEndpointLocked(HRESULT hr) noexcept {
+    const bool rejected = ammod::audio::IsPlaybackRejection(hr);
+    if (!rejected) uiEnabled_.store(false, std::memory_order_release);
+    Emit(AudioCoreRuntimeEvent::Faulted, hr);
+    RetireCaptureLocked(rejected);
+    if (!rejected) registry_.RetireAll();
+}
+
+void AudioCoreRuntime::TryResumePausedSinkLocked(bool requireFreshProducer, bool worker) noexcept {
+    if (cancelOutput_.load(std::memory_order_acquire) || userPauseIntent_ || seekFence_ ||
         coordinator_.Phase() != AudioCoreGatePhase::Active ||
-        coordinator_.SinkState() != WasapiSinkState::Open) {
+        !coordinator_.EndpointReleased()) {
         return;
     }
     const auto generation = boundMediaGeneration_.load(std::memory_order_acquire);
@@ -1914,6 +2102,12 @@ void AudioCoreRuntime::TryResumePausedSinkLocked(bool requireFreshProducer) noex
         resumeProducerPending_ = IsP0Converter(boundConverter_.load(std::memory_order_acquire));
         resumeProducerFrames_ = tap_.Stats().acceptedFrames;
     }
+    if (!worker) {
+        resumePrebufferPending_ = true;
+        Wake();
+        return;
+    }
+    if (!endpointRetry_.Ready(GetTickCount64())) return;
     const bool terminal = endOfStreamDrainPending_ || coordinator_.EndOfStreamSubmitted();
     if (!terminal && (!graphStarted_ || !nativeStarted_)) return;
     const auto reserve = std::max<std::uint64_t>(requiredPrebufferFrames_,
@@ -1923,7 +2117,8 @@ void AudioCoreRuntime::TryResumePausedSinkLocked(bool requireFreshProducer) noex
     if (!terminal &&
         streamingEofCandidateConverter_.load(std::memory_order_acquire) !=
             boundConverter_.load(std::memory_order_acquire) &&
-        ((resumeProducerPending_ && tap_.Stats().acceptedFrames == resumeProducerFrames_) ||
+        ((resumeProducerPending_ && tap_.Stats().acceptedFrames == resumeProducerFrames_ &&
+          coordinator_.BufferedBlocks() < kProductionQueueCapacity) ||
          coordinator_.PendingSourceFrames() < reserve)) {
         resumePrebufferPending_ = true;
         return;
@@ -1931,10 +2126,16 @@ void AudioCoreRuntime::TryResumePausedSinkLocked(bool requireFreshProducer) noex
     resumePrebufferPending_ = false;
     resumeProducerPending_ = false;
     const HRESULT resume = coordinator_.ResumeEndpoint();
+    if (cancelOutput_.load(std::memory_order_acquire)) return;
     if (FAILED(resume)) {
-        Emit(AudioCoreRuntimeEvent::Faulted, resume);
-        RetireCaptureLocked(false);
+        if (coordinator_.EndpointReleased() && RetryEndpointLocked(resume)) {
+            resumePrebufferPending_ = true;
+            return;
+        }
+        FailEndpointLocked(resume);
     } else {
+        endpointRetry_ = {};
+        Emit(AudioCoreRuntimeEvent::Active, S_OK);
         if (nativeStartedAfterUserPause_ && playbackStateAvailable_ &&
             observedPlaybackItem_ != 0 && observedPlaybackItem_ == pausedPlaybackItem_)
             pausedPlaybackGeneration_ = 0;
@@ -1943,7 +2144,8 @@ void AudioCoreRuntime::TryResumePausedSinkLocked(bool requireFreshProducer) noex
 }
 
 void AudioCoreRuntime::TryActivateLocked() noexcept {
-    if (userPauseIntent_) return;
+    if (cancelOutput_.load(std::memory_order_acquire) ||
+        userPauseIntent_ || !endpointRetry_.Ready(GetTickCount64())) return;
     if (seekFence_) {
         if (seekFenceReleaseTick_ == 0 || GetTickCount64() < seekFenceReleaseTick_) return;
         seekFence_ = false;
@@ -1966,9 +2168,10 @@ void AudioCoreRuntime::TryActivateLocked() noexcept {
     // passthrough handoff preserves the AudioUnit/software-client scheduling
     // state and only removes physical endpoint ownership. Keep the bookkeeping
     // aligned with whichever handoff contract the callback declares.
-    nativeHandoffPending_.store(true, std::memory_order_release);
+    const bool retry = endpointRetry_.attempts != 0;
+    nativeHandoffPending_.store(!retry, std::memory_order_release);
     HRESULT graphHandoff = S_OK;
-    if (nativeOutputUnit && callbacks_.prepareNativeGraphHandoff) {
+    if (!retry && nativeOutputUnit && callbacks_.prepareNativeGraphHandoff) {
         nativeGraphHandoffPending_.store(true, std::memory_order_release);
         graphHandoff = callbacks_.prepareNativeGraphHandoff(callbacks_.context,
                                                              nativeOutputUnit);
@@ -1992,7 +2195,7 @@ void AudioCoreRuntime::TryActivateLocked() noexcept {
         registry_.RetireAll();
         return;
     }
-    const HRESULT handoff = callbacks_.prepareNativeHandoff(callbacks_.context,
+    const HRESULT handoff = retry ? S_OK : callbacks_.prepareNativeHandoff(callbacks_.context,
                                                               nativeClient);
     nativeHandoffPending_.store(false, std::memory_order_release);
     if (FAILED(handoff)) {
@@ -2012,8 +2215,14 @@ void AudioCoreRuntime::TryActivateLocked() noexcept {
     }
     if (!callbacks_.nativeHandoffPreservesScheduling) nativeStarted_ = false;
 
-    const HRESULT open = coordinator_.OpenEndpoint();
+    HRESULT open = coordinator_.OpenEndpoint();
+    if (FAILED(coordinator_.ProducerError())) open = coordinator_.ProducerError();
+    if (FAILED(coordinator_.ReleaseError())) open = coordinator_.ReleaseError();
+    if (cancelOutput_.load(std::memory_order_acquire)) return;
     if (FAILED(open)) {
+        if (callbacks_.nativeHandoffPreservesScheduling &&
+            coordinator_.Phase() == AudioCoreGatePhase::Capturing &&
+            RetryEndpointLocked(open)) return;
         if (!callbacks_.nativeHandoffPreservesScheduling &&
             callbacks_.resumeNativeAfterFailedHandoff) {
             nativeHandoffPending_.store(true, std::memory_order_release);
@@ -2037,8 +2246,14 @@ void AudioCoreRuntime::TryActivateLocked() noexcept {
         if (!playbackRejected) registry_.RetireAll();
         return;
     }
-    const HRESULT start = coordinator_.Start();
+    HRESULT start = coordinator_.Start();
+    if (FAILED(coordinator_.ProducerError())) start = coordinator_.ProducerError();
+    if (FAILED(coordinator_.ReleaseError())) start = coordinator_.ReleaseError();
+    if (cancelOutput_.load(std::memory_order_acquire)) return;
     if (FAILED(start)) {
+        if (callbacks_.nativeHandoffPreservesScheduling &&
+            coordinator_.Phase() == AudioCoreGatePhase::Capturing &&
+            RetryEndpointLocked(start)) return;
         if (!callbacks_.nativeHandoffPreservesScheduling &&
             callbacks_.resumeNativeAfterFailedHandoff) {
             nativeHandoffPending_.store(true, std::memory_order_release);
@@ -2061,6 +2276,7 @@ void AudioCoreRuntime::TryActivateLocked() noexcept {
         registry_.RetireAll();
         return;
     }
+    endpointRetry_ = {};
     if (callbacks_.finalizeNativeHandoff) {
         callbacks_.finalizeNativeHandoff(callbacks_.context, nativeClient);
     }
@@ -2080,12 +2296,7 @@ HRESULT AudioCoreRuntime::FinalizeEndOfStreamDrainLocked(HRESULT drainResult) no
     // A watchdog timeout ends this stream with its original error still logged
     // by CloseExit. It leaves the selected successor eligible for handoff.
     RetireCompletedCaptureLocked(drainedConverter);
-
-    if (FAILED(drainResult)) {
-        // Close preserves the original sink error unless teardown itself fails.
-        const HRESULT closeResult = coordinator_.Sink().Stats().lastError;
-        if (FAILED(closeResult) && closeResult != drainResult) return closeResult;
-    }
+    if (FAILED(coordinator_.ReleaseError())) return coordinator_.ReleaseError();
 
     if (localSuccessor) {
         ConverterRegistrationSnapshot snapshot{};
@@ -2107,6 +2318,7 @@ HRESULT AudioCoreRuntime::FinalizeEndOfStreamDrainLocked(HRESULT drainResult) no
 void AudioCoreRuntime::RetireCompletedCaptureLocked(void* converter) noexcept {
     const auto successor = pendingGraphBind_;
     RetireCaptureLocked(true, true);
+    if (FAILED(coordinator_.ReleaseError())) return;
     if (graphConverter_ == converter) graphConverter_ = nullptr;
     // Keep only the selected successor across a handoff retirement.
     // Skip, seek, rejection and UI Off use plain retirement.
@@ -2148,6 +2360,9 @@ void AudioCoreRuntime::TryBindPendingGraphLocked() noexcept {
 }
 
 void AudioCoreRuntime::RetireCaptureLocked(bool keepGraph, bool keepPendingCapture) noexcept {
+    endpointRetry_ = {};
+    resetWindow_ = 0;
+    resetAttempts_ = 0;
     resumePrebufferPending_ = false;
     resumeProducerPending_ = false;
     resumeProducerFrames_ = 0;
@@ -2168,6 +2383,12 @@ void AudioCoreRuntime::RetireCaptureLocked(bool keepGraph, bool keepPendingCaptu
         boundConverter_.load(std::memory_order_acquire) != nullptr ||
         coordinator_.Phase() != AudioCoreGatePhase::Off;
     if (hasCapture) {
+        const bool active = coordinator_.Phase() == AudioCoreGatePhase::Active;
+        const auto generation = boundMediaGeneration_.load(std::memory_order_acquire);
+        retiredPlaybackItem_ = active && keepGraph && !seekFence_ && !userPauseIntent_
+            ? boundPlaybackItem_ : 0;
+        boundPlaybackItem_ = 0;
+        activeItemReported_ = playbackItemConflict_ = false;
         coordinator_.SetSinkResumeBlocked(false);
         const auto converter = boundConverter_.exchange(nullptr, std::memory_order_acq_rel);
         if (converter) {
@@ -2175,7 +2396,20 @@ void AudioCoreRuntime::RetireCaptureLocked(bool keepGraph, bool keepPendingCaptu
             registry_.Unbind(converter);
         }
         while (callbackDepth_.load(std::memory_order_acquire) != 0) SwitchToThread();
-        coordinator_.Disable();
+        const auto release = coordinator_.Disable();
+        retiredOutputGeneration_ = 0;
+        if (FAILED(release)) {
+            // Never report Off or start another owner after a failed close.
+            // A new epoch invalidates any pending Active/Released events.
+            keepGraph = false;
+            uiEnabled_.store(false, std::memory_order_release);
+            ClearPendingCaptureLocked();
+            AdvanceEventEpochLocked();
+            Emit(AudioCoreRuntimeEvent::Faulted, release);
+        } else if (UiEnabled() && active && generation && endpointFaultEpoch_ != eventEpoch_) {
+            retiredOutputGeneration_ = generation;
+            Emit(AudioCoreRuntimeEvent::EndpointReleased, S_OK);
+        }
         graphBound_ = false;
         boundMediaGeneration_.store(0, std::memory_order_release);
         nativePumpBufferedFrames_.store(0, std::memory_order_release);

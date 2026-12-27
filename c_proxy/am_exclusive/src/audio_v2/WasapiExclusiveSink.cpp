@@ -43,7 +43,11 @@ WasapiExclusiveSink::~WasapiExclusiveSink() {
 
 HRESULT WasapiExclusiveSink::Open(const WasapiSinkConfig& config) noexcept {
     Close();
+    if (FAILED(releaseError_)) return releaseError_;
     config_ = config;
+    // Keep the borrowed handle only after a successful Open. The coordinator
+    // can release it as soon as an unsuccessful open or Close returns.
+    config_.sourceReadyEvent = nullptr;
     NotifyLifecycle(WasapiSinkLifecycleEvent::OpenEnter, S_OK);
     submittedFrames_.store(0, std::memory_order_release);
     submittedBuffers_.store(0, std::memory_order_release);
@@ -53,9 +57,12 @@ HRESULT WasapiExclusiveSink::Open(const WasapiSinkConfig& config) noexcept {
     getBufferFailures_.store(0, std::memory_order_release);
     releaseBufferFailures_.store(0, std::memory_order_release);
     lastError_.store(S_OK, std::memory_order_release);
+    endpointPeriodFrames_.store(0, std::memory_order_release);
+    outputLatencyFrames_.store(0, std::memory_order_release);
     clientStarts_.store(0, std::memory_order_release);
     startsBeforeFirstBuffer_.store(0, std::memory_order_release);
     waitingForSource_.store(false, std::memory_order_release);
+    drainRequested_.store(false, std::memory_order_release);
     resumeBlocked_.store(false, std::memory_order_release);
     endOfStreamSubmitted_.store(false, std::memory_order_release);
     endOfStreamComplete_.store(false, std::memory_order_release);
@@ -107,6 +114,7 @@ HRESULT WasapiExclusiveSink::Open(const WasapiSinkConfig& config) noexcept {
         return hr;
     }
 
+    config_.sourceReadyEvent = config.sourceReadyEvent;
     state_.store(WasapiSinkState::Open, std::memory_order_release);
     NotifyLifecycle(WasapiSinkLifecycleEvent::OpenExit, S_OK);
     return S_OK;
@@ -261,6 +269,9 @@ HRESULT WasapiExclusiveSink::InitializeClient() noexcept {
         (static_cast<std::uint64_t>(latency % kReferenceTimePerSecond) * rate +
          kReferenceTimePerSecond - 1) / kReferenceTimePerSecond;
     const auto frames = std::uint64_t{2} * bufferFrames_ + latencyFrames;
+    endpointPeriodFrames_.store(bufferFrames_, std::memory_order_release);
+    outputLatencyFrames_.store(static_cast<std::uint32_t>(
+        std::min<std::uint64_t>(latencyFrames, UINT32_MAX)), std::memory_order_release);
     const auto limit = std::numeric_limits<std::uint64_t>::max();
     if (frequency % rate != 0 && frames > (limit - rate + 1) / (frequency % rate))
         return finish(E_INVALIDARG);
@@ -530,7 +541,7 @@ HRESULT WasapiExclusiveSink::RenderOneBuffer() noexcept {
     return S_OK;
 }
 
-HRESULT WasapiExclusiveSink::CheckEndOfStreamDrain() noexcept {
+HRESULT WasapiExclusiveSink::CheckEndOfStreamDrain(bool* pauseComplete) noexcept {
     const auto now = GetTickCount64();
     if (drainWaitStartedTick_ == 0) drainWaitStartedTick_ = now;
     // An unavailable/stalled clock must not hold a generation forever. This
@@ -556,7 +567,8 @@ HRESULT WasapiExclusiveSink::CheckEndOfStreamDrain() noexcept {
         drainPositionValid_ = true;
     }
     if (position >= clockTarget_.load(std::memory_order_acquire)) {
-        endOfStreamComplete_.store(true, std::memory_order_release);
+        if (pauseComplete) *pauseComplete = true;
+        else endOfStreamComplete_.store(true, std::memory_order_release);
         return S_OK;
     }
     // A late scheduler wake must still accept already-proven consumption.
@@ -663,8 +675,11 @@ DWORD WasapiExclusiveSink::RenderThreadMain() noexcept {
     if (SUCCEEDED(apartment) || apartment == RPC_E_CHANGED_MODE) {
         HANDLE handles[3] = {shutdownEvent_, audioEvent_, config_.sourceReadyEvent};
         const DWORD handleCount = config_.sourceReadyEvent ? 3u : 2u;
+        bool resumedForDrain = false;
+        ULONGLONG lastRenderTick = GetTickCount64();
         while (!stopRequested_.load(std::memory_order_acquire)) {
-            const bool draining = clock_ && EndOfStreamSubmitted();
+            const bool draining = clock_ && (EndOfStreamSubmitted() ||
+                drainRequested_.load(std::memory_order_acquire));
             const DWORD waitTimeout = draining ? 20u : waitingForSource_.load(std::memory_order_acquire)
                 ? 50u
                 : (config_.sourceReadyEvent ? renderWatchdogMs_ : 20u);
@@ -675,6 +690,21 @@ DWORD WasapiExclusiveSink::RenderThreadMain() noexcept {
                 threadFailure = HRESULT_FROM_WIN32(GetLastError());
                 break;
             }
+            if (drainRequested_.load(std::memory_order_acquire) && !EndOfStreamSubmitted()) {
+                // No more source access. The caller will release the client,
+                // so prove consumption of the already submitted tail first.
+                if (clockSubmittedFrames_ == 0) break;
+                bool complete = false;
+                threadFailure = CheckEndOfStreamDrain(&complete);
+                if (FAILED(threadFailure) || complete) break;
+                if (!resumedForDrain && waitingForSource_.load(std::memory_order_acquire)) {
+                    threadFailure = client_->Start();
+                    if (FAILED(threadFailure)) break;
+                    NoteClientStarted();
+                    resumedForDrain = true;
+                }
+                continue;
+            }
             if (draining) {
                 // No more GetBuffer/Fill after the terminal buffer. The timeout
                 // only schedules a clock read; wall time never proves drain.
@@ -683,6 +713,7 @@ DWORD WasapiExclusiveSink::RenderThreadMain() noexcept {
                 continue;
             }
             if (waitingForSource_.load(std::memory_order_acquire)) {
+                lastRenderTick = GetTickCount64();
                 if (resumeBlocked_.load(std::memory_order_acquire)) continue;
                 const bool sourceSignal = config_.sourceReadyEvent
                     ? wait == WAIT_OBJECT_0 + 2
@@ -772,6 +803,15 @@ DWORD WasapiExclusiveSink::RenderThreadMain() noexcept {
                         threadFailure = probe;
                         break;
                     }
+                    // A driver can acknowledge padding queries even after
+                    // losing the stream's event signal. Never stay Active
+                    // indefinitely when the device stops requesting media.
+                    const auto limit = std::max<DWORD>(2000, renderWatchdogMs_ * 3);
+                    if (GetTickCount64() - lastRenderTick >= limit) {
+                        underruns_.fetch_add(1, std::memory_order_relaxed);
+                        threadFailure = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+                        break;
+                    }
                 }
                 continue;
             }
@@ -780,6 +820,7 @@ DWORD WasapiExclusiveSink::RenderThreadMain() noexcept {
                     ? HRESULT_FROM_WIN32(GetLastError()) : E_UNEXPECTED;
                 break;
             }
+            lastRenderTick = GetTickCount64();
             const HRESULT render = RenderOneBuffer();
             if (render == kAudioSourceWouldBlock) continue;
             if (FAILED(render)) {
@@ -804,6 +845,21 @@ DWORD WasapiExclusiveSink::RenderThreadMain() noexcept {
 
 void WasapiExclusiveSink::Pause() noexcept {
     StopInternal(clock_ != nullptr);
+}
+
+HRESULT WasapiExclusiveSink::DrainAndClose() noexcept {
+    if (State() == WasapiSinkState::Running && clock_ && renderThread_) {
+        drainRequested_.store(true, std::memory_order_release);
+        // Wake even a stopped/starved stream. The normal clock deadline bounds
+        // the drain. Close always joins the worker before releasing its buffers.
+        if (audioEvent_) SetEvent(audioEvent_);
+        const auto timeout = static_cast<DWORD>(std::min<std::uint64_t>(drainMaxWaitMs_ + 250, 5000));
+        const DWORD wait = WaitForSingleObject(renderThread_, timeout);
+        if (wait != WAIT_OBJECT_0) RecordError(wait == WAIT_TIMEOUT ?
+            ammod::audio::kEndpointDrainTimeout : HRESULT_FROM_WIN32(GetLastError()));
+    }
+    Close();
+    return lastError_.load(std::memory_order_acquire);
 }
 
 void WasapiExclusiveSink::Stop() noexcept {
@@ -857,6 +913,7 @@ void WasapiExclusiveSink::StopInternal(bool preserveBuffer) noexcept {
     } else if (!faulted) {
         state_.store(WasapiSinkState::Open, std::memory_order_release);
     }
+    if (FAILED(lifecycleResult)) releaseError_ = ammod::audio::kEndpointStopFailed;
     NotifyLifecycle(WasapiSinkLifecycleEvent::StopExit, lifecycleResult);
 }
 
@@ -864,6 +921,7 @@ void WasapiExclusiveSink::Close() noexcept {
     if (state_.load(std::memory_order_acquire) == WasapiSinkState::Closed &&
         !renderThread_ && !client_ && !render_ && !device_ && !enumerator_ &&
         !shutdownEvent_ && !audioEvent_ && !mtaUsageCookie_) {
+        config_.sourceReadyEvent = nullptr;
         return;
     }
     NotifyLifecycle(WasapiSinkLifecycleEvent::CloseEnter, S_OK);
@@ -883,7 +941,10 @@ void WasapiExclusiveSink::ReleaseComInitialization() noexcept {
     // another. Unlike a CoInitializeEx count, the lease follows the endpoint
     // lifetime and remains balanced through foreign-thread Close and failure.
     const HRESULT release = CoDecrementMTAUsage(cookie);
-    if (FAILED(release)) RecordError(release);
+    if (FAILED(release)) {
+        if (SUCCEEDED(releaseError_)) releaseError_ = ammod::audio::kEndpointDisposeFailed;
+        RecordError(release);
+    }
 }
 
 void WasapiExclusiveSink::SetResumeBlocked(bool blocked) noexcept {
@@ -892,6 +953,7 @@ void WasapiExclusiveSink::SetResumeBlocked(bool blocked) noexcept {
 }
 
 void WasapiExclusiveSink::ReleaseInterfaces() noexcept {
+    config_.sourceReadyEvent = nullptr;
     Release(clock_);
     ResetClockTimeline();
     clockFrequency_.store(0, std::memory_order_relaxed);
@@ -946,6 +1008,8 @@ WasapiSinkStats WasapiExclusiveSink::Stats() const noexcept {
         startsBeforeFirstBuffer_.load(std::memory_order_acquire),
         endOfStreamSubmitted_.load(std::memory_order_acquire),
         endOfStreamComplete_.load(std::memory_order_acquire),
+        endpointPeriodFrames_.load(std::memory_order_acquire),
+        outputLatencyFrames_.load(std::memory_order_acquire),
     };
 }
 

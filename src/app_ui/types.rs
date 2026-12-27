@@ -829,6 +829,7 @@ pub enum AsyncMsg {
     LyricsFetched {
         key: String,
         seq: u64,
+        manual: bool,
         lyrics: Option<ParsedLyrics>,
     },
     BannerNotice(String),
@@ -1861,6 +1862,8 @@ pub enum UiAction {
     StartRecordGlobalHotkey(GlobalHotkeySlot),
     ResetGlobalHotkeys,
     ToggleAmExclusiveMode,
+    ToggleAmExclusiveEndpointPopover,
+    SelectAmExclusiveEndpoint(String),
     ToggleLocalBitPerfect,
     SetAmExclusiveHardwareBufferMs(u32),
     ToggleAmExclusiveAllowResampling,

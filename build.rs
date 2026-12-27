@@ -3,6 +3,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[path = "build_support/am_exclusive.rs"]
+mod am_exclusive;
+
 fn find_profile_dir(out_dir: &Path) -> Option<PathBuf> {
     let mut prev = out_dir;
     for anc in out_dir.ancestors().skip(1) {
@@ -72,6 +75,12 @@ fn main() {
         // overrides rustc's default MinGW manifest in both bin and test executables!
         println!("cargo:rustc-link-arg={}", res_obj.display());
     } else if target_env == "msvc" {
+        if env::var_os("CARGO_FEATURE_FULL_APP").is_some()
+            && env::var("TARGET").as_deref() == Ok("x86_64-pc-windows-msvc")
+        {
+            am_exclusive::build(&manifest_dir);
+        }
+
         // link.exe embeds app.manifest into every linked target (bins AND test executables, which
         // need its amp_proxy.dll reg-free COM entry). The resource script must therefore carry
         // only the icon: `app.rc` also holds RT_MANIFEST #1, and newer toolsets reject the

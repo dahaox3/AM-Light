@@ -420,9 +420,9 @@ impl AppUi {
             r.measure_single_line_text_width(&i18n::translate_ui_text(zh), size, weight).ceil() + 1.0
         };
         let exclusive_row = if show_am_exclusive {
-            let (s, c) = self.am_exclusive_status_summary();
+            let (s, c) = self.exclusive_menu_summary();
             Some((
-                "WASAPI 独占输出",
+                self.exclusive_title(),
                 s,
                 c,
                 self.settings.am_exclusive_enabled,
@@ -994,10 +994,16 @@ impl AppUi {
                 rect: speaker,
                 action: UiAction::ToggleBiliMute,
             });
+            let caution = self.exclusive_volume_caution();
+            let volume_label = if caution {
+                format!("{:.0}% · {}", vol * 100.0, i18n::ui_label(Self::EXCLUSIVE_VOLUME_SHORT))
+            } else {
+                format!("播放音量  {:.0}%", vol * 100.0)
+            };
             r.draw_text(
-                &format!("播放音量  {:.0}%", vol * 100.0),
+                &volume_label,
                 RectF::new(pop.x + 50.0, iy + 5.0, pop.w - 68.0, 20.0),
-                13.0,
+                if caution { 11.5 } else { 13.0 },
                 500,
                 Theme::text_primary(),
                 TextAlign::Left,
@@ -1350,6 +1356,10 @@ impl AppUi {
     }
 
     pub(in crate::app_ui) fn draw_output_device_popover(&mut self, r: &mut D2DRenderer, win_rect: RectF) {
+        let exclusive = self.exclusive_picker.exclusive;
+        if exclusive && !self.can_select_exclusive_device() {
+            self.show_output_device_popover = false;
+        }
         let is_closing = !self.show_output_device_popover;
         let open_t = if self.settings.reduce_motion {
             if is_closing { 0.0 } else { 1.0 }
@@ -1360,11 +1370,18 @@ impl AppUi {
             return;
         }
         let ios_blue = Color::rgb(10, 132, 255);
-        let pop_w = 376.0f32.min((win_rect.w - 32.0).max(260.0));
+        let wanted_w = if exclusive {
+            self.exclusive_picker.drivers.iter().map(|d| {
+                r.measure_single_line_text_width(&d.name, 13.0, 600).ceil() + 102.0
+            }).fold(376.0f32, f32::max).min(480.0)
+        } else {
+            376.0
+        };
+        let pop_w = wanted_w.min((win_rect.w - 32.0).max(200.0));
         let follow_h = 52.0f32;
         let div_h = 9.0f32;
         let dev_stride = 50.0f32;
-        let dev_count = self.devices.len();
+        let dev_count = if exclusive { self.exclusive_picker.drivers.len() } else { self.devices.len() };
         let total_list_h = follow_h + div_h + (dev_count.max(1) as f32) * dev_stride;
         let max_pop_h = (win_rect.h - 110.0).clamp(184.0, 420.0);
         // Line under the title that says what a choice here affects.
@@ -1458,7 +1475,7 @@ impl AppUi {
         let morph_guard = self.begin_liquid_glass_more_content(r, pop, &pose);
 
         r.draw_text(
-            "输出设备",
+            if exclusive { "独占输出设备" } else { "输出设备" },
             RectF::new(pop.x + 16.0, pop.y + 11.0, pop.w - 32.0, 20.0),
             13.2,
             700,
@@ -1468,7 +1485,14 @@ impl AppUi {
             false,
         );
 
-        let note = if self.effective_playing_backend().uses_native_stream_player() {
+        let note = if exclusive {
+            let full = i18n::ui_label(Self::EXCLUSIVE_VOLUME_NOTE);
+            if r.measure_single_line_text_width(&full, 11.4, 400) <= pop.w - 33.0 {
+                Self::EXCLUSIVE_VOLUME_NOTE
+            } else {
+                Self::EXCLUSIVE_VOLUME_SHORT
+            }
+        } else if self.effective_playing_backend().uses_native_stream_player() {
             "仅更改本应用的输出设备"
         } else {
             "当前由其他程序播放，更改将应用于整个系统"
@@ -1491,6 +1515,15 @@ impl AppUi {
             (pop.h - 44.0 - note_h).max(60.0),
         );
         self.output_device_max_scroll_y = (total_list_h - list_rect.h).max(0.0);
+        if exclusive {
+            let scroll = self.exclusive_picker.reveal(list_rect.h, follow_h, div_h, dev_stride,
+                self.output_device_scroll_y);
+            if scroll != self.output_device_scroll_y {
+                self.output_device_scroll_y = scroll;
+                self.output_device_scroll_target_y = scroll;
+                self.output_device_scroll_vel_y = 0.0;
+            }
+        }
         self.output_device_scroll_target_y = self
             .output_device_scroll_target_y
             .clamp(0.0, self.output_device_max_scroll_y);
@@ -1503,8 +1536,12 @@ impl AppUi {
             10.0
         };
 
-        let follow_active = self.settings.follow_system_default_output;
-        let pref_id = self.settings.preferred_output_device_id.trim().to_string();
+        let (follow_active, pref_id) = if exclusive {
+            (self.settings.am_exclusive_endpoint.is_empty(), self.settings.am_exclusive_endpoint.clone())
+        } else {
+            (self.settings.follow_system_default_output, self.settings.preferred_output_device_id.trim().to_string())
+        };
+        let focus = self.exclusive_picker.focus.filter(|_| exclusive && !is_closing);
         let sys_default_name = self
             .devices
             .iter()
@@ -1525,7 +1562,10 @@ impl AppUi {
             (follow_clip_y1 - follow_clip_y0).max(0.0),
         );
         if follow_row.bottom() >= list_rect.y && follow_row.y <= list_rect.bottom() {
-            let hov = follow_hit.h > 1.0 && follow_hit.contains(self.mouse_pos.0, self.mouse_pos.1);
+            let hov = focus.map_or_else(
+                || follow_hit.h > 1.0 && follow_hit.contains(self.mouse_pos.0, self.mouse_pos.1),
+                |i| i == 0,
+            );
             let hov_t = self.eval_hover_alpha(
                 fnv1a_hover_key("out_dev", "follow_sys"),
                 !follow_active && hov,
@@ -1536,13 +1576,16 @@ impl AppUi {
                 let rh = Theme::row_hover();
                 r.fill_rounded_rect(follow_row, 10.0, rh.with_alpha(rh.a * hov_t));
             }
+            if focus == Some(0) {
+                r.stroke_rounded_rect(follow_row.inset(1.0, 1.0), 9.0, ios_blue, 1.5);
+            }
             r.draw_icon(
                 SfIcon::Speaker,
                 RectF::new(follow_row.x + 13.0, follow_row.center_y() - 9.0, 18.0, 18.0),
                 if follow_active { ios_blue } else { Theme::text_secondary() },
             );
             r.draw_text(
-                "跟随系统默认",
+                if exclusive { "WASAPI · 系统默认" } else { "跟随系统默认" },
                 RectF::new(follow_row.x + 42.0, follow_row.y + 6.0, follow_row.w - 72.0, 18.0),
                 13.4,
                 600,
@@ -1578,7 +1621,11 @@ impl AppUi {
             if follow_hit.h > 2.0 {
                 self.hit_regions.push(HitRegion {
                     rect: follow_hit,
-                    action: UiAction::SelectFollowSystemDefaultOutput,
+                    action: if exclusive {
+                        UiAction::SelectAmExclusiveEndpoint(String::new())
+                    } else {
+                        UiAction::SelectFollowSystemDefaultOutput
+                    },
                 });
             }
         }
@@ -1596,13 +1643,19 @@ impl AppUi {
             );
         }
 
-        // 3. Specific WASAPI output devices
+        // 3. Registered ASIO drivers and normal WASAPI endpoints are disjoint lists.
         let devs_y0 = follow_y + follow_h + div_h;
         if dev_count == 0 {
             let empty_r = RectF::new(pop.x + 16.0, devs_y0 + 10.0, pop.w - 32.0, 28.0);
             if empty_r.bottom() >= list_rect.y && empty_r.y <= list_rect.bottom() {
                 r.draw_text(
-                    "未检测到输出设备",
+                    if !exclusive {
+                        "未检测到输出设备"
+                    } else if crate::am_exclusive::ASIO_AVAILABLE {
+                        "未发现 64 位 ASIO 驱动"
+                    } else {
+                        "此版本仅支持 WASAPI 默认设备"
+                    },
                     empty_r,
                     12.6,
                     400,
@@ -1622,14 +1675,19 @@ impl AppUi {
                 let clip_y0 = row.y.max(list_rect.y);
                 let clip_y1 = row.bottom().min(list_rect.bottom());
                 let hit_r = RectF::new(row.x, clip_y0, row.w, (clip_y1 - clip_y0).max(0.0));
-                let dev_id = self.devices[idx].id.clone();
-                let dev_name = self.devices[idx].name.clone();
-                let dev_sr = self.devices[idx].sample_rate;
-                let dev_bits = self.devices[idx].bit_depth;
-                let dev_is_default = self.devices[idx].is_default;
+                let (dev_id, dev_name, dev_is_default) = if exclusive {
+                    let d = &self.exclusive_picker.drivers[idx];
+                    (d.endpoint.clone(), d.name.clone(), false)
+                } else {
+                    let d = &self.devices[idx];
+                    (d.id.clone(), d.name.clone(), d.is_default)
+                };
                 let is_selected = !follow_active
                     && (pref_id == dev_id || (pref_id.is_empty() && dev_is_default));
-                let hov = hit_r.h > 1.0 && hit_r.contains(self.mouse_pos.0, self.mouse_pos.1);
+                let hov = focus.map_or_else(
+                    || hit_r.h > 1.0 && hit_r.contains(self.mouse_pos.0, self.mouse_pos.1),
+                    |i| i == idx + 1,
+                );
                 let hov_t = self.eval_hover_alpha(
                     fnv1a_hover_key("out_dev", &dev_id) ^ (idx as u64),
                     !is_selected && hov,
@@ -1639,6 +1697,9 @@ impl AppUi {
                 } else if hov_t > 0.005 {
                     let rh = Theme::row_hover();
                     r.fill_rounded_rect(row, 10.0, rh.with_alpha(rh.a * hov_t));
+                }
+                if focus == Some(idx + 1) {
+                    r.stroke_rounded_rect(row.inset(1.0, 1.0), 9.0, ios_blue, 1.5);
                 }
                 r.draw_icon(
                     output_device_icon(&dev_name),
@@ -1659,7 +1720,12 @@ impl AppUi {
                     true,
                     false,
                 );
-                let spec_txt = format!("{:.1}kHz / {}bit", dev_sr as f32 / 1000.0, dev_bits);
+                let spec_txt = if exclusive {
+                    "ASIO".to_string()
+                } else {
+                    let d = &self.devices[idx];
+                    format!("{:.1}kHz / {}bit", d.sample_rate as f32 / 1000.0, d.bit_depth)
+                };
                 let spec_w = if dev_is_default {
                     (row.w - 138.0).max(96.0)
                 } else {
@@ -1699,7 +1765,11 @@ impl AppUi {
                 if hit_r.h > 2.0 {
                     self.hit_regions.push(HitRegion {
                         rect: hit_r,
-                        action: UiAction::SelectOutputDevice(dev_id),
+                        action: if exclusive {
+                            UiAction::SelectAmExclusiveEndpoint(dev_id)
+                        } else {
+                            UiAction::SelectOutputDevice(dev_id)
+                        },
                     });
                 }
             }
@@ -2726,10 +2796,12 @@ impl AppUi {
                     disabled: !has_track,
                 });
                 items.push(CtxMenuItem::LyricsOffsetStepper);
-                let source_label = if self.resolved_lyrics_source() == lyrics::LyricsSourcePref::AppleMusic {
+                let source_label = if self.has_manual_lyrics_override() {
+                    "手动导入"
+                } else if self.resolved_lyrics_source() == lyrics::LyricsSourcePref::AppleMusic {
                     "仅 Apple Music"
                 } else {
-                    self.lyrics_view.source_pref.label()
+                    self.resolved_lyrics_source().label()
                 };
                 items.push(CtxMenuItem::IconAction {
                     icon: SfIcon::LyricsBubble,
@@ -2779,21 +2851,17 @@ impl AppUi {
                 if self.is_am_exclusive_ui_eligible() {
                     items.push(CtxMenuItem::IconAction {
                         icon: SfIcon::Speaker,
-                        label: "WASAPI 独占输出".to_string(),
+                        label: self.exclusive_title().to_string(),
                         action: Some(UiAction::ToggleAmExclusiveMode),
                         accent: false,
                         toggle_state: Some(self.settings.am_exclusive_enabled),
-                        disabled: false,
+                        disabled: self.exclusive_release_failed() && !self.settings.am_exclusive_enabled,
                     });
-                    if self.settings.am_exclusive_enabled
-                        || !self.am_exclusive_status.last_error_text.trim().is_empty()
-                    {
-                        let (st_lbl, st_col) = self.am_exclusive_status_summary();
-                        items.push(CtxMenuItem::StatusInfo {
-                            label: st_lbl,
-                            color: st_col,
-                        });
-                    }
+                    let (st_lbl, st_col) = self.exclusive_menu_summary();
+                    items.push(CtxMenuItem::StatusInfo {
+                        label: st_lbl,
+                        color: st_col,
+                    });
                 } else if self.is_local_bitperfect_ui_eligible() {
                     items.push(CtxMenuItem::IconAction {
                         icon: SfIcon::Speaker,

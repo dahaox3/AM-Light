@@ -50,6 +50,8 @@ struct WasapiSinkConfig final {
     HANDLE sourceReadyEvent{};
     void* lifecycleContext{};
     WasapiSinkLifecycleCallback onLifecycle{};
+    // Empty for the native WASAPI route. Ignored by WasapiExclusiveSink.
+    GUID asioDriver{};
 };
 
 struct WasapiSinkStats final {
@@ -75,6 +77,8 @@ struct WasapiSinkStats final {
     // Diagnostic-only snapshot of the end-of-stream contract at fault time.
     bool endOfStreamSubmitted{};
     bool endOfStreamComplete{};
+    std::uint32_t endpointPeriodFrames{};
+    std::uint32_t outputLatencyFrames{};
 };
 
 enum class WasapiSinkState : std::uint8_t {
@@ -95,11 +99,13 @@ public:
     HRESULT Open(const WasapiSinkConfig& config) noexcept;
     HRESULT Start(IIntegerPcmSource& source) noexcept;
     void Pause() noexcept;
+    HRESULT DrainAndClose() noexcept;
     void Stop() noexcept;
     void Close() noexcept;
 
     WasapiSinkState State() const noexcept { return state_.load(std::memory_order_acquire); }
     WasapiSinkStats Stats() const noexcept;
+    HRESULT ReleaseError() const noexcept { return releaseError_; }
     const PcmFormat& Format() const noexcept { return config_.format; }
     std::uint32_t BufferFrames() const noexcept { return bufferFrames_; }
     bool WaitingForSource() const noexcept {
@@ -124,7 +130,7 @@ private:
     HRESULT ActivateClient() noexcept;
     HRESULT InitializeClient() noexcept;
     HRESULT RenderOneBuffer() noexcept;
-    HRESULT CheckEndOfStreamDrain() noexcept;
+    HRESULT CheckEndOfStreamDrain(bool* pauseComplete = nullptr) noexcept;
     HRESULT ReadClockPosition(std::uint64_t& position) noexcept;
     bool FramesToClockTicks(std::uint64_t frames, std::uint64_t& ticks) const noexcept;
     void NoteClientStarted() noexcept;
@@ -136,6 +142,7 @@ private:
     void ReleaseComInitialization() noexcept;
 
     WasapiSinkConfig config_{};
+    HRESULT releaseError_{S_OK};
     WAVEFORMATEXTENSIBLE waveFormat_{};
     std::vector<std::int32_t> canonicalBuffer_;
 
@@ -174,11 +181,14 @@ private:
     std::atomic<LONG> clockReadResult_{S_OK};
     // Bounded wait for the Running render loop; see Open().
     DWORD renderWatchdogMs_{1000};
+    std::atomic<std::uint32_t> endpointPeriodFrames_{};
+    std::atomic<std::uint32_t> outputLatencyFrames_{};
 
     HANDLE shutdownEvent_{};
     HANDLE audioEvent_{};
     HANDLE renderThread_{};
     std::atomic<bool> stopRequested_{};
+    std::atomic<bool> drainRequested_{};
     std::atomic<bool> waitingForSource_{};
     std::atomic<bool> resumeBlocked_{};
     std::atomic<bool> endOfStreamSubmitted_{};

@@ -101,6 +101,9 @@ impl SettingsSurface {
         ctrl: bool,
         shift: bool,
     ) -> bool {
+        if !ctrl && !self.prompt_open && ui.exclusive_device_key(vk, shift) {
+            return true;
+        }
         if ctrl || self.prompt_open || ui.show_output_device_popover || ui.settings_overlay_has_child_modal() {
             return false;
         }

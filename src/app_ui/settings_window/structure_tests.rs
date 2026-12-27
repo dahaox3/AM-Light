@@ -397,6 +397,89 @@ fn search_results_are_ranked_and_name_their_place() {
 }
 
 #[test]
+fn exclusive_endpoint_picker_search_keyboard_scroll_and_disabled_rows() {
+    use crate::am_exclusive::{drivers::Driver, ExclusiveRuntimePhase as Phase};
+    let mut b = Bench::new("exclusive_endpoint_picker", 760, 860);
+    b.ui.settings.playback_backend = PlaybackBackend::AppleMusicNative;
+    b.ui.am_exclusive_status = Default::default();
+    b.ui.settings.am_exclusive_enabled = false;
+    b.ui.settings.follow_system_default_output = false;
+    b.ui.settings.preferred_output_device_id = "normal-output".into();
+    let endpoint = |n: usize| format!("asio:{{00000000-0000-0000-0000-{n:012X}}}");
+    b.ui.exclusive_picker.drivers = (1..=18).map(|n| Driver {
+        name: format!("Mock {n} {}", "很长的驱动名称".repeat(12)),
+        endpoint: endpoint(n),
+    }).collect();
+    let mut s = SettingsSurface::detached();
+    s.open(&mut b.ui);
+    b.show(&mut s, Section::Audio, None);
+    let entry = |s: &SettingsSurface| hit(s, |a| matches!(a, UiAction::ToggleAmExclusiveEndpointPopover));
+    let buffer = |s: &SettingsSurface| hit(s, |a| matches!(a, UiAction::SetAmExclusiveHardwareBufferMs(_)));
+    let item = index::results("ASIO 驱动")[0];
+    assert_eq!(item.label, "独占输出设备");
+    assert_eq!(item.anchor(&s.hits), entry(&s));
+    assert!(item.unavailable(&b.ui).is_none());
+    let rect = entry(&s).expect("exclusive picker is available while stopped");
+    click(&mut s, &mut b.ui, rect);
+    s.draw(&mut b.ui, &mut b.r);
+    assert!(b.ui.exclusive_picker_open());
+    assert!(hit(&s, |a| matches!(a, UiAction::SelectFollowSystemDefaultOutput | UiAction::SelectOutputDevice(_))).is_none());
+    if !crate::am_exclusive::ASIO_AVAILABLE {
+        assert!(hit(&s, |a| matches!(a, UiAction::SelectAmExclusiveEndpoint(id) if !id.is_empty())).is_none());
+        b.close();
+        return;
+    }
+    assert!(s.key_down(&mut b.ui, 0x23, false, false).0); // End
+    s.draw(&mut b.ui, &mut b.r);
+    let pop = b.ui.output_device_popover_rect;
+    assert!(pop.x >= 0.0 && pop.right() <= 760.0 && pop.bottom() <= 860.0);
+    assert!(b.ui.output_device_scroll_y > 0.0);
+    let last = hit(&s, |a| matches!(a, UiAction::SelectAmExclusiveEndpoint(id) if *id == endpoint(18))).unwrap();
+    assert!(last.y >= pop.y && last.bottom() <= pop.bottom());
+    s.text(&mut b.ui, '\r');
+    assert!(!b.ui.show_output_device_popover);
+    assert_eq!(b.ui.settings.am_exclusive_endpoint, endpoint(18));
+    assert!(b.ui.exclusive_device_label().contains("Mock 18"));
+    assert!(!b.ui.settings.follow_system_default_output);
+    assert_eq!(b.ui.settings.preferred_output_device_id, "normal-output");
+
+    b.ui.settings.am_exclusive_enabled = true;
+    let hardware = index::results("独占硬件缓冲区")[0];
+    for phase in [Phase::WaitingForStream, Phase::FailedOff, Phase::Active, Phase::DisablePending] {
+        b.ui.settings.am_exclusive_enabled = phase != Phase::DisablePending;
+        b.ui.am_exclusive_status.phase = phase;
+        b.ui.am_exclusive_status.format_text = "24-bit / 96 kHz".into();
+        s.draw(&mut b.ui, &mut b.r);
+        assert!(entry(&s).is_none() && item.unavailable(&b.ui).is_some());
+        assert!(buffer(&s).is_none() && hardware.unavailable(&b.ui).is_some());
+        assert!(hit(&s, |a| matches!(a, UiAction::ToggleAmExclusiveMode)).is_some());
+        let status = b.ui.am_exclusive_status_summary().0;
+        assert_eq!(status.contains("独占输出中"), phase == Phase::Active);
+        assert_eq!(status.contains("96 kHz"), phase == Phase::Active);
+        if phase == Phase::DisablePending {
+            assert!(status.contains("释放"));
+        }
+    }
+
+    b.ui.am_exclusive_status = Default::default();
+    s.draw(&mut b.ui, &mut b.r);
+    let rect = entry(&s).unwrap();
+    click(&mut s, &mut b.ui, rect);
+    s.draw(&mut b.ui, &mut b.r);
+    assert!(b.ui.output_device_scroll_y > 0.0, "reveal current driver");
+    assert!(s.key_down(&mut b.ui, 0x24, false, false).0); // Home
+    s.draw(&mut b.ui, &mut b.r);
+    let default = hit(&s, |a| matches!(a, UiAction::SelectAmExclusiveEndpoint(id) if id.is_empty())).unwrap();
+    click(&mut s, &mut b.ui, default);
+    assert!(b.ui.settings.am_exclusive_endpoint.is_empty());
+    assert_eq!(b.ui.settings.preferred_output_device_id, "normal-output");
+    b.ui.settings.am_exclusive_enabled = true;
+    s.draw(&mut b.ui, &mut b.r);
+    assert!(buffer(&s).is_some() && hardware.unavailable(&b.ui).is_none());
+    b.close();
+}
+
+#[test]
 fn local_with_defaults_has_at_most_forty_first_level_rows() {
     let mut b = Bench::new("settings_rows", 980, TALL);
     b.ui.settings = AppSettings {

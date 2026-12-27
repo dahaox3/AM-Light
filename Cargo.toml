@@ -36,6 +36,7 @@ full-app = ["dep:reqwest", "dep:tokio", "dep:regex", "dep:percent-encoding", "de
 viz-studio = []
 
 [build-dependencies]
+cc = "1.2"
 embed-resource = "3.0"
 
 [dependencies]

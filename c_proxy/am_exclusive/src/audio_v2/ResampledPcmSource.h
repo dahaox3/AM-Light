@@ -14,7 +14,7 @@ namespace ammod::audio_v2 {
 
 // Streaming band-limited rate conversion and optional dithered depth reduction.
 // Depth-only conversion uses the same staging without a filter or lookahead.
-// Configure owns every allocation; Prepare stages a
+// Only the control thread allocates. Prepare stages a
 // complete device period before WASAPI GetBuffer, and Fill only copies it.
 // Stop/start and producer starvation preserve the filter and rational clock.
 // A new Configure (generation change) or an explicit queue discontinuity resets
@@ -26,6 +26,7 @@ public:
                       const PcmFormat& output,
                       std::uint32_t maxOutputFrames) noexcept;
     void Reset() noexcept;
+    HRESULT ReservePeriod(std::uint32_t frames) noexcept;
 
     HRESULT Prepare(std::uint32_t capacityFrames) noexcept override;
     bool CanProvide(std::uint32_t capacityFrames) const noexcept override;

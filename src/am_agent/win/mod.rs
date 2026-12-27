@@ -1057,13 +1057,14 @@ pub(in crate::am_agent::win) fn handle_incoming_playback_event(plist: &PlistValu
                     )
                 })
                 .cloned();
-            if let Some(aid) = lyrics_np_aid.or_else(|| snap.adam_id.clone()) {
-                snap.cache_lyrics_bounded(aid.clone(), lyrics_txt.to_string(), is_ttml);
-                if let Some(req_id) = snap.requested_track_id.clone() {
-                    if req_id != aid {
-                        snap.cache_lyrics_bounded(req_id, lyrics_txt.to_string(), is_ttml);
-                    }
-                }
+            // A lyric event for the previous item can arrive during a queue change.
+            // Cache it only by its own ID. Aliases require a matching descriptor.
+            if let Some(aid) = lyrics_np_aid.or_else(|| {
+                (np_aid.is_none() && !snap.pending_play_tracks && !snap.cmd_in_flight
+                    && np_pqi.is_some() && np_pqi == snap.pqi_id)
+                    .then(|| snap.adam_id.clone()).flatten()
+            }) {
+                snap.cache_lyrics_bounded(aid, lyrics_txt.to_string(), is_ttml);
             }
         }
 
@@ -1392,6 +1393,9 @@ pub(in crate::am_agent::win) fn handle_incoming_playback_event(plist: &PlistValu
             snap.anchor_instant = None;
         }
 
+        if sr_opt.is_some() {
+            snap.record_inspector_format(root, media_d, np_pqi, np_aid.as_deref(), now_inst);
+        }
         if let Some(sr) = sr_opt {
             if sr > 0 {
                 snap.live_agent_sample_rate = Some(sr as u32);
@@ -2120,6 +2124,131 @@ pub fn save_agent_log(folder: &str, filename: &str) -> Result<String, String> {
 }
 
 /// Queries official Apple Music store TTML syllable-synced lyrics directly via `AMPLibraryAgent`
+// Library and cloud row IDs may be numeric too. Only catalog fields can
+// authorize a numeric request against an existing descriptor.
+fn lyrics_catalog_id(desc: &PlistValue) -> Option<String> {
+    ["storeAdamID", "subscriptionAdamID", "adamID"]
+        .into_iter()
+        .find_map(|name| {
+            desc.get("identifiers")
+                .and_then(|ids| ids.get(name))
+                .and_then(parse_descriptor_id_value)
+                .or_else(|| desc.get(name).and_then(parse_descriptor_id_value))
+        })
+        .filter(|id| crate::am_api::is_apple_catalog_numeric_id(id)
+            && crate::lyrics::exact_apple_lyrics_id(Some(id)))
+}
+
+/// The same live descriptor must identify both the library item and the
+/// catalog edition. Queue position, song title and an old request are not IDs.
+fn lyrics_id_alias(snapshot: &SharedSnapshot, id: &str) -> Option<String> {
+    if !snapshot.active {
+        return None;
+    }
+    let desc = snapshot.current_descriptor.as_ref()?;
+    let ids = extract_track_identities_from_desc(Some(desc));
+    let catalog = lyrics_catalog_id(desc)?;
+    if snapshot.adam_id.as_deref() != Some(catalog.as_str()) {
+        return None;
+    }
+    let library = ids.cloud_universal_id.as_deref().or_else(|| {
+        // Some descriptors give a local libraryItemID instead of the cloud ID.
+        let library_item = ids.library_item_id.as_deref()?;
+        (snapshot.requested_library_item_id.as_deref() == Some(library_item))
+            .then_some(snapshot.requested_track_id.as_deref()).flatten()
+    })?;
+    if !library.starts_with("i.") || !crate::lyrics::exact_apple_lyrics_id(Some(library)) {
+        return None;
+    }
+    if id == catalog {
+        Some(library.to_owned())
+    } else if id == library {
+        Some(catalog)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn active_lyrics_id_alias(id: &str) -> Option<String> {
+    let state = SHARED.try_read().ok()?;
+    lyrics_id_alias(&state, id)
+}
+
+fn cached_agent_lyrics(snapshot: &SharedSnapshot, id: &str) -> Option<(String, bool)> {
+    snapshot.agent_lyrics_cache.get(id).cloned().or_else(|| {
+        let alias = lyrics_id_alias(snapshot, id)?;
+        snapshot.agent_lyrics_cache.get(&alias).cloned()
+    })
+}
+
+fn active_lyrics_descriptor<'a>(snapshot: &'a SharedSnapshot, id: &str) -> Option<&'a PlistValue> {
+    if !snapshot.active || !crate::lyrics::exact_apple_lyrics_id(Some(id)) {
+        return None;
+    }
+    let descriptor = snapshot.current_descriptor.as_ref()?;
+    let ids = extract_track_identities_from_desc(Some(descriptor));
+    let direct = if id.starts_with("i.") {
+        ids.cloud_universal_id.as_deref() == Some(id)
+    } else {
+        lyrics_catalog_id(descriptor).as_deref() == Some(id)
+    };
+    let library_match = id.starts_with("i.")
+        && snapshot.requested_track_id.as_deref() == Some(id)
+        && ids.cloud_universal_id.is_none()
+        && ids.library_item_id.is_some()
+        && ids.library_item_id == snapshot.requested_library_item_id;
+    (direct || library_match).then_some(descriptor)
+}
+
+#[test]
+fn apple_edition_descriptor_and_cache_reject_stale_library_requests() {
+    let mut snap = SharedSnapshot::default();
+    snap.active = true;
+    snap.adam_id = Some("123".into());
+    snap.requested_track_id = Some("i.B".into());
+    snap.current_descriptor = Some(PlistValue::dict([(
+        "identifiers",
+        PlistValue::dict([
+            ("storeAdamID", PlistValue::Int(123)),
+            ("cloudUniversalLibraryID", PlistValue::String("i.A".into())),
+        ]),
+    )]));
+    snap.cache_lyrics_bounded("123".into(), "A".into(), true);
+    assert_eq!(lyrics_id_alias(&snap, "123").as_deref(), Some("i.A"));
+    assert_eq!(cached_agent_lyrics(&snap, "i.A"), Some(("A".to_owned(), true)));
+    assert!(active_lyrics_descriptor(&snap, "123").is_some());
+    assert!(active_lyrics_descriptor(&snap, "i.A").is_some());
+    for other in ["i.B", "456", "i.", "0", "local:123"] {
+        assert!(active_lyrics_descriptor(&snap, other).is_none());
+        assert!(cached_agent_lyrics(&snap, other).is_none());
+    }
+    snap.adam_id = Some("456".into());
+    assert!(cached_agent_lyrics(&snap, "i.A").is_none());
+    snap.active = false;
+    assert!(active_lyrics_descriptor(&snap, "i.A").is_none());
+}
+
+#[test]
+fn apple_edition_library_item_is_not_a_catalog_id() {
+    let mut snap = SharedSnapshot::default();
+    snap.active = true;
+    snap.adam_id = Some("123".into());
+    snap.requested_track_id = Some("i.A".into());
+    snap.current_descriptor = Some(PlistValue::dict([("libraryItemID", PlistValue::Int(123))]));
+    assert!(active_lyrics_descriptor(&snap, "123").is_none());
+    assert!(active_lyrics_descriptor(&snap, "i.A").is_none());
+    snap.requested_library_item_id = Some("123".into());
+    assert!(active_lyrics_descriptor(&snap, "i.A").is_some());
+    assert!(lyrics_id_alias(&snap, "i.A").is_none());
+    snap.current_descriptor = Some(PlistValue::dict([
+        ("subscriptionAdamID", PlistValue::Int(123)),
+        ("libraryItemID", PlistValue::Int(123)),
+    ]));
+    assert_eq!(lyrics_id_alias(&snap, "i.A").as_deref(), Some("123"));
+    snap.requested_library_item_id = Some("456".into());
+    assert!(lyrics_id_alias(&snap, "i.A").is_none());
+}
+
 /// Command 5023 (`GetLyrics` -> `bag://musicSubscription/ttmlLyrics`) using the user's native
 /// signed-in desktop Apple Music session — works with ZERO manual `Media-User-Token`!
 pub fn get_store_lyrics_via_agent(
@@ -2127,22 +2256,10 @@ pub fn get_store_lyrics_via_agent(
     connect_if_needed: bool,
 ) -> Result<Option<(String, bool)>, String> {
     let clean_id = adam_id.trim();
-    if clean_id.is_empty() {
+    if !crate::lyrics::exact_apple_lyrics_id(Some(clean_id)) {
         return Ok(None);
     }
-    let check_cache = || -> Option<(String, bool)> {
-        SHARED.read().ok().and_then(|s| {
-            s.agent_lyrics_cache.get(clean_id).cloned().or_else(|| {
-                if s.requested_track_id.as_deref() == Some(clean_id) {
-                    s.adam_id
-                        .as_ref()
-                        .and_then(|aid| s.agent_lyrics_cache.get(aid).cloned())
-                } else {
-                    None
-                }
-            })
-        })
-    };
+    let check_cache = || SHARED.read().ok().and_then(|s| cached_agent_lyrics(&s, clean_id));
     if let Some(hit) = check_cache() {
         return Ok(Some(hit));
     }
@@ -2179,7 +2296,7 @@ pub fn get_store_lyrics_via_agent(
             let has_active_desc = SHARED
                 .read()
                 .ok()
-                .is_some_and(|s| s.active && (s.current_descriptor.is_some() || s.adam_id.as_deref().is_some_and(|a| a.bytes().all(|b| b.is_ascii_digit()))));
+                .is_some_and(|s| active_lyrics_descriptor(&s, clean_id).is_some());
             if connected && has_active_desc && !in_flight {
                 break;
             }
