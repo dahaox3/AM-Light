@@ -634,6 +634,8 @@ pub struct AppUi {
     motion_art: MotionArtManager,
     visible_home_motion_urls: Vec<String>,
     visible_home_motion_targets: Vec<(String, u32)>,
+    // Only the first visible row of Apple Music Top Picks may use the 1080 tier.
+    visible_home_hd_picks: HashSet<String>,
     prefetch_home_motion_targets: Vec<(String, u32)>,
     rendered_home_motion_urls: Vec<String>,
     rendered_home_motion_cards: Vec<(String, RectF)>,

@@ -758,6 +758,20 @@ impl MotionArtManager {
     /// target sizes (automatically bucketed to `256 / 320 / 384 / 512` px).
     /// Zero-allocation fast path when the visible URL/target list is unchanged since the last frame.
     pub fn sync_visible_urls_with_targets(&self, visible: &[(String, u32)]) {
+        self.sync_visible_urls_with_picks(visible, &HashSet::new());
+    }
+
+    /// Upgrade only specifically marked, visible recommendations. Keep prefetch
+    /// and every ordinary caller on the old 512px policy. Reuse existing tier
+    /// keys, decoder switching and the CPU software decode limit.
+    pub(crate) fn sync_visible_urls_with_picks(
+        &self,
+        visible: &[(String, u32)],
+        high_detail: &HashSet<String>,
+    ) {
+        let resolve = |url: &str, px: u32| {
+            if high_detail.contains(url) { bucket_target_dim(px) } else { bucket_card_target_dim(px) }
+        };
         let mut need_worker = false;
         let mut stale_handles: Vec<tokio::task::AbortHandle> = Vec::new();
         let mut dropped_frames: Vec<MotionFrameSnapshot> = Vec::new();
@@ -773,7 +787,7 @@ impl MotionArtManager {
                         if clean.is_empty() {
                             None
                         } else {
-                            Some((clean, bucket_card_target_dim(*target_px)))
+                            Some((clean, resolve(clean, *target_px)))
                         }
                     });
                     let mut prev_it = guard.last_visible_input.iter();
@@ -814,7 +828,7 @@ impl MotionArtManager {
                         }
                         let key = Self::slot_key_for_url(clean);
                         if desired_keys.insert(key.clone()) {
-                            let bucket = bucket_card_target_dim(*target_px);
+                            let bucket = resolve(clean, *target_px);
                             desired.push((key, clean.to_string(), bucket));
                             next_visible_input.push((clean.to_string(), bucket));
                             if desired.len() >= slot_cap {
@@ -1603,11 +1617,11 @@ pub fn parse_avc_variant_for_target_dim(
         }
     }
 
-    // 1. High-res Lyrics cover tier (`960..=1080`): pick `960p`/`1080p` up to `1080px` and avoid
-    //    jumping to 1440p/2160p (4K) streams whenever a >=720p variant (e.g. 960p) is available.
+    // 1. High-res cover tier (`960..=1080`): pick `960p`/`1080p` up to `1080px` and avoid
+    //    jumping to 1440p/2160p (4K) streams when a lower resolution variant is present.
     if (HIGH_RES_MOTION_THRESHOLD_DIM..=UNCOMPRESSED_HERO_TARGET_DIM).contains(&target_px) {
-        if let (Some(((ge_dim, _), _)), Some(((lt_dim, _), lt_url))) = (&best_ge, &best_lt) {
-            if *ge_dim > UNCOMPRESSED_HERO_TARGET_DIM && *lt_dim >= 720 {
+        if let (Some(((ge_dim, _), _)), Some((_, lt_url))) = (&best_ge, &best_lt) {
+            if *ge_dim > UNCOMPRESSED_HERO_TARGET_DIM {
                 return Some(lt_url.clone());
             }
         }
@@ -5108,4 +5122,47 @@ mod tests {
             "replaced warm frame must be returned for outside-lock drop"
         );
     }
+}
+
+#[test]
+fn home_pick_hd_uses_better_variant_only_when_available() {
+    let master = "https://example.invalid/cover/master.m3u8";
+    let low = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=550000,RESOLUTION=394x526\nlow.m3u8\n";
+    let high = format!("{low}#EXT-X-STREAM-INF:BANDWIDTH=2920000,RESOLUTION=810x1080\nhigh.m3u8\n");
+    let extra = "#EXT-X-STREAM-INF:BANDWIDTH=9600000,RESOLUTION=1620x2160\nlarge.m3u8\n";
+    let small = "https://example.invalid/cover/low.m3u8";
+    let large = "https://example.invalid/cover/high.m3u8";
+    assert_eq!(parse_avc_variant_for_target_dim(master, &high, 512).as_deref(), Some(small));
+    assert_eq!(parse_avc_variant_for_target_dim(master, &high, 1080).as_deref(), Some(large));
+    assert_eq!(parse_avc_variant_for_target_dim(master, low, 1080).as_deref(), Some(small));
+    assert_eq!(parse_avc_variant_for_target_dim(master, &format!("{low}{extra}"), 1080).as_deref(), Some(small));
+    assert_eq!(parse_avc_variant_for_target_dim(master, &format!("{high}{extra}"), 1080).as_deref(), Some(large));
+}
+
+#[test]
+fn home_pick_hd_is_opt_in_and_reversible() {
+    // Disabled worker and synthetic identifiers only. No network or audio.
+    let mgr = MotionArtManager::new();
+    mgr.set_global_enabled(false);
+    let a = "https://invalid.example/a/master.m3u8";
+    let b = "https://invalid.example/b/master.m3u8";
+    let targets = vec![(a.to_string(), 1016), (b.to_string(), 1016)];
+    let only_a = HashSet::from([a.to_string()]);
+    let dim = |url: &str| {
+        let state = mgr.state.0.lock().unwrap();
+        state.slots[&MotionArtManager::slot_key_for_url(url)].target_dim
+    };
+    mgr.sync_visible_urls_with_targets(&targets);
+    assert_eq!((dim(a),dim(b)),(512,512));
+    mgr.sync_visible_urls_with_picks(&targets,&only_a);
+    mgr.sync_visible_urls_with_picks(&targets,&only_a);
+    assert_eq!((dim(a),dim(b)),(1080,512));
+    mgr.sync_visible_urls_with_targets(&targets);
+    assert_eq!((dim(a),dim(b)),(512,512));
+    assert_eq!(effective_decode_dim(1080,false),512);
+    assert_eq!(effective_decode_dim(1080,true),1080);
+    assert_eq!(compute_scaled_dimensions(394,526,512),(384,512));
+    assert_eq!(compute_scaled_dimensions(394,526,1080),(394,526));
+    assert_eq!(compute_scaled_dimensions(810,1080,1080),(810,1080));
+    assert_ne!(disk_cache_key_for_url(a,1080),disk_cache_key_for_url(a,512));
 }

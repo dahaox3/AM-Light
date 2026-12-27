@@ -578,6 +578,7 @@ impl AppUi {
                         Self::post_ui_wake(hwnd);
                     } else {
                         let _ = tx.send(AsyncMsg::ArtworkFailed { req_key });
+                        if hero && max_dim > 720 { Self::post_ui_wake(hwnd); }
                     }
                 }
                 Err(e) if e == "CANCELLED" => {
@@ -585,6 +586,7 @@ impl AppUi {
                 }
                 Err(_) => {
                     let _ = tx.send(AsyncMsg::ArtworkFailed { req_key });
+                    if hero && max_dim > 720 { Self::post_ui_wake(hwnd); }
                 }
             }
         });

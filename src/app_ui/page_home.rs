@@ -1,5 +1,60 @@
 use super::*;
 
+// A portrait video filling a wide card needs extra vertical resolution, even if
+// its top or bottom is clipped. The rest of Home keeps the standard card policy.
+fn pick_physical_size(w: f32, h: f32, dpi: f32, tall: bool) -> u32 {
+    let longest = if tall { h.max(w * (4.0 / 3.0)) } else { h.max(w) };
+    (longest * dpi).ceil().clamp(128.0, 1080.0) as u32
+}
+
+fn pick_still_tier(px: u32, high_detail: bool) -> Option<u32> {
+    match (high_detail, px) {
+        (true, 601..=1024) => Some(1024),
+        (true, 1025..) => Some(1400),
+        _ => None,
+    }
+}
+
+impl AppUi {
+    // The usual 720px URL upgrade never promotes 600x600 Apple recommendation
+    // artwork. Use the existing safe mzstatic upgrader and its per-tier cache.
+    fn request_home_pick_still(
+        &mut self,
+        renderer: &D2DRenderer,
+        url: &str,
+        px: u32,
+        high_detail: bool,
+    ) {
+        if let Some(tier) = pick_still_tier(px, high_detail) {
+            let stem = am_api::artwork_canonical_stem_ref(url);
+            if !self.failed_art.contains(&format!("true:{tier}:{stem}")) {
+                self.request_artwork_sized(renderer, url, true, tier);
+                return;
+            }
+        }
+        // A failed higher tier must never leave a blank card.
+        self.request_artwork(renderer, url, true);
+    }
+}
+
+#[test]
+fn home_pick_hd_geometry_and_static_tiers() {
+    let w = (1052.0 - 36.0) / 3.0;
+    let portrait = pick_physical_size(w, 415.0, 2.25, true);
+    assert!((1016..=1017).contains(&portrait));
+    assert_eq!(pick_physical_size(w, 415.0, 2.25, false), 934);
+    assert_eq!(pick_still_tier(934, true), Some(1024));
+    assert_eq!(pick_still_tier(934, false), None);
+    assert_eq!(pick_still_tier(600, true), None);
+    assert_eq!(pick_still_tier(1500, true), Some(1400));
+    let art = "https://is1-ssl.mzstatic.com/image/thumb/Music221/art/600x600bb.jpg";
+    let hd = upgrade_artwork_request_url_dim(art, 1024);
+    assert!(hd.ends_with("/1024x1024bb.jpg"));
+    assert_eq!(am_api::artwork_canonical_stem_ref(&hd), am_api::artwork_canonical_stem_ref(art));
+    let signed = format!("{art}?token=demo");
+    assert_eq!(upgrade_artwork_request_url_dim(&signed, 1024), signed);
+}
+
 impl AppUi {
     /// Renders a circular Liquid Glass card hover action button (`Play` or `•••`) driven
     /// continuously by `hov_t` (`opacity = hov_t`, `scale = 0.88 + 0.12 * ease_out(hov_t)`).
@@ -72,6 +127,7 @@ impl AppUi {
         if allow_motion {
             self.visible_home_motion_urls.clear();
             self.visible_home_motion_targets.clear();
+            self.visible_home_hd_picks.clear();
             self.prefetch_home_motion_targets.clear();
             self.rendered_home_motion_urls.clear();
             self.rendered_home_motion_cards.clear();
@@ -293,13 +349,29 @@ impl AppUi {
                             .as_deref()
                             .or(it.motion_video_url.as_deref());
                         if cy + card_h >= -420.0 && cy <= win_h + 720.0 && !art_u.is_empty() {
-                            self.request_artwork(r, art_u, true);
+                            let detailed = self.settings.playback_backend.is_apple_music()
+                                && !self.settings.aggressive_memory_release
+                                && cy + card_h > 0.0 && cy < win_h && idx < cols;
+                            self.request_home_pick_still(
+                                r, art_u, pick_physical_size(card_w, card_h, dpi_scale, false), detailed,
+                            );
                         }
                         if motion_enabled {
                             if let Some(u) = pick_vid_url {
                                 let dist = ((cy + card_h * 0.5) - vp_center_y).abs();
                                 if cy + card_h > 0.0 && cy < win_h {
-                                    visible_motion_candidates.push((u.to_string(), target_px, dist));
+                                    let mut visible_px = target_px;
+                                    if self.settings.playback_backend.is_apple_music()
+                                        && !self.settings.aggressive_memory_release && idx < cols
+                                    {
+                                        visible_px = pick_physical_size(
+                                            card_w, card_h, dpi_scale, it.motion_tall_video_url.is_some(),
+                                        );
+                                        if visible_px > 512 {
+                                            self.visible_home_hd_picks.insert(u.trim().to_string());
+                                        }
+                                    }
+                                    visible_motion_candidates.push((u.to_string(), visible_px, dist));
                                     if !self.rendered_home_motion_urls.iter().any(|x| x == u) {
                                         self.rendered_home_motion_urls.push(u.to_string());
                                     }
@@ -345,7 +417,9 @@ impl AppUi {
                             }
                             if let Some(ref mf) = pick_mf {
                                 if fade_a > 0.005 {
-                                    if r.draw_motion_artwork(mf, card_r, 16.0, fade_a) {
+                                    if r.draw_motion_artwork_anchored(
+                                        mf, card_r, 16.0, fade_a, self.settings.playback_backend.is_apple_music(),
+                                    ) {
                                         drew = true;
                                     } else if !drew && !art_u.is_empty() {
                                         drew = r.draw_rounded_artwork(art_u, true, card_r, 16.0, 1.0);
@@ -2209,6 +2283,7 @@ impl AppUi {
         if allow_motion {
             self.visible_home_motion_urls.clear();
             self.visible_home_motion_targets.clear();
+            self.visible_home_hd_picks.clear();
             self.prefetch_home_motion_targets.clear();
             self.rendered_home_motion_urls.clear();
             self.rendered_home_motion_cards.clear();
@@ -2332,13 +2407,29 @@ impl AppUi {
                             .as_deref()
                             .or(it.motion_video_url.as_deref());
                         if cy + card_h >= -420.0 && cy <= win_h + 720.0 && !it.artwork_url.is_empty() {
-                            self.request_artwork(r, &it.artwork_url, true);
+                            let detailed = self.settings.playback_backend.is_apple_music()
+                                && !self.settings.aggressive_memory_release
+                                && cy + card_h > 0.0 && cy < win_h && idx < cols;
+                            self.request_home_pick_still(
+                                r, &it.artwork_url, pick_physical_size(card_w, card_h, dpi_scale, false), detailed,
+                            );
                         }
                         if motion_enabled {
                             if let Some(u) = pick_vid_url {
                                 let dist = ((cy + card_h * 0.5) - vp_center_y).abs();
                                 if cy + card_h > 0.0 && cy < win_h {
-                                    visible_motion_candidates.push((u.to_string(), target_px, dist));
+                                    let mut visible_px = target_px;
+                                    if self.settings.playback_backend.is_apple_music()
+                                        && !self.settings.aggressive_memory_release && idx < cols
+                                    {
+                                        visible_px = pick_physical_size(
+                                            card_w, card_h, dpi_scale, it.motion_tall_video_url.is_some(),
+                                        );
+                                        if visible_px > 512 {
+                                            self.visible_home_hd_picks.insert(u.trim().to_string());
+                                        }
+                                    }
+                                    visible_motion_candidates.push((u.to_string(), visible_px, dist));
                                     if !self.rendered_home_motion_urls.iter().any(|x| x == u) {
                                         self.rendered_home_motion_urls.push(u.to_string());
                                     }
@@ -2382,7 +2473,9 @@ impl AppUi {
                             }
                             if let Some(ref mf) = pick_mf {
                                 if fade_a > 0.005 {
-                                    if r.draw_motion_artwork(mf, card_r, 16.0, fade_a) {
+                                    if r.draw_motion_artwork_anchored(
+                                        mf, card_r, 16.0, fade_a, self.settings.playback_backend.is_apple_music(),
+                                    ) {
                                         drew = true;
                                     } else if !drew && !it.artwork_url.is_empty() {
                                         drew = r.draw_rounded_artwork(&it.artwork_url, true, card_r, 16.0, 1.0);
