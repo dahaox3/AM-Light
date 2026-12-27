@@ -66,10 +66,11 @@ fn main() {
         // overrides rustc's default MinGW manifest in both bin and test executables!
         println!("cargo:rustc-link-arg={}", res_obj.display());
     } else if target_env == "msvc" {
-        let manifest_path = manifest_dir.join("app.manifest");
-        println!("cargo:rustc-link-arg=/MANIFEST:EMBED");
-        println!("cargo:rustc-link-arg=/MANIFESTINPUT:{}", manifest_path.display());
-        println!("cargo:rustc-link-arg=/MANIFESTUAC:NO");
-        let _ = embed_resource::compile("app.rc", embed_resource::NONE).manifest_optional();
+        // app.rc already has 1 24 "app.manifest". Keep that exact resource,
+        // including the COM assembly and PerMonitorV2, without a second copy.
+        println!("cargo:rustc-link-arg=/MANIFEST:NO");
+        embed_resource::compile("app.rc", embed_resource::NONE)
+            .manifest_required()
+            .expect("compile application resources");
     }
 }
