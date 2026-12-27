@@ -71,6 +71,7 @@ impl AppUi {
         lyrics_view.auto_hide_trad_zh_translation = settings.lyrics_auto_hide_trad_zh_translation;
         lyrics_view.show_translation = settings.lyrics_show_translation;
         lyrics_view.show_romaji = settings.lyrics_show_romaji;
+        lyrics_view.show_furigana = settings.lyrics_show_furigana;
 
         let init_sb = if settings.sidebar_collapsed { 0.0 } else { 1.0 };
         let sec_open = |key: &str| !settings.sidebar_closed_sections.iter().any(|k| k == key);

@@ -351,3 +351,317 @@ fn lyrics_page_scenes_draw_cleanly_and_come_to_rest() {
     drop(p);
     destroy_offscreen_test_window(hwnd, com);
 }
+
+/// Five lines of our own: a row that wraps, readings wider than their kanji, a word read as one.
+const JAPANESE: &str = "[1000,4000](1000,600,0)朝(1600,400,0)の(2000,600,0)光(2600,400,0)が(3000,600,0)窓(3600,400,0)に(4000,500,0)射(4500,500,0)す\n\
+    [5000,5000](5000,800,0)志(5800,400,0)を(6200,800,0)承(7000,800,0)る(7800,800,0)侍\n\
+    [10000,5000](10000,500,0)今日(10500,500,0)も(11000,500,0)誰(11500,500,0)かの(12000,500,0)小さな(12500,500,0)物語が(13000,500,0)静かに(13500,500,0)始まる(14000,500,0)予感\n\
+    [15000,4000](15000,900,0)ひらがな(15900,900,0)だけ(16800,900,0)のうた\n\
+    [19000,4000](19000,900,0)夜空(19900,900,0)を(20800,900,0)見上げて";
+
+#[test]
+fn readings_stand_above_the_kanji_and_go_away_again() {
+    if !crate::furigana::can_read() {
+        return;
+    }
+    let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("lyrics_furigana");
+    let _viz_lock = crate::audio_viz::lock_viz_globals();
+    let (mut p, hwnd, com) = Page::new(windows::core::w!("LyricsFurigana"));
+    p.cover("lp://night", [(24, 42, 118), (186, 44, 92), (56, 128, 216)]);
+    let song = lyrics::parse_yrc_lyrics(JAPANESE, None).expect("yrc");
+    assert!(!p.ui.settings.lyrics_show_furigana, "off until the user asks for it");
+    p.song("lp:f", "朝の光", "試験", "lp://night", Some(song.clone()));
+    p.open();
+    p.hold(6.4, 60);
+    p.shot("furigana_off");
+    let heights = |p: &Page| -> Vec<f32> {
+        p.ui.lyrics_view.animator.line_states.iter().map(|s| s.measured_height).collect()
+    };
+    let without = heights(&p);
+
+    p.ui.execute_action(UiAction::ToggleLyricsShowFurigana);
+    let readings = {
+        let start = Instant::now();
+        loop {
+            p.hold(6.4, 1);
+            if let Some(found) = crate::furigana::for_song(song.content_hash(), &song) {
+                break found;
+            }
+            assert!(p.ui.lyrics_view.has_active_animation(false, false), "the page keeps drawing");
+            assert!(start.elapsed().as_secs() < 20, "the readings never came");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    let kana = |i: usize| readings[i].iter().map(|r| r.kana.as_str()).collect::<Vec<_>>().join(" ");
+    assert_eq!(kana(1), "こころざし うけたまわ さむらい");
+    assert!(readings[2].iter().any(|r| r.len == 2 && r.kana == "きょう"), "今日 is read as one");
+    assert!(readings[3].is_empty());
+    p.hold(6.4, 60);
+    p.shot("furigana_long_readings");
+    let with = heights(&p);
+    for (i, (a, b)) in without.iter().zip(&with).enumerate() {
+        if readings[i].is_empty() {
+            assert!((a - b).abs() < 0.5, "line {i} has no kanji and keeps its height");
+        } else {
+            assert!(b - a > 8.0, "line {i} makes room: {a} -> {b}");
+        }
+    }
+    p.play(6.4, 7.4);
+    p.shot("furigana_long_readings_sung");
+    let button = p.ui.lyrics_view.last_draw_translate_btn_rect;
+    p.ui.handle_lyrics_action(LyricsHitAction::OpenTranslationMenu(button));
+    p.hold(7.4, 60);
+    p.shot("furigana_menu");
+    let material = p.ui.settings.ui_surface_style;
+    p.ui.settings.set_surface_style(UiSurfaceStyle::FrostedGlass);
+    p.hold(7.4, 10);
+    p.shot("furigana_menu_frosted");
+    p.ui.settings.set_surface_style(material);
+    assert!(p.ui.hit_regions.iter().any(|z| matches!(z.action, UiAction::ToggleLyricsShowFurigana)));
+    let dead = |a: &UiAction| {
+        matches!(a, UiAction::ToggleLyricsShowTranslation | UiAction::ToggleLyricsShowRomaji)
+    };
+    assert!(!p.ui.hit_regions.iter().any(|z| dead(&z.action)), "this song has neither");
+    p.ui.context_menu = None;
+    p.hold(7.4, 20);
+    p.play(10.0, 12.2);
+    p.shot("furigana_wrapped");
+    assert!(p.rests_within(12.2, std::time::Duration::from_secs(12)), "the page comes to rest");
+
+    p.ui.execute_action(UiAction::ToggleLyricsShowFurigana);
+    p.hold(12.2, 40);
+    assert_eq!(heights(&p), without);
+    drop(p);
+    destroy_offscreen_test_window(hwnd, com);
+}
+
+#[test]
+fn readings_never_meet_in_any_window() {
+    if !crate::furigana::can_read() {
+        return;
+    }
+    let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("lyrics_furigana_sizes");
+    let _viz_lock = crate::audio_viz::lock_viz_globals();
+    let (mut p, hwnd, com) = Page::new(windows::core::w!("LyricsFuriganaSizes"));
+    p.cover("lp://night", [(24, 42, 118), (186, 44, 92), (56, 128, 216)]);
+    let mut song = lyrics::parse_yrc_lyrics(JAPANESE, None).expect("yrc");
+    for line in &mut song.lines {
+        line.translation = Some("今天也有一个小小的故事静静开始".into());
+        line.romaji = Some("kyo o mo da re ka no chi i sa na mo no ga ta ri".into());
+    }
+    song.lines[1].is_duet_secondary = true;
+    p.ui.settings.lyrics_show_furigana = true;
+    p.ui.lyrics_view.show_furigana = true;
+    p.song("lp:g", "朝の光", "試験", "lp://night", Some(song.clone()));
+    p.open();
+    while crate::furigana::for_song(song.content_hash(), &song).is_none() {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    for (name, w, h, dpi, center) in [
+        ("usual", 1280, 820, 1.0, false),
+        ("large", 2050, 1330, 1.5, false),
+        ("centered", 1280, 820, 1.0, true),
+        ("narrow", 860, 760, 1.0, false),
+        ("small", 640, 620, 1.0, false),
+        ("light_cover", 1280, 820, 1.0, false),
+    ] {
+        if name == "light_cover" {
+            p.cover("lp://day", [(244, 236, 214), (250, 214, 190), (206, 228, 246)]);
+            p.ui.smtc.artwork_url = Some("lp://day".into());
+            p.hold(10.0, 200);
+        }
+        p.r.resize(w, h, dpi);
+        p.ui.settings.lyrics_center_axis = center;
+        p.hold(10.0, 50);
+        p.play(10.0, 11.7);
+        p.shot(&format!("furigana_size_{name}"));
+        let (lines, width) = p.ui.lyrics_view.reading_rects();
+        let count: usize = lines.iter().map(Vec::len).sum();
+        assert!(count >= 15, "{name}: only {count} readings");
+        for (i, line) in lines.iter().enumerate() {
+            for (n, a) in line.iter().enumerate() {
+                assert!(a.x >= -0.5 && a.right() <= width + 1.0, "{name}: line {i} keeps {a:?} inside");
+                for b in &line[n + 1..] {
+                    let same_row = (a.y - b.y).abs() < 1.0;
+                    assert!(!same_row || b.x >= a.right(), "{name}: line {i}, {a:?} meets {b:?}");
+                }
+            }
+        }
+    }
+    drop(p);
+    destroy_offscreen_test_window(hwnd, com);
+}
+
+#[test]
+fn only_rows_with_readings_are_taller() {
+    if !crate::furigana::can_read() {
+        return;
+    }
+    let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("lyrics_furigana_rows");
+    let _viz_lock = crate::audio_viz::lock_viz_globals();
+    let (mut p, hwnd, com) = Page::new(windows::core::w!("LyricsFuriganaRows"));
+    p.cover("lp://night", [(24, 42, 118), (186, 44, 92), (56, 128, 216)]);
+    // Kanji only in the second row, only in the first, and in neither.
+    let text = "[1000,5000](1000,1500,0)ずっとキラキラッキ(2500,1500,0)ラッとまわる　(4000,1000,0)強制(5000,1000,0)スイッチ🎵！\n\
+        [6000,5000](6000,2500,0)とんとんとんと手と手(8500,1500,0)をつなぐ(10000,1000,0)よね\n\
+        [11000,4000](11000,4000,0)ひらがなだけのながいながいうたのことば\n\
+        [15000,5000](15000,3000,0)きっと笑顔でいこう (18000,2000,0)Baby, sing it all night long";
+    let song = lyrics::parse_yrc_lyrics(text, None).expect("yrc");
+    p.song("lp:r", "朝の光", "試験", "lp://night", Some(song.clone()));
+    p.open();
+    p.hold(3.0, 60);
+    let heights = |p: &Page| -> Vec<f32> {
+        p.ui.lyrics_view.animator.line_states.iter().map(|s| s.measured_height).collect()
+    };
+    let without = heights(&p);
+    p.play(3.0, 5.4);
+    p.shot("furigana_rows_off");
+    p.ui.execute_action(UiAction::ToggleLyricsShowFurigana);
+    while crate::furigana::for_song(song.content_hash(), &song).is_none() {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    p.hold(3.0, 60);
+    let with = heights(&p);
+    let added: Vec<f32> = with.iter().zip(&without).map(|(a, b)| a - b).collect();
+    let (lines, _) = p.ui.lyrics_view.reading_rects();
+    let tall = lines[0][0].h;
+    assert!(added[0] > tall * 0.5 && added[0] < tall * 1.2, "one row of two: {added:?}, {tall}");
+    assert!(added[1] > tall * 0.5 && added[1] < tall * 1.2, "one row of two: {added:?}, {tall}");
+    assert!(added[2].abs() < 0.5, "no kanji: {added:?}");
+    assert!(added[3] > tall * 0.5 && added[3] < tall * 1.2, "English below: {added:?}, {tall}");
+    p.play(3.0, 5.4);
+    p.shot("furigana_rows_second");
+    p.play(5.4, 5.95);
+    p.shot("furigana_rows_sung");
+    p.play(5.95, 9.2);
+    p.shot("furigana_rows_first");
+    p.play(9.2, 12.5);
+    p.shot("furigana_rows_none");
+    p.play(12.5, 18.8);
+    p.shot("furigana_rows_english");
+    drop(p);
+    destroy_offscreen_test_window(hwnd, com);
+}
+
+/// Switching a row on or off moves the lines without a jump, leaves the other rows alone, and
+/// ends where a page just opened would be.
+#[test]
+fn switched_rows_make_room_without_a_jump() {
+    let can_read = crate::furigana::can_read();
+    let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("lyrics_rows");
+    let _viz_lock = crate::audio_viz::lock_viz_globals();
+    let (mut p, hwnd, com) = Page::new(windows::core::w!("LyricsRows"));
+    p.cover("lp://night", [(24, 42, 118), (186, 44, 92), (56, 128, 216)]);
+    let mut song = lyrics::parse_yrc_lyrics(JAPANESE, None).expect("yrc");
+    for line in &mut song.lines {
+        line.translation = Some("今天也有一个小小的故事静静开始".into());
+        line.romaji = Some("kyo o mo da re ka no chi i sa na mo no ga ta ri".into());
+    }
+    p.ui.settings.lyrics_show_furigana = true;
+    p.ui.lyrics_view.show_furigana = true;
+    p.song("lp:r", "朝の光", "試験", "lp://night", Some(song));
+    // The page opens with everything in its place, also the first time.
+    p.set_playing(true);
+    p.ui.show_lyrics_overlay = true;
+    let mut opened = Vec::new();
+    for _ in 0..90 {
+        p.frame(5.5);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let places = p.ui.lyrics_view.line_places_for_test();
+        if !places.is_empty() {
+            opened.push(places);
+        }
+    }
+    for (a, b) in opened.iter().zip(&opened[1..]) {
+        for (a, b) in a.iter().zip(b) {
+            assert!((a.1 - b.1).abs() < 0.1 && a.2 == b.2, "nothing comes later: {a:?} {b:?}");
+        }
+    }
+    let rest = opened.last().unwrap().clone();
+    let anchor = p.ui.lyrics_view.animator.anchor_idx();
+    for (row, action) in [
+        (1, UiAction::ToggleLyricsShowFurigana),
+        (3, UiAction::ToggleLyricsShowTranslation),
+        (2, UiAction::ToggleLyricsShowRomaji),
+    ] {
+        if row == 1 && !can_read {
+            continue;
+        }
+        for on in [false, true] {
+            p.ui.execute_action(action.clone());
+            let mut before = p.ui.lyrics_view.line_places_for_test();
+            let mut between = false;
+            for _ in 0..60 {
+                p.frame(5.5);
+                let now = p.ui.lyrics_view.line_places_for_test();
+                for (i, (a, b)) in before.iter().zip(&now).enumerate() {
+                    let far = i.abs_diff(anchor).max(1) as f32;
+                    assert!((a.0 - b.0).abs() < 14.0 * far, "line {i} jumps: {a:?} {b:?}");
+                    for other in (1..4).filter(|x| *x != row && (*x != 1 || can_read)) {
+                        assert_eq!(b.2[other], 1.0, "row {other} while {row} is switched");
+                    }
+                }
+                assert!((now[anchor].0 - rest[anchor].0).abs() < 0.6, "the sung line stays");
+                between |= now[anchor].2[row] > 0.05 && now[anchor].2[row] < 0.95;
+                before = now;
+            }
+            assert!(between, "row {row} fades");
+            assert_eq!(p.ui.lyrics_view.rows.is_moving(), false);
+            if on {
+                for (a, b) in rest.iter().zip(&before) {
+                    assert!((a.0 - b.0).abs() < 0.6 && (a.1 - b.1).abs() < 0.1, "{a:?} {b:?}");
+                }
+            } else {
+                assert!(before[anchor].1 < rest[anchor].1 - 8.0, "the room is given back");
+            }
+        }
+    }
+    // Whoever has scrolled on keeps the line before their eyes.
+    let seen = (anchor + 2).min(rest.len() - 1);
+    let eye = |p: &Page| {
+        let lines = &p.ui.lyrics_view.animator;
+        lines.line_states[seen].y_spring.value - lines.user_scroll_offset
+    };
+    let far = rest[seen].0 - rest[anchor].0;
+    p.ui.lyrics_view.animator.on_user_wheel(-far);
+    for _ in 0..40 {
+        p.frame(5.5);
+    }
+    let at = eye(&p);
+    assert!(at < rest[seen].0 - far * 0.8, "scrolled there");
+    p.ui.execute_action(UiAction::ToggleLyricsShowTranslation);
+    for _ in 0..30 {
+        p.frame(5.5);
+        assert!((eye(&p) - at).abs() < 1.5, "it moves from {at} to {}", eye(&p));
+    }
+    drop(p);
+    destroy_offscreen_test_window(hwnd, com);
+}
+
+/// Without the Japanese feature of Windows there are no readings: the switch says what is missing
+/// and stays off.
+#[test]
+fn readings_ask_for_the_japanese_feature_of_windows() {
+    let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("lyrics_reader");
+    let mut ui = AppUi::new(0);
+    ui.settings.lyrics_show_furigana = false;
+    crate::furigana::set_reader_for_test(Some(false));
+    ui.execute_action(UiAction::ToggleLyricsShowFurigana);
+    crate::furigana::set_reader_for_test(None);
+    assert!(!ui.settings.lyrics_show_furigana);
+    assert!(ui.banner_text.as_ref().is_some_and(|(text, error, _)| *error && !text.is_empty()));
+    if std::env::var_os("AMLIGHT_LYRICS_PROOF_DIR").is_some() {
+        let banner = ui.banner_text.clone();
+        let (mut p, hwnd, com) = Page::new(windows::core::w!("LyricsReader"));
+        p.cover("lp://night", [(24, 42, 118), (186, 44, 92), (56, 128, 216)]);
+        p.song("lp:n", "朝の光", "試験", "lp://night", lyrics::parse_yrc_lyrics(JAPANESE, None));
+        p.open();
+        p.ui.banner_text = banner;
+        p.hold(5.5, 30);
+        p.shot("furigana_missing");
+        drop(p);
+        destroy_offscreen_test_window(hwnd, com);
+    }
+    ui.execute_action(UiAction::ToggleLyricsShowFurigana);
+    assert!(ui.settings.lyrics_show_furigana);
+}

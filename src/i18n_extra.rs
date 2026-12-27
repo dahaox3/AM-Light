@@ -1168,6 +1168,8 @@ static ROWS: &[Row] = &[
     ("正在验证账号…", ["正在驗證帳號…", "Verifying account…", "アカウントを確認中…", "계정 확인 중…"]),
     ("无法读取歌词文件", ["無法讀取歌詞檔案", "Couldn't read the lyrics file", "歌詞ファイルを読み込めません", "가사 파일을 읽을 수 없습니다"]),
     ("显示发音", ["顯示發音", "Show Pronunciation", "発音を表示", "발음 표시"]),
+    ("需要先在 Windows 设置的“语言和区域”中添加日语", ["需要先在 Windows 設定的「語言與地區」中新增日文", "First add Japanese under Language & region in Windows Settings", "先に Windows の設定の「言語と地域」で日本語を追加してください", "먼저 Windows 설정의 ‘언어 및 지역’에서 일본어를 추가하세요"]),
+    ("显示假名", ["顯示假名", "Show Furigana", "ふりがなを表示", "후리가나 표시"]),
     ("显示翻译", ["顯示翻譯", "Show Translation", "翻訳を表示", "번역 표시"]),
     ("歌词居中", ["歌詞置中", "Center Lyrics", "歌詞を中央揃え", "가사 가운데 정렬"]),
     ("繁体歌词隐藏翻译", ["繁體歌詞隱藏翻譯", "Hide for Traditional Chinese", "繁体字の歌詞は翻訳を隠す", "번체 가사 번역 숨김"]),

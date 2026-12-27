@@ -68,6 +68,8 @@ pub struct ShapedGlyphRun {
     /// Increases for LTR (`bidi_level % 2 == 0`) and decreases for RTL (`bidi_level % 2 == 1`).
     pub x_offsets: Vec<f32>,
     pub clusters: Vec<GlyphCluster>,
+    /// How far its row was moved from where the layout has it; `baseline_origin` includes that.
+    pub row_dy: f32,
 }
 
 impl ShapedGlyphRun {
@@ -447,6 +449,7 @@ impl IDWriteTextRenderer_Impl for GlyphCollector_Impl {
                 offsets,
                 x_offsets,
                 clusters,
+                row_dy: 0.0,
             };
 
             // An emoji font may hold pictures instead of coloured outlines: `TranslateColorGlyphRun`
@@ -637,6 +640,7 @@ pub fn draw_color_glyph_cluster(
         // Only this single cluster is clipped (never the whole line), and horizontal padding is
         // kept narrow (`1.5 DIP`) so adjacent floating emoji clusters do not bleed into each other.
         if let Some(lay) = layout {
+            let line_origin = (line_origin.0, line_origin.1 + run.row_dy);
             if cluster.u16_len > 0 {
                 let mut hit_buf = [DWRITE_HIT_TEST_METRICS::default(); 4];
                 let mut actual = 0u32;

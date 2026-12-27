@@ -469,6 +469,16 @@ fn every_menu_shows_its_labels_whole_in_every_language() {
             ui.smtc.artist = "Kendrick Lamar & SZA".into();
             ui.smtc.album = "GNX".into();
             ui.smtc.adam_id = Some("1001".into());
+            // A song that has all that the lyrics menu can show.
+            ui.current_lyrics = Some(ParsedLyrics {
+                lines: vec![crate::lyrics::LyricLine {
+                    text: "明日の空".into(),
+                    translation: Some("Tomorrow's sky".into()),
+                    romaji: Some("ashita no sora".into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
             let tracks: std::sync::Arc<[AgentTrackInput]> = ui.lib_songs.clone().into();
             let container = |kind: &str| ContextMenuTarget::Container {
                 kind: kind.into(),
@@ -511,7 +521,7 @@ fn every_menu_shows_its_labels_whole_in_every_language() {
                     (row.label.clone(), row.rect.w, menu == "playing")
                 }))
                 .collect();
-            assert!(rows.len() >= 3, "{menu} {tag}");
+            assert!(rows.len() >= if menu == "translate" { 4 } else { 3 }, "{menu} {tag}");
             for (label, width, bold) in rows {
                 let (size, weight) = if bold { (13.4, 600) } else { (13.0, 500) };
                 let text = r.measure_single_line_text_width(&label, size, weight);

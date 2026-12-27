@@ -20559,6 +20559,7 @@ fn dec18_polish_settings_quality_compact_and_liquid_glass_more_proofs() {
                 end_sec: 41.0,
                 text: "一群嗜血的蚂蚁 被腐肉所吸引".to_string(),
                 translation: Some("A swarm of bloodthirsty ants drawn to decay".to_string()),
+                romaji: Some("yi qun shi xue de ma yi".to_string()),
                 ..Default::default()
             },
             LyricLine {

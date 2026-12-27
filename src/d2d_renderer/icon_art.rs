@@ -204,6 +204,12 @@ pub(super) fn icon_art(icon: SfIcon) -> Option<IconArt> {
              -.39 .20 C -.39 -.01 -.22 -.18 -.01 -.18 Z M .37 -.18 L .37 .58 M -.33 -.58 L .33 -.58",
             1.0,
         ),
+        SfIcon::Ruby => stroke(
+            "M -.52 -.42 C -.20 -.37 .20 -.39 .50 -.46 M -.10 -.74 C -.15 -.30 -.15 .15 -.02 .50 M .25 \
+             -.20 C .14 .20 -.14 .57 -.38 .57 C -.55 .57 -.59 .40 -.50 .25 C -.38 .02 -.08 -.09 .16 \
+             -.09 C .45 -.09 .61 .06 .61 .27 C .61 .50 .40 .65 .12 .69",
+            1.0,
+        ),
         SfIcon::MinimalMode => Some(IconArt {
             stroke: "M -.755 -.35 C -.755 -.49 -.655 -.585 -.515 -.585 L .515 -.585 C .655 -.585 \
                      .755 -.49 .755 -.35 L .755 .35 C .755 .49 .655 .585 .515 .585 L -.515 .585 C \
@@ -335,7 +341,7 @@ mod tests {
             House, Search, ChevronLeft, ChevronRight, ChevronUp, ChevronDown, Clock, Mic, Albums,
             DownloadCircle, UploadCloud, Star, Speaker, Folder, Sparkles, Plus, Check, Repeat,
             RepeatOne, ThumbUp, ThumbUpFilled, SidebarLeft, WinClose, QueueList, PlaylistNote,
-            Share, Phonetic, MinimalMode, ExpandWindow,
+            Share, Phonetic, Ruby, MinimalMode, ExpandWindow,
         ] {
             let art = icon_art(icon).unwrap_or_else(|| panic!("{icon:?} has no artwork"));
             let (mut lo, mut hi) = ((1.0f32, 1.0f32), (-1.0f32, -1.0f32));

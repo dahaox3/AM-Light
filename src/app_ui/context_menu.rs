@@ -2859,13 +2859,17 @@ impl AppUi {
                 });
             }
             ContextMenuTarget::LyricsTranslate => {
+                // As in Apple Music, what this song does not have is greyed out.
+                let lines = self.current_lyrics.as_ref().map_or(&[][..], |l| &l.lines);
+                let has_translation = lines.iter().any(|l| l.translation.is_some());
+                let has_pronunciation = lines.iter().any(|l| l.romaji.is_some());
                 items.push(CtxMenuItem::IconAction {
                     icon: SfIcon::Translate,
                     label: "显示翻译".to_string(),
                     action: Some(UiAction::ToggleLyricsShowTranslation),
                     accent: false,
                     toggle_state: Some(self.lyrics_view.effective_show_translation()),
-                    disabled: false,
+                    disabled: !has_translation,
                 });
                 items.push(CtxMenuItem::IconAction {
                     icon: SfIcon::Phonetic,
@@ -2873,8 +2877,19 @@ impl AppUi {
                     action: Some(UiAction::ToggleLyricsShowRomaji),
                     accent: false,
                     toggle_state: Some(self.settings.lyrics_show_romaji),
-                    disabled: false,
+                    disabled: !has_pronunciation,
                 });
+                if self.current_lyrics.as_ref().is_some_and(crate::furigana::is_japanese) {
+                    crate::furigana::prepare_reader();
+                    items.push(CtxMenuItem::IconAction {
+                        icon: SfIcon::Ruby,
+                        label: "显示假名".to_string(),
+                        action: Some(UiAction::ToggleLyricsShowFurigana),
+                        accent: false,
+                        toggle_state: Some(self.settings.lyrics_show_furigana),
+                        disabled: false,
+                    });
+                }
                 items.push(CtxMenuItem::Divider);
                 items.push(CtxMenuItem::IconAction {
                     icon: SfIcon::Gear,

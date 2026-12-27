@@ -1,6 +1,7 @@
 #![cfg(target_os = "windows")]
 
 use crate::d2d_renderer::lyrics_glyphs::{shape_text_layout, ShapedLyricLine};
+use crate::lyrics_rows::READINGS;
 use crate::d2d_renderer::{
     eval_marquee_next_wake_sec, eval_marquee_scroll, D2DRenderer,
     LyricsLatinLetterSpacing, LyricsLineBmpKey, SfIcon, TextAlign, BACKDROP_DIRTY_ALL,
@@ -1426,11 +1427,28 @@ struct CachedLyricLineLayout {
     bg_layout: Option<windows::Win32::Graphics::DirectWrite::IDWriteTextLayout>,
     romaji_layout: Option<windows::Win32::Graphics::DirectWrite::IDWriteTextLayout>,
     trans_layout: Option<windows::Win32::Graphics::DirectWrite::IDWriteTextLayout>,
+    /// The readings above the kanji, the space that was added above each row for them, and how
+    /// the rows moved because not all need it.
+    ruby: Vec<crate::d2d_renderer::RubyText>,
+    ruby_room: f32,
+    main_rows: Vec<crate::d2d_renderer::RowShift>,
+    ruby_line: Option<crate::ruby_text::RubyLine>,
+    /// How much of their room the readings were placed with.
+    ruby_amount: f32,
+    /// The heights of the text without and with readings, of the background vocals, the
+    /// pronunciation and the translation, each with the space above it.
+    heights: [f32; 5],
+    /// The opacity of the text, its readings, the pronunciation and the translation.
+    fade: [f32; 4],
     main_h: f32,
     total_h: f32,
+    /// The height once everything is there.
+    full_h: f32,
     bg_dy: f32,
     romaji_dy: f32,
     tr_dy: f32,
+    /// The space above the background vocals, the pronunciation and the translation.
+    gaps: [f32; 3],
     main_font_sz: f32,
     bg_font_sz: f32,
     word_cells_measured: bool,
@@ -1448,6 +1466,47 @@ struct CachedLyricLineLayout {
     bg_char_bindings: Vec<Vec<ClusterUnitBinding>>,
 }
 
+impl CachedLyricLineLayout {
+    /// Gives the readings, the pronunciation and the translation the part of their room that they
+    /// have by now. The readings themselves are placed when the line is drawn.
+    fn make_room(&mut self, shown: [f32; 3]) {
+        use crate::lyrics_rows::{opacity, opacity_while_rewrapped};
+        let [plain, read, bg, romaji, trans] = self.heights;
+        self.main_h = plain + (read - plain) * shown[0];
+        let after_bg = self.main_h + bg;
+        let after_romaji = after_bg + romaji * shown[1];
+        self.total_h = after_romaji + trans * shown[2];
+        let full = |row: usize, h: f32| if shown[row] > 0.0 { h } else { 0.0 };
+        self.full_h =
+            plain.max(full(0, read)) + bg + full(1, romaji) + full(2, trans);
+        self.bg_dy = self.main_h + self.gaps[0];
+        self.romaji_dy = after_bg + self.gaps[1] * shown[1];
+        self.tr_dy = after_romaji + self.gaps[2] * shown[2];
+        let rewraps = self.ruby_line.as_ref().is_some_and(|l| l.rewraps());
+        let main = if rewraps { opacity_while_rewrapped(shown[0]) } else { 1.0 };
+        self.fade = [main, opacity(shown[0]) * main, opacity(shown[1]), opacity(shown[2])];
+    }
+
+    fn place_readings(&mut self, r: &mut D2DRenderer, amount: f32) {
+        if self.ruby_amount == amount {
+            return;
+        }
+        self.ruby_amount = amount;
+        let Some(placed) =
+            self.ruby_line.as_ref().and_then(|l| l.place(r, &self.main_layout, amount))
+        else {
+            return;
+        };
+        self.ruby = if amount > 0.0 { placed.texts } else { Vec::new() };
+        self.ruby_room = placed.room;
+        self.main_rows = placed.rows;
+        // The characters stand elsewhere now.
+        self.shaped_built = false;
+        self.word_cells_measured = false;
+        self.char_cells_measured = false;
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 struct CachedLyricsLayoutKey {
     track_key: String,
@@ -1457,6 +1516,7 @@ struct CachedLyricsLayoutKey {
     font_sz_tenths: u16,
     show_trans: bool,
     show_romaji: bool,
+    show_furigana: bool,
     auto_hide_trad_zh: bool,
     trad_manual_override_on: bool,
     latin_letter_spacing: LyricsLatinLetterSpacing,
@@ -1518,10 +1578,19 @@ struct VisibleLineSlot {
     rest_alpha: f32,
 }
 
+/// How long lyrics wait for the readings of their kanji.
+const READINGS_WAIT: std::time::Duration = std::time::Duration::from_millis(600);
+
 pub struct LyricsViewState {
     pub animator: LyricsAnimator,
     pub show_translation: bool,
     pub show_romaji: bool,
+    /// Readings above the kanji of Japanese lyrics.
+    pub show_furigana: bool,
+    /// The readings of this song are still being worked out.
+    furigana_pending: bool,
+    /// Since when lyrics just loaded are held back for their readings.
+    readings_awaited: Option<std::time::Instant>,
     /// When `true` (default), automatically suppresses redundant Simplified Chinese translations
     /// on Traditional Chinese lyrics without mutating `ParsedLyrics` (lossless).
     pub auto_hide_trad_zh_translation: bool,
@@ -1669,8 +1738,13 @@ pub struct LyricsViewState {
     cover_swap: CoverSwap,
     title_swap: TextSwap,
     artist_swap: TextSwap,
-    /// Fade-in (`0.0 -> 1.0`) of translation and pronunciation after they were switched on.
-    secondary_fade: f32,
+    /// Readings, pronunciation and translation come and go.
+    pub(crate) rows: crate::lyrics_rows::ExtraRows,
+    /// What the lines were last given room for, and how often that changed.
+    rows_applied: [f32; 3],
+    rows_rev: u32,
+    /// The page was just opened: it is not to be seen changing to how things stand.
+    page_fresh: bool,
     /// Seconds since the pointer last moved, as of the last step.
     pointer_idle_sec: f32,
     /// The renderer is still blending the background over to a new cover.
@@ -1688,6 +1762,9 @@ impl Default for LyricsViewState {
             animator: LyricsAnimator::default(),
             show_translation: true,
             show_romaji: true,
+            show_furigana: false,
+            furigana_pending: false,
+            readings_awaited: None,
             auto_hide_trad_zh_translation: true,
             current_lyrics_is_redundant_trad_zh: false,
             translation_track_override: None,
@@ -1807,7 +1884,10 @@ impl Default for LyricsViewState {
             cover_swap: CoverSwap::default(),
             title_swap: TextSwap::default(),
             artist_swap: TextSwap::default(),
-            secondary_fade: 1.0,
+            rows: Default::default(),
+            rows_applied: [0.0; 3],
+            rows_rev: 0,
+            page_fresh: false,
             pointer_idle_sec: 0.0,
             aurora_fading: false,
             outgoing_lines: None,
@@ -2468,6 +2548,7 @@ impl LyricsViewState {
             || self.has_active_queue_scroll()
             || self.has_active_marquee()
             || self.has_active_control_motion()
+            || (lyrics_col_visible && self.furigana_pending)
     }
 
     /// Computes `(left_col_right, right_capsule_left)` guard coordinates for the bottom-center
@@ -2795,7 +2876,8 @@ impl LyricsViewState {
             stiffness: 135.0,
             damping: 20.5,
         };
-        if reduce_motion {
+        let page_fresh = std::mem::take(&mut self.page_fresh);
+        if reduce_motion || page_fresh {
             cov_sp.snap(cov_target);
         } else {
             cov_sp.step(dt);
@@ -2824,7 +2906,7 @@ impl LyricsViewState {
             }
             self.center_layout_spring.target = if is_no_lyrics { 1.0 } else { 0.0 };
         }
-        if reduce_motion {
+        if reduce_motion || page_fresh {
             self.center_layout_spring.snap(self.center_layout_spring.target);
         } else {
             self.center_layout_spring.step(dt);
@@ -4626,6 +4708,14 @@ impl LyricsViewState {
             cl.shaped_built = true;
             if line.has_word_sync {
                 cl.main_shaped = shape_text_layout(&cl.main_layout, Some(dwrite));
+                for run in cl.main_shaped.iter_mut().flat_map(|s| &mut s.runs) {
+                    let y = run.baseline_origin.1;
+                    run.row_dy = Self::row_shift(&cl.main_rows, y);
+                    run.baseline_origin.1 += run.row_dy;
+                }
+                for reading in &mut cl.ruby {
+                    reading.shaped = shape_text_layout(&reading.layout, Some(dwrite));
+                }
             }
             if let Some(ref bg_lay) = cl.bg_layout {
                 if !line.bg_syllables.is_empty() {
@@ -4641,11 +4731,13 @@ impl LyricsViewState {
             if line.has_word_sync {
                 cl.word_cjk_cells =
                     Self::query_unit_cells_for_layout(&cl.main_layout, &line.word_cjk_units);
+                Self::move_rows(&mut cl.word_cjk_cells, &cl.main_rows);
                 cl.main_word_bindings = Self::bind_clusters_to_units(
                     cl.main_shaped.as_ref(),
                     &line.word_cjk_units,
                     &cl.word_cjk_cells,
                 );
+                Self::leave_out_ruby_room(&mut cl.word_cjk_cells, cl.ruby_room);
             }
             if let Some(ref bg_lay) = cl.bg_layout {
                 if !line.bg_word_cjk_units.is_empty() {
@@ -4665,11 +4757,13 @@ impl LyricsViewState {
             cl.char_cells_measured = true;
             if line.has_word_sync {
                 cl.char_cells = Self::query_unit_cells_for_layout(&cl.main_layout, &line.char_units);
+                Self::move_rows(&mut cl.char_cells, &cl.main_rows);
                 cl.main_char_bindings = Self::bind_clusters_to_units(
                     cl.main_shaped.as_ref(),
                     &line.char_units,
                     &cl.char_cells,
                 );
+                Self::leave_out_ruby_room(&mut cl.char_cells, cl.ruby_room);
             }
             if let Some(ref bg_lay) = cl.bg_layout {
                 if !line.bg_char_units.is_empty() {
@@ -4698,50 +4792,76 @@ impl LyricsViewState {
     ) {
         let (lyr_hash, _) = self.lyrics_meta_cached(Some(lyr));
         let latin_spacing = self.latin_letter_spacing;
-        let show_trans = self.effective_show_translation();
-        let show_romaji = self.show_romaji;
+        let want_trans = self.effective_show_translation();
+        let readings = if self.show_furigana || self.cached_layout_key.show_furigana {
+            let found = crate::furigana::for_song(lyr_hash, lyr);
+            self.furigana_pending = found.is_none();
+            found.filter(|lines| lines.iter().any(|l| !l.is_empty()))
+        } else {
+            self.furigana_pending = false;
+            None
+        };
+        let on = [self.show_furigana && readings.is_some(), self.show_romaji, want_trans];
         let auto_hide_trad_zh = self.auto_hide_trad_zh_translation;
         let trad_manual_override_on = self.is_translation_manually_overridden_on(lyrics_key);
         let lyrics_font_rev = r.lyrics_font_revision();
         let font_scale = r.lyrics_font_scale().clamp(0.75, 1.50);
         r.set_lyrics_latin_letter_spacing(latin_spacing);
-        let key = CachedLyricsLayoutKey {
+        let mut key = CachedLyricsLayoutKey {
             track_key: lyrics_key.to_string(),
             content_hash: lyr_hash,
             line_count: lyr.lines.len(),
             max_w_q,
             font_sz_tenths: (base_font_sz * 10.0).round() as u16,
-            show_trans,
-            show_romaji,
+            show_trans: self.cached_layout_key.show_trans,
+            show_romaji: self.cached_layout_key.show_romaji,
+            show_furigana: self.cached_layout_key.show_furigana,
             auto_hide_trad_zh,
-            trad_manual_override_on,
+            trad_manual_override_on: self.cached_layout_key.trad_manual_override_on,
             latin_letter_spacing: latin_spacing,
             lyrics_font_rev,
         };
+        let has_lines = !self.cached_line_layouts.is_empty();
+        let same_lines = has_lines && self.cached_layout_key == key;
+        // Lyrics just loaded wait a moment for their readings, which would push the lines apart.
+        if self.furigana_pending && self.show_furigana && !same_lines {
+            let since = *self.readings_awaited.get_or_insert_with(std::time::Instant::now);
+            if since.elapsed() < READINGS_WAIT {
+                // The same song read anew keeps its lines meanwhile.
+                if self.cached_layout_key.track_key != lyrics_key {
+                    self.cached_line_layouts.clear();
+                }
+                return;
+            }
+        } else if self.readings_awaited.take().is_some() && !has_lines {
+            self.lyrics_reveal_progress = 0.0;
+        }
+        // Switched on or off, they come and go; with other lines they are there at once.
+        if same_lines {
+            self.rows.aim(on);
+        } else {
+            self.rows.snap(on);
+        }
+        // What was laid out once is kept while it is switched off, and only takes no room.
+        key.show_trans = want_trans || same_lines && key.show_trans;
+        key.show_romaji = self.show_romaji || same_lines && key.show_romaji;
+        key.show_furigana = readings.is_some() && (on[READINGS] || same_lines && key.show_furigana);
+        // A translation on its way out stays the one it was.
+        if want_trans || !key.show_trans {
+            key.trad_manual_override_on = trad_manual_override_on;
+        }
+        let trad_manual_override_on = key.trad_manual_override_on;
+        let (show_trans, show_romaji) = (key.show_trans, key.show_romaji);
         if self.cached_layout_key == key && self.cached_line_layouts.len() == lyr.lines.len() {
+            self.apply_rows();
             return;
         }
-        // Only translation or pronunciation was switched: the lines glide apart or together, and
-        // the new text fades in.
         let old_key = &self.cached_layout_key;
-        let only_extra_text_changed = !self.cached_line_layouts.is_empty()
-            && (old_key.show_trans != show_trans || old_key.show_romaji != show_romaji)
-            && CachedLyricsLayoutKey {
-                show_trans,
-                show_romaji,
-                ..old_key.clone()
-            } == key;
-        if only_extra_text_changed && !self.animator.reduce_motion {
-            let shows_more = (show_trans && !old_key.show_trans)
-                || (show_romaji && !old_key.show_romaji);
-            if shows_more {
-                self.secondary_fade = 0.0;
-            }
-        }
-        let geometry_prefs_changed = !only_extra_text_changed
+        let geometry_prefs_changed = !same_lines
             && (old_key.lyrics_font_rev != lyrics_font_rev
                 || old_key.show_trans != show_trans
                 || old_key.show_romaji != show_romaji
+                || old_key.show_furigana != key.show_furigana
                 || old_key.latin_letter_spacing != latin_spacing
                 || old_key.auto_hide_trad_zh != auto_hide_trad_zh
                 || old_key.trad_manual_override_on != trad_manual_override_on);
@@ -4789,6 +4909,24 @@ impl LyricsViewState {
                 self.cached_line_layouts.clear();
                 return;
             };
+
+            let mut read_h = main_h;
+            let mut ruby_line = None;
+            if let Some(own) = readings.as_ref().and_then(|lines| lines.get(i)) {
+                let line = crate::ruby_text::RubyLine::new(
+                    r,
+                    &main_layout,
+                    txt_ref,
+                    own,
+                    base_font_sz,
+                    vocal_max_w,
+                    align,
+                );
+                if let Some(line) = line {
+                    read_h = line.height();
+                    ruby_line = Some(line);
+                }
+            }
 
             let bg_layout_opt = if let Some(ref bg_t) = line.bg_text {
                 r.create_lyrics_text_layout_localized(
@@ -4840,22 +4978,15 @@ impl LyricsViewState {
                     None
                 };
 
-            let mut total_h = main_h;
-            let bg_dy = total_h + bg_top_gap;
-            if let Some((_, bh)) = &bg_layout_opt {
-                total_h = bg_dy + *bh;
-            }
-            let romaji_dy = total_h + rom_top_gap;
-            if let Some((_, rh)) = &romaji_layout_opt {
-                total_h = romaji_dy + *rh;
-            }
-            let tr_dy = total_h + tr_top_gap;
-            if let Some((_, th)) = &trans_layout_opt {
-                total_h = tr_dy + *th;
-            }
-            if let Some(st) = self.animator.line_states.get_mut(i) {
-                st.measured_height = total_h;
-            }
+            let gaps = [bg_top_gap, rom_top_gap, tr_top_gap];
+            let row_h = |row: &Option<(_, f32)>, gap| row.as_ref().map_or(0.0, |(_, h)| gap + h);
+            let heights = [
+                main_h,
+                read_h,
+                row_h(&bg_layout_opt, gaps[0]),
+                row_h(&romaji_layout_opt, gaps[1]),
+                row_h(&trans_layout_opt, gaps[2]),
+            ];
 
             // Defer expensive `HitTestTextRange` cell measurements lazily until a line enters the viewport!
             self.cached_line_layouts.push(CachedLyricLineLayout {
@@ -4864,11 +4995,20 @@ impl LyricsViewState {
                 bg_layout: bg_layout_opt.map(|(l, _)| l),
                 romaji_layout: romaji_layout_opt.map(|(l, _)| l),
                 trans_layout: trans_layout_opt.map(|(l, _)| l),
+                ruby: Vec::new(),
+                ruby_room: 0.0,
+                main_rows: Vec::new(),
+                ruby_line,
+                ruby_amount: -1.0,
+                heights,
+                fade: [1.0; 4],
                 main_h,
-                total_h,
-                bg_dy,
-                romaji_dy,
-                tr_dy,
+                total_h: main_h,
+                full_h: main_h,
+                bg_dy: 0.0,
+                romaji_dy: 0.0,
+                tr_dy: 0.0,
+                gaps,
                 main_font_sz: (base_font_sz * font_scale).clamp(10.0, 120.0),
                 bg_font_sz: (bg_font_sz * font_scale).clamp(10.0, 120.0),
                 word_cells_measured: false,
@@ -4886,12 +5026,39 @@ impl LyricsViewState {
                 bg_char_bindings: Vec::new(),
             });
         }
+        self.rows_applied = [-1.0; 3];
+        if !same_lines {
+            let shown = self.rows.shown();
+            for (cl, st) in self.cached_line_layouts.iter_mut().zip(&mut self.animator.line_states) {
+                cl.make_room(shown);
+                st.measured_height = cl.total_h;
+            }
+        }
+        self.apply_rows();
         // III.4: Silently snap `y_spring` on first-frame multi-line height backfill OR live lyrics
         // font / translation filter updates so wrapped lines immediately reflow without overlap!
         if self.animator.needs_initial_height_snap() || geometry_prefs_changed {
             self.animator.snap_y_layout_to_measured_heights(0.0);
         }
         self.cached_layout_key = key;
+    }
+
+    /// Gives the lines the room that readings, pronunciation and translation have by now.
+    fn apply_rows(&mut self) {
+        let shown = self.rows.shown();
+        if self.rows_applied == shown {
+            return;
+        }
+        self.rows_applied = shown;
+        self.rows_rev = self.rows_rev.wrapping_add(1);
+        self.glow_slot_cache = [LyricsGlowSlotCache::default(); 2];
+        for cl in &mut self.cached_line_layouts {
+            cl.make_room(shown);
+        }
+        let lines = &self.cached_line_layouts;
+        if lines.len() == self.animator.line_states.len() {
+            self.animator.change_heights(|i| lines[i].total_h);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4915,10 +5082,6 @@ impl LyricsViewState {
     ) {
         r.set_lyrics_subpixel_text_mode(true);
         let col_alpha = col_alpha * self.animator.column_opacity();
-        let extra_text_fade = {
-            let t = self.secondary_fade.clamp(0.0, 1.0);
-            t * t * (3.0 - 2.0 * t)
-        };
         // A pointer left resting over the text must not light up every line that passes under it.
         let pointer_rests = self.pointer_idle_sec > 2.4
             && (self.immersive_mode || (self.was_playing && self.pointer_idle_sec > 4.0));
@@ -4931,7 +5094,8 @@ impl LyricsViewState {
         let (top_fade, bot_fade) = lyric_fade_bands(col_clip_rect.h);
         let (_reveal_eased, reveal_extra_blur, reveal_opacity_mul, reveal_slide_dy) =
             eval_lyrics_reveal_params(self.lyrics_reveal_progress, reduce_motion);
-        let max_blur_bakes = if reveal_extra_blur > 0.25 { 12 } else { 2 };
+        let max_blur_bakes =
+            if reveal_extra_blur > 0.25 || self.rows.is_moving() { 12 } else { 2 };
 
         let vocal_max_w = (right_col.w * 0.85).max(180.0); // Specs.vocalGroupWidthCoefficient = 0.85 (+496)
         let max_w_q = vocal_max_w.round().clamp(120.0, 2400.0) as u16;
@@ -4992,6 +5156,7 @@ impl LyricsViewState {
             {
                 continue;
             }
+            self.cached_line_layouts[i].place_readings(r, self.rows_applied[READINGS]);
             let cl_align = self.cached_line_layouts[i].align;
 
             let line_mid_y = screen_y + cl_total_h * 0.5;
@@ -5013,11 +5178,10 @@ impl LyricsViewState {
             };
             let active_w = st.active_blend.value.clamp(0.0, 1.0);
             let line_t_sweep = st.clamped_word_time(t_sweep);
-            let effective_show_trans = self.effective_show_translation();
             let bmp_key = LyricsLineBmpKey {
                 line_idx: i,
                 max_w_q,
-                show_trans: effective_show_trans,
+                show_trans: self.cached_layout_key.show_trans,
             };
 
             let hit_pill = RectF::new(
@@ -5075,16 +5239,16 @@ impl LyricsViewState {
                     r.ensure_lyrics_line_bitmap(
                         bmp_key,
                         vocal_max_w,
-                        cl.total_h,
+                        cl.full_h,
                         cl.align,
                         &cl.main_layout,
+                        &cl.main_rows,
                         cl.bg_layout.as_ref().map(|l| (l, cl.bg_dy)),
-                        cl.romaji_layout.as_ref().map(|l| (l, cl.romaji_dy)),
-                        if effective_show_trans {
-                            cl.trans_layout.as_ref().map(|l| (l, cl.tr_dy))
-                        } else {
-                            None
-                        },
+                        cl.romaji_layout.as_ref().filter(|_| cl.fade[2] > 0.0).map(|l| (l, cl.romaji_dy)),
+                        cl.trans_layout.as_ref().filter(|_| cl.fade[3] > 0.0).map(|l| (l, cl.tr_dy)),
+                        &cl.ruby,
+                        cl.fade,
+                        self.rows_rev,
                     );
                     if r.prepare_lyrics_line_blurred(bmp_key, render_sigma) {
                         blur_bakes_this_frame += 1;
@@ -5446,11 +5610,8 @@ impl LyricsViewState {
 
             if !pl.use_vector_layer {
                 let sigma = pl.render_sigma;
-                // Text that just came with a switched-on translation is part of the bitmap: the
-                // whole line dips and comes back while the lines make room.
                 let draw_a = (inactive_base_alpha + (0.99 - inactive_base_alpha) * pl.active_w)
-                    * line_vis_alpha
-                    * (0.30 + 0.70 * extra_text_fade);
+                    * line_vis_alpha;
                 let drew_cached = sigma > 0.04
                     && r.draw_cached_lyrics_line_blurred(
                         pl.bmp_key,
@@ -5460,12 +5621,21 @@ impl LyricsViewState {
                         draw_a,
                     );
                 if !drew_cached {
-                    r.draw_text_layout_subpixel(
+                    r.draw_text_layout_rows(
                         &cl.main_layout,
                         pl.origin_x,
                         pl.screen_y,
-                        Color::rgba(255, 255, 255, draw_a),
+                        Color::rgba(255, 255, 255, draw_a * cl.fade[0]),
+                        &cl.main_rows,
                     );
+                    for reading in &cl.ruby {
+                        r.draw_text_layout_subpixel(
+                            &reading.layout,
+                            pl.origin_x + reading.x,
+                            pl.screen_y + reading.y,
+                            Color::rgba(255, 255, 255, draw_a * 0.92 * cl.fade[1]),
+                        );
+                    }
                     if let Some(ref bg_lay) = cl.bg_layout {
                         let bg_y = pl.screen_y + cl.bg_dy;
                         let (scale, py) =
@@ -5479,23 +5649,21 @@ impl LyricsViewState {
                         );
                         r.set_transform(&line_xform);
                     }
-                    if let Some(ref rom_lay) = cl.romaji_layout {
+                    if let Some(rom_lay) = cl.romaji_layout.as_ref().filter(|_| cl.fade[2] > 0.0) {
                         r.draw_text_layout_subpixel(
                             rom_lay,
                             pl.origin_x,
                             pl.screen_y + cl.romaji_dy,
-                            Color::rgba(255, 255, 255, draw_a * 0.56),
+                            Color::rgba(255, 255, 255, draw_a * 0.56 * cl.fade[2]),
                         );
                     }
-                    if self.effective_show_translation() {
-                        if let Some(ref tr_lay) = cl.trans_layout {
-                            r.draw_text_layout_subpixel(
-                                tr_lay,
-                                pl.origin_x,
-                                pl.screen_y + cl.tr_dy,
-                                Color::rgba(255, 255, 255, draw_a * 0.68),
-                            );
-                        }
+                    if let Some(tr_lay) = cl.trans_layout.as_ref().filter(|_| cl.fade[3] > 0.0) {
+                        r.draw_text_layout_subpixel(
+                            tr_lay,
+                            pl.origin_x,
+                            pl.screen_y + cl.tr_dy,
+                            Color::rgba(255, 255, 255, draw_a * 0.68 * cl.fade[3]),
+                        );
                     }
                 }
             } else {
@@ -5503,8 +5671,8 @@ impl LyricsViewState {
                     (inactive_base_alpha + (0.99 - inactive_base_alpha) * pl.active_w) * line_vis_alpha;
                 let up_a =
                     (inactive_base_alpha + (0.40 - inactive_base_alpha) * pl.active_w) * line_vis_alpha;
-                let sung_col = Color::rgba(255, 255, 255, sung_a);
-                let up_col = Color::rgba(255, 255, 255, up_a);
+                let sung_col = Color::rgba(255, 255, 255, sung_a * cl.fade[0]);
+                let up_col = Color::rgba(255, 255, 255, up_a * cl.fade[0]);
                 let main_units = line.units_for_mode(by_word);
                 let main_cells = if by_word {
                     &cl.word_cjk_cells
@@ -5550,7 +5718,51 @@ impl LyricsViewState {
                     );
                     r.set_transform(&line_xform);
                 } else {
-                    r.draw_text_layout_subpixel(&cl.main_layout, pl.origin_x, pl.screen_y, sung_col);
+                    r.draw_text_layout_rows(
+                        &cl.main_layout,
+                        pl.origin_x,
+                        pl.screen_y,
+                        sung_col,
+                        &cl.main_rows,
+                    );
+                }
+                // A reading lights up and rises with its kanji.
+                for reading in &cl.ruby {
+                    let (sung, lift) = if line.has_word_sync && !main_units.is_empty() {
+                        Self::reading_state(reading, main_units, &st.char_lifts, pl.line_t_sweep)
+                    } else {
+                        (1.0, 0.0)
+                    };
+                    let lift = if reduce_motion { 0.0 } else { lift };
+                    let own_a = 0.92 * cl.fade[1];
+                    let (sung_a, up_a) = (sung_a * own_a, up_a * own_a);
+                    let (x, y) = (pl.origin_x + reading.x, pl.screen_y + reading.y + lift);
+                    match &reading.shaped {
+                        // The light moves across the reading as it does across the kanji.
+                        Some(shaped) if sung > 0.002 && sung < 0.996 => {
+                            let whole = RectF::new(x, y, reading.w, reading.h);
+                            for run in &shaped.runs {
+                                r.draw_glyph_span_feathered_sweep(
+                                    run,
+                                    0..run.glyph_ids.len(),
+                                    x,
+                                    y,
+                                    whole,
+                                    sung,
+                                    (reading.w * 0.48).clamp(6.0, 34.0),
+                                    line.is_rtl,
+                                    Color::rgba(255, 255, 255, sung_a),
+                                    Color::rgba(255, 255, 255, up_a),
+                                );
+                            }
+                        }
+                        _ => r.draw_text_layout_subpixel(
+                            &reading.layout,
+                            x,
+                            y,
+                            Color::rgba(255, 255, 255, if sung >= 0.5 { sung_a } else { up_a }),
+                        ),
+                    }
                 }
 
                 // Active Background Vocals (`x-bg`) — CJK per-`字` / Latin per-`word` (or char)!
@@ -5617,11 +5829,11 @@ impl LyricsViewState {
                 }
 
                 // Optional Native Romaji Line (populated by LyricsSource / LyricsTransform plugins)
-                if let Some(ref rom_lay) = cl.romaji_layout {
+                if let Some(rom_lay) = cl.romaji_layout.as_ref().filter(|_| cl.fade[2] > 0.0) {
                     let rom_alpha =
                         (inactive_base_alpha * 0.58 + (0.56 - inactive_base_alpha * 0.58) * pl.active_w)
                             * line_vis_alpha
-                            * extra_text_fade;
+                            * cl.fade[2];
                     r.draw_text_layout_subpixel(
                         rom_lay,
                         pl.origin_x,
@@ -5631,19 +5843,17 @@ impl LyricsViewState {
                 }
 
                 // Active Translation Line
-                if self.effective_show_translation() {
-                    if let Some(ref tr_lay) = cl.trans_layout {
-                        let tr_alpha =
-                            (inactive_base_alpha * 0.72 + (0.68 - inactive_base_alpha * 0.72) * pl.active_w)
-                                * line_vis_alpha
-                                * extra_text_fade;
-                        r.draw_text_layout_subpixel(
-                            tr_lay,
-                            pl.origin_x,
-                            pl.screen_y + cl.tr_dy,
-                            Color::rgba(255, 255, 255, tr_alpha),
-                        );
-                    }
+                if let Some(tr_lay) = cl.trans_layout.as_ref().filter(|_| cl.fade[3] > 0.0) {
+                    let tr_alpha =
+                        (inactive_base_alpha * 0.72 + (0.68 - inactive_base_alpha * 0.72) * pl.active_w)
+                            * line_vis_alpha
+                            * cl.fade[3];
+                    r.draw_text_layout_subpixel(
+                        tr_lay,
+                        pl.origin_x,
+                        pl.screen_y + cl.tr_dy,
+                        Color::rgba(255, 255, 255, tr_alpha),
+                    );
                 }
             }
 
@@ -5742,6 +5952,66 @@ impl LyricsViewState {
 
         r.pop_clip();
         r.set_lyrics_subpixel_text_mode(false);
+    }
+
+    /// Where the readings of each line stand in it, and the width of the lines.
+    #[cfg(test)]
+    pub(crate) fn reading_rects(&self) -> (Vec<Vec<RectF>>, f32) {
+        let of = |cl: &CachedLyricLineLayout| {
+            cl.ruby.iter().map(|x| RectF::new(x.x, x.y, x.w, x.h)).collect()
+        };
+        let lines = self.cached_line_layouts.iter().map(of).collect();
+        (lines, self.cached_layout_key.max_w_q as f32)
+    }
+
+    /// How far the kanji under a reading are sung (0 to 1), and how high they stand.
+    fn reading_state(
+        reading: &crate::d2d_renderer::RubyText,
+        units: &[LyricCharUnit],
+        lifts: &[Spring1D],
+        t: f64,
+    ) -> (f32, f32) {
+        let end = reading.start + reading.len;
+        let (mut sung, mut lift, mut n) = (0.0f32, 0.0f32, 0.0f32);
+        for (i, unit) in units.iter().enumerate() {
+            if unit.utf16_start < end && unit.utf16_start + unit.utf16_len > reading.start {
+                sung += unit.sweep_progress(t);
+                lift += lifts.get(i).map_or(0.0, |s| s.value);
+                n += 1.0;
+            }
+        }
+        if n > 0.0 { (sung / n, lift / n) } else { (1.0, 0.0) }
+    }
+
+    /// Where each line stands, how high it is, and the opacity of its text, readings, pronunciation
+    /// and translation.
+    #[cfg(test)]
+    pub fn line_places_for_test(&self) -> Vec<(f32, f32, [f32; 4])> {
+        let lines = self.cached_line_layouts.iter().zip(&self.animator.line_states);
+        lines.map(|(cl, st)| (st.y_spring.value, cl.total_h, cl.fade)).collect()
+    }
+
+    /// How far the row at the height `y` of a layout was moved.
+    fn row_shift(rows: &[crate::d2d_renderer::RowShift], y: f32) -> f32 {
+        rows.iter().take_while(|row| row.top <= y).last().or(rows.first()).map_or(0.0, |row| row.dy)
+    }
+
+    fn move_rows(cells: &mut [Vec<DisjointUnitCell>], rows: &[crate::d2d_renderer::RowShift]) {
+        for cell in cells.iter_mut().flatten() {
+            let dy = Self::row_shift(rows, cell.raw_rect.center_y());
+            cell.raw_rect.y += dy;
+            cell.glyph_rect.y += dy;
+        }
+    }
+
+    /// The cells of the main line cover the text alone, without the space for the readings.
+    fn leave_out_ruby_room(cells: &mut [Vec<DisjointUnitCell>], room: f32) {
+        for cell in cells.iter_mut().flatten() {
+            for rect in [&mut cell.raw_rect, &mut cell.glyph_rect] {
+                rect.y += room;
+                rect.h = (rect.h - room).max(1.0);
+            }
+        }
     }
 
     /// Renders per-character (`字`) / per-word glyph-exact emissive light into `active_glow_slots[slot]`.
@@ -8635,6 +8905,7 @@ mod lyrics_ux_polish_tests {
             font_sz_tenths: 360,
             show_trans: true,
             show_romaji: true,
+            show_furigana: false,
             auto_hide_trad_zh: true,
             trad_manual_override_on: false,
             latin_letter_spacing: LyricsLatinLetterSpacing::Standard,

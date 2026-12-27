@@ -228,6 +228,9 @@ pub(super) fn min_target(rect: RectF, side: f32) -> RectF {
 }
 
 struct OutgoingLine {
+    main_rows: Vec<crate::d2d_renderer::RowShift>,
+    /// The readings above the kanji: their layouts and places in the line.
+    ruby: Vec<(IDWriteTextLayout, f32, f32)>,
     layouts: Vec<(IDWriteTextLayout, f32, f32)>,
     x: f32,
     y: f32,
@@ -489,13 +492,7 @@ impl LyricsViewState {
                 self.outgoing_lines = None;
             }
         }
-        if self.secondary_fade < 1.0 {
-            self.secondary_fade = if reduce_motion {
-                1.0
-            } else {
-                (self.secondary_fade + dt / 0.34).min(1.0)
-            };
-        }
+        self.rows.step(dt, reduce_motion);
     }
 
     pub(super) fn sync_control_targets(&mut self, shuffle_on: bool, repeat_on: bool, is_playing: bool) {
@@ -520,7 +517,7 @@ impl LyricsViewState {
         self.cover_swap = CoverSwap::default();
         self.title_swap = TextSwap::default();
         self.artist_swap = TextSwap::default();
-        self.secondary_fade = 1.0;
+        self.page_fresh = true;
         self.aurora_fading = false;
         self.outgoing_lines = None;
         self.lines_on_screen = false;
@@ -539,8 +536,8 @@ impl LyricsViewState {
             };
             let extra = [
                 (&cl.bg_layout, cl.bg_dy, 0.72),
-                (&cl.romaji_layout, cl.romaji_dy, 0.58),
-                (&cl.trans_layout, cl.tr_dy, 0.68),
+                (&cl.romaji_layout, cl.romaji_dy, 0.58 * cl.fade[2]),
+                (&cl.trans_layout, cl.tr_dy, 0.68 * cl.fade[3]),
             ];
             let mut layouts = vec![(cl.main_layout.clone(), 0.0, 1.0)];
             layouts.extend(
@@ -551,6 +548,8 @@ impl LyricsViewState {
             // The far lines were blurred and are drawn sharp here, so keep them fainter.
             let rest = slot.rest_alpha * if slot.render_sigma > 0.5 { 0.6 } else { 1.0 };
             lines.push(OutgoingLine {
+                main_rows: cl.main_rows.clone(),
+                ruby: cl.ruby.iter().map(|x| (x.layout.clone(), x.x, x.y)).collect(),
                 layouts,
                 x: slot.origin_x,
                 y: slot.screen_y,
@@ -586,13 +585,14 @@ impl LyricsViewState {
         let faded = r.push_vertical_fade_layer(out.clip, top, bot);
         for line in &out.lines {
             r.set_transform(&scale_about(line.scale, line.pivot_x, line.pivot_y));
-            for (layout, dy, mul) in &line.layouts {
-                r.draw_text_layout_subpixel(
-                    layout,
-                    line.x,
-                    line.y + dy,
-                    Color::rgba(255, 255, 255, line.alpha * mul * alpha),
-                );
+            for (i, (layout, dy, mul)) in line.layouts.iter().enumerate() {
+                let rows = if i == 0 { &line.main_rows[..] } else { &[] };
+                let color = Color::rgba(255, 255, 255, line.alpha * mul * alpha);
+                r.draw_text_layout_rows(layout, line.x, line.y + dy, color, rows);
+            }
+            let color = Color::rgba(255, 255, 255, line.alpha * 0.92 * alpha);
+            for (layout, x, y) in &line.ruby {
+                r.draw_text_layout_subpixel(layout, line.x + x, line.y + y, color);
             }
         }
         r.reset_transform();
@@ -613,7 +613,7 @@ impl LyricsViewState {
             || self.cover_swap.is_moving()
             || self.title_swap.is_moving()
             || self.artist_swap.is_moving()
-            || self.secondary_fade < 1.0
+            || self.rows.is_moving()
             || self.aurora_fading
             || self.outgoing_lines.is_some()
     }

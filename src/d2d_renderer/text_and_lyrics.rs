@@ -2366,6 +2366,28 @@ impl D2DRenderer {
         }
     }
 
+    /// The same for a layout whose rows were moved; `rows` is empty if they were not.
+    pub fn draw_text_layout_rows(
+        &self,
+        layout: &IDWriteTextLayout,
+        x: f32,
+        y: f32,
+        color: Color,
+        rows: &[RowShift],
+    ) {
+        if rows.is_empty() || color.a <= 0.001 {
+            return self.draw_text_layout_subpixel(layout, x, y, color);
+        }
+        for (i, row) in rows.iter().enumerate() {
+            // The first and the last row may reach out of the layout.
+            let top = if i == 0 { row.top - 100.0 } else { row.top };
+            let bottom = if i + 1 == rows.len() { row.bottom + 100.0 } else { row.bottom };
+            self.push_clip(RectF::new(x - 200.0, y + row.dy + top, 4000.0, bottom - top));
+            self.draw_text_layout_subpixel(layout, x, y + row.dy, color);
+            self.pop_clip();
+        }
+    }
+
     /// Draws a shaped glyph span with a solid color and **no** rectangular clipping.
     #[inline]
     pub fn draw_glyph_span_solid(
@@ -3244,22 +3266,33 @@ impl D2DRenderer {
         total_h: f32,
         align: TextAlign,
         main_layout: &IDWriteTextLayout,
+        main_rows: &[RowShift],
         bg_layout: Option<(&IDWriteTextLayout, f32)>,
         romaji_layout: Option<(&IDWriteTextLayout, f32)>,
         trans_layout: Option<(&IDWriteTextLayout, f32)>,
+        ruby: &[RubyText],
+        // The opacity of the text, its readings, the pronunciation and the translation.
+        fade: [f32; 4],
+        // Another number draws the line again.
+        rev: u32,
     ) {
         let pad_dip = 24.0f32;
         let dip_w = (vocal_max_w + pad_dip * 2.0).clamp(64.0, 2400.0);
         let dip_h = (total_h + pad_dip * 2.0).clamp(32.0, 820.0);
         let eff_scale = fit_lyrics_line_scale(self.effective_lyrics_blur_scale(), dip_w, dip_h);
+        let mut reuse = None;
         if let Some(existing) = self.lyrics_bmp_cache.get_touch(&key) {
             if (existing.scale - eff_scale).abs() < 0.01
                 && (existing.dip_w - dip_w).abs() < 0.5
                 && (existing.dip_h - dip_h).abs() < 0.5
             {
-                return;
+                if existing.rev == rev {
+                    return;
+                }
+                reuse = Some((existing.bitmap.clone(), existing.blurred_bmp.clone()));
+            } else {
+                self.lyrics_bmp_cache.remove(&key);
             }
-            self.lyrics_bmp_cache.remove(&key);
         }
         if self.target_bitmap.is_none() {
             return;
@@ -3278,16 +3311,15 @@ impl D2DRenderer {
                 bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
                 colorContext: std::mem::ManuallyDrop::new(None),
             };
-            let Ok(bmp) = self.dc.CreateBitmap(
-                D2D_SIZE_U {
-                    width: px_w,
-                    height: px_h,
-                },
-                None,
-                0,
-                &props,
-            ) else {
-                return;
+            let (bmp, blurred_bmp) = match reuse {
+                Some(both) => both,
+                None => {
+                    let size = D2D_SIZE_U { width: px_w, height: px_h };
+                    let Ok(bmp) = self.dc.CreateBitmap(size, None, 0, &props) else {
+                        return;
+                    };
+                    (bmp, None)
+                }
             };
 
             let scale_xf = Matrix3x2 {
@@ -3310,12 +3342,21 @@ impl D2DRenderer {
                 a: 0.0,
             }));
 
-            self.draw_text_layout_subpixel(
+            self.draw_text_layout_rows(
                 main_layout,
                 pad_dip,
                 pad_dip,
-                Color::rgba(255, 255, 255, 1.0),
+                Color::rgba(255, 255, 255, fade[0]),
+                main_rows,
             );
+            for reading in ruby {
+                self.draw_text_layout_subpixel(
+                    &reading.layout,
+                    pad_dip + reading.x,
+                    pad_dip + reading.y,
+                    Color::rgba(255, 255, 255, 0.92 * fade[1]),
+                );
+            }
 
             if let Some((bg_lay, bg_dy)) = bg_layout {
                 // `Specs.backgroundVocalsDeselectedTransform = scale(0.9, 0.9)`
@@ -3349,7 +3390,7 @@ impl D2DRenderer {
                     rom_lay,
                     pad_dip,
                     pad_dip + rom_dy,
-                    Color::rgba(255, 255, 255, 0.58),
+                    Color::rgba(255, 255, 255, 0.58 * fade[2]),
                 );
             }
 
@@ -3358,7 +3399,7 @@ impl D2DRenderer {
                     tr_lay,
                     pad_dip,
                     pad_dip + tr_dy,
-                    Color::rgba(255, 255, 255, 0.68),
+                    Color::rgba(255, 255, 255, 0.68 * fade[3]),
                 );
             }
 
@@ -3376,7 +3417,8 @@ impl D2DRenderer {
                 key,
                 CachedLyricsLineBmp {
                     bitmap: bmp,
-                    blurred_bmp: None,
+                    rev,
+                    blurred_bmp,
                     blurred_sigma_q: 0,
                     dip_w,
                     dip_h,

@@ -1274,6 +1274,39 @@ impl LyricsAnimator {
         self.clamp_reset_seq = self.clamp_reset_seq.wrapping_add(1);
     }
 
+    /// Lines became higher or lower because a row was switched on or off. They make room at once,
+    /// around the line being sung, or around the one the user has scrolled to.
+    pub fn change_heights(&mut self, height: impl Fn(usize) -> f32) {
+        let n = self.line_states.len();
+        if n == 0 {
+            return;
+        }
+        // How much further down each line stands, seen from the first.
+        self.rel_y_scratch.clear();
+        let mut further = 0.0f32;
+        for (i, st) in self.line_states.iter_mut().enumerate() {
+            self.rel_y_scratch.push(further);
+            let new = height(i);
+            further += new - st.measured_height;
+            st.measured_height = new;
+        }
+        let around = self.rel_y_scratch[self.layout_anchor_idx.min(n - 1)];
+        if self.user_scroll_offset.abs() > 1.0 {
+            let eye = self.user_scroll_offset + self.last_viewport_h * 0.24;
+            let near = |i: &usize| (self.line_states[*i].y_spring.value - eye).abs();
+            let seen = (0..n).min_by(|a, b| near(a).total_cmp(&near(b))).unwrap_or(0);
+            let by = self.rel_y_scratch[seen] - around;
+            self.user_scroll_offset += by;
+            self.user_scroll_target += by;
+        }
+        for (st, further) in self.line_states.iter_mut().zip(&self.rel_y_scratch) {
+            let by = further - around;
+            st.y_spring.value += by;
+            st.y_spring.target += by;
+            st.pending_target_y += by;
+        }
+    }
+
     #[inline]
     pub fn needs_initial_height_snap(&self) -> bool {
         !self.heights_backfilled
@@ -4192,6 +4225,19 @@ fn parse_lrc_timestamp_map_with_default_offset(
     parse_lrc_timestamp_map_with_clears_and_offset(lrc, default_offset_sec).0
 }
 
+/// Gives each line its pronunciation from a line-timed text of the same song.
+pub(crate) fn add_pronunciation(lines: &mut [LyricLine], lrc: &str) {
+    let spoken = parse_lrc_timestamp_map_with_default_offset(lrc, 0.0);
+    let own: Vec<(f64, &str)> = lines.iter().map(|l| (l.start_sec, l.text.as_str())).collect();
+    let pairs = pair_translations(&own, &spoken);
+    for (line, pair) in lines.iter_mut().zip(pairs) {
+        let text = pair.map(|i| spoken[i].1.trim()).filter(|s| !s.is_empty());
+        if let (None, Some(text)) = (&line.romaji, text) {
+            line.romaji = Some(text.split_whitespace().collect::<Vec<_>>().join(" "));
+        }
+    }
+}
+
 /// How far a translation may stand from its line when no line has its exact time.
 const TRANSLATION_MAX_DIFF_SEC: f64 = 1.35;
 
@@ -4257,6 +4303,33 @@ struct TimedTranslation {
     start_sec: f64,
     text: String,
     translation: Option<String>,
+}
+
+/// Gives `lines` the translation and the pronunciation of another version of the song, each only
+/// if they have none of it. Returns whether that version has any.
+fn fill_from_song(lines: &mut [LyricLine], version: &[LyricLine]) -> bool {
+    let take = |pick: fn(&LyricLine) -> &Option<String>| -> Vec<TimedTranslation> {
+        let has_any = version.iter().any(|l| pick(l).is_some());
+        let own = version.iter().filter(|_| has_any).map(|l| TimedTranslation {
+            start_sec: l.start_sec,
+            text: l.text.clone(),
+            translation: pick(l).clone(),
+        });
+        own.collect()
+    };
+    let (translations, spoken) = (take(|l| &l.translation), take(|l| &l.romaji));
+    if !translations.is_empty() {
+        fill_translations_from_version(lines, &translations, true);
+    }
+    if !spoken.is_empty() && lines.iter().all(|l| l.romaji.is_none()) {
+        let mut own = lines.to_vec();
+        own.iter_mut().for_each(|l| l.translation = None);
+        fill_translations_from_version(&mut own, &spoken, true);
+        for (line, own) in lines.iter_mut().zip(own) {
+            line.romaji = own.translation;
+        }
+    }
+    !translations.is_empty() || !spoken.is_empty()
 }
 
 /// Fills missing translations from another version of the song: first from the line with the same
@@ -5617,7 +5690,7 @@ pub fn invalidate_local_lyrics_cache() {
 // (`%LOCALAPPDATA%\AMLight\lyrics_online_cache\`, bounded LRU <= 2000 files)
 // ============================================================================
 
-const LOCAL_ONLINE_LYRICS_CACHE_VERSION: u32 = 3;
+const LOCAL_ONLINE_LYRICS_CACHE_VERSION: u32 = 4;
 const LOCAL_ONLINE_LYRICS_CACHE_MAX_FILES: usize = 2_000;
 /// Strict duration tolerance (seconds) enforced when upgrading Local Music tracks to online
 /// word-by-word lyrics so mismatched remasters / radio edits / intro-shifted masters are rejected.
@@ -5634,9 +5707,16 @@ struct DiskOnlineLyricsEntry {
 }
 
 impl DiskOnlineLyricsEntry {
-    /// Saved before version 3, when a translation could be stored with the wrong line.
-    fn has_old_translations(&self) -> bool {
-        self.version < 3 && self.lyrics.lines.iter().any(|l| l.translation.is_some())
+    /// Saved before version 3, when a translation could be stored with the wrong line, or before
+    /// version 4, when the pronunciation stood in place of a translation or was left out.
+    fn is_outdated(&self) -> bool {
+        let lines = &self.lyrics.lines;
+        let no_pronunciation = self.version < 4
+            && self.lyrics.source_name.contains("网易云")
+            && lines.iter().all(|l| l.romaji.is_none())
+            && (self.lyrics.source_name.contains("音译")
+                || crate::furigana::is_japanese(&self.lyrics));
+        (self.version < 3 || no_pronunciation) && lines.iter().any(|l| l.translation.is_some())
     }
 }
 
@@ -6355,7 +6435,7 @@ struct LocalOfflineLyricsProbe {
     immediate_hit: Option<ParsedLyrics>,
     local_line_fallback: Option<ParsedLyrics>,
     disk_line_fallback: Option<ParsedLyrics>,
-    disk_old_translations: Option<ParsedLyrics>,
+    disk_outdated: Option<ParsedLyrics>,
     unsynced_embedded_fallback: Option<String>,
 }
 
@@ -6551,7 +6631,7 @@ async fn fetch_lyrics_with_pref_ex_inner(
 
     let mut local_offline_line_fallback: Option<ParsedLyrics> = None;
     let mut disk_cache_line_fallback: Option<ParsedLyrics> = None;
-    let mut disk_old_translations: Option<ParsedLyrics> = None;
+    let mut disk_outdated: Option<ParsedLyrics> = None;
     let mut unsynced_embedded_fallback: Option<String> = None;
 
     if is_local_track {
@@ -6635,11 +6715,12 @@ async fn fetch_lyrics_with_pref_ex_inner(
             //      tracks with no online syllable lyrics never cause repeated network storms.
             //    - Stale v1 / unchecked line-only cache is stashed as fallback and re-evaluated
             //      once against online word-by-word sources.
-            //    - Translations saved before v3 are fetched again, and used only while offline.
+            //    - Entries that lack something later versions save (see `is_outdated`) are fetched
+            //      again, and used only while offline.
             if check_disk_cache {
                 if let Some(entry) = load_local_online_lyrics_disk_cache_entry(&key_bg) {
-                    if entry.has_old_translations() {
-                        out.disk_old_translations = Some(entry.lyrics);
+                    if entry.is_outdated() {
+                        out.disk_outdated = Some(entry.lyrics);
                         return out;
                     }
                     if !try_local_offline || entry.lyrics.is_syllable_synced {
@@ -6673,7 +6754,7 @@ async fn fetch_lyrics_with_pref_ex_inner(
         }
         local_offline_line_fallback = probe.local_line_fallback;
         disk_cache_line_fallback = probe.disk_line_fallback;
-        disk_old_translations = probe.disk_old_translations;
+        disk_outdated = probe.disk_outdated;
         unsynced_embedded_fallback = probe.unsynced_embedded_fallback;
 
         // If local line-only lyrics exist and decoded duration hasn't arrived yet (`<= 5.0s`),
@@ -7109,7 +7190,7 @@ async fn fetch_lyrics_with_pref_ex_inner(
     }
 
     // Kept in memory only: the next start asks again.
-    if let Some(old) = disk_old_translations.take_if(|l| l.is_syllable_synced) {
+    if let Some(old) = disk_outdated.take_if(|l| l.is_syllable_synced) {
         if can_cache {
             put_cache_bounded(&key, Some(old.clone()));
         }
@@ -7201,7 +7282,7 @@ async fn fetch_lyrics_with_pref_ex_inner(
         }
     }
 
-    if let Some(old) = disk_old_translations {
+    if let Some(old) = disk_outdated {
         if can_cache {
             put_cache_bounded(&key, Some(old.clone()));
         }
@@ -7892,20 +7973,9 @@ async fn backfill_netease_translations_ex(
         let Some(ne_parsed) = fetch_netease_lyrics_by_song_id(&sid.to_string(), 1500).await else {
             continue;
         };
-        if ne_parsed.lines.iter().all(|l| l.translation.is_none()) {
-            continue;
+        if fill_from_song(&mut parsed.lines, &ne_parsed.lines) {
+            return;
         }
-        let version: Vec<TimedTranslation> = ne_parsed
-            .lines
-            .into_iter()
-            .map(|l| TimedTranslation {
-                start_sec: l.start_sec,
-                text: l.text,
-                translation: l.translation,
-            })
-            .collect();
-        fill_translations_from_version(&mut parsed.lines, &version, true);
-        return;
     }
 }
 
@@ -8171,7 +8241,7 @@ fn is_instrumental_marker_line(raw: &str) -> bool {
         || (low.contains("instrumental") && low.chars().count() <= 28)
 }
 
-fn is_credit_or_meta_line(raw: &str) -> bool {
+pub(crate) fn is_credit_or_meta_line(raw: &str) -> bool {
     let t = raw.trim();
     if t.is_empty() {
         return true;
@@ -9917,6 +9987,57 @@ mod tests {
         assert_eq!(parsed.lines[1].translation.as_deref(), Some("窗外"));
     }
 
+    #[test]
+    fn another_version_brings_translation_and_pronunciation() {
+        let line = |at: f64, text: &str, tr: Option<&str>, rom: Option<&str>| LyricLine {
+            start_sec: at,
+            end_sec: at + 3.0,
+            text: text.into(),
+            translation: tr.map(String::from),
+            romaji: rom.map(String::from),
+            ..Default::default()
+        };
+        let own = [line(1.0, "明日の空", None, None), line(5.0, "朝の手紙", None, None)];
+        let both = [
+            line(1.4, "明日の空", Some("明天的天空"), Some("a shi ta no so ra")),
+            line(5.3, "朝の手紙", None, Some("a sa no te ga mi")),
+        ];
+        let mut lines = own.to_vec();
+        assert!(fill_from_song(&mut lines, &both));
+        assert_eq!(lines[0].translation.as_deref(), Some("明天的天空"));
+        assert_eq!(lines[0].romaji.as_deref(), Some("a shi ta no so ra"));
+        assert_eq!(lines[1].translation, None);
+        assert_eq!(lines[1].romaji.as_deref(), Some("a sa no te ga mi"));
+        // Without a translation, the pronunciation comes all the same.
+        let spoken = both.clone().map(|l| LyricLine { translation: None, ..l });
+        let mut lines = own.to_vec();
+        assert!(fill_from_song(&mut lines, &spoken));
+        assert!(lines.iter().all(|l| l.translation.is_none() && l.romaji.is_some()));
+        assert!(!fill_from_song(&mut own.to_vec(), &own));
+    }
+
+    #[test]
+    fn saved_lyrics_without_a_pronunciation_are_outdated_once() {
+        let entry = |version: u32, text: &str, romaji: Option<&str>| {
+            let mut lyrics =
+                parse_lrc_lyrics(&format!("[00:01.00]{text}\n"), None, "网易云歌词 (LRC)").unwrap();
+            lyrics.lines[0].translation = Some("明天的天空".into());
+            lyrics.lines[0].romaji = romaji.map(String::from);
+            DiskOnlineLyricsEntry {
+                version,
+                key: String::new(),
+                saved_unix_secs: 0,
+                syllable_upgrade_checked: true,
+                lyrics,
+            }
+        };
+        assert!(entry(3, "明日の空", None).is_outdated());
+        assert!(!entry(3, "明日の空", Some("a shi ta no so ra")).is_outdated());
+        assert!(!entry(3, "tomorrow", None).is_outdated());
+        assert!(!entry(4, "明日の空", None).is_outdated(), "there is none: do not ask each time");
+        assert!(entry(2, "tomorrow", None).is_outdated());
+    }
+
     #[tokio::test]
     async fn saved_translations_from_before_version_3_are_fetched_again() {
         use std::sync::atomic::Ordering;
@@ -11168,7 +11289,7 @@ mod tests {
         assert_eq!(local_roma.source_name, "网易云逐字歌词 (YRC·音译)");
         assert_eq!(local_roma.content_hash(), ne_roma.content_hash());
         assert_eq!(
-            local_roma.lines[0].translation.as_deref(),
+            local_roma.lines[0].romaji.as_deref(),
             Some("yo ru ni ka ke ru")
         );
     }

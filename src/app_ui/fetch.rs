@@ -318,6 +318,10 @@ impl AppUi {
         self.lyrics_view.current_lyrics_is_redundant_trad_zh = lyrics_opt
             .as_ref()
             .is_some_and(lyrics::has_redundant_trad_zh_translation);
+        // Work out the readings now, so that they are there when the page is opened.
+        if let Some(lyrics) = lyrics_opt.as_ref().filter(|_| self.settings.lyrics_show_furigana) {
+            let _ = crate::furigana::for_song(lyrics.content_hash(), lyrics);
+        }
         self.current_lyrics = lyrics_opt;
         self.current_lyrics_rev = self.current_lyrics_rev.wrapping_add(1);
     }

@@ -1400,6 +1400,8 @@ pub enum SfIcon {
     Share,
     /// Pronunciation of lyrics.
     Phonetic,
+    /// A kana: the readings above kanji.
+    Ruby,
     Star,
     Search,
     ChevronLeft,
@@ -1756,6 +1758,28 @@ pub struct CachedArtwork {
     pub last_used: Cell<u64>,
 }
 
+/// A row of a text layout, from `top` to `bottom`, that is drawn `dy` lower than the layout has it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RowShift {
+    pub top: f32,
+    pub bottom: f32,
+    pub dy: f32,
+}
+
+/// The reading of some kanji, placed relative to its line.
+pub struct RubyText {
+    pub layout: IDWriteTextLayout,
+    /// Its glyphs, for the light that moves across them; made when the line is first sung.
+    pub shaped: Option<super::lyrics_glyphs::ShapedLyricLine>,
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    /// The UTF-16 units of the line it belongs to.
+    pub start: u32,
+    pub len: u32,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LyricsLineBmpKey {
     pub line_idx: usize,
@@ -1772,6 +1796,8 @@ pub struct CachedLyricsLineBmp {
     pub pad_dip: f32,
     pub scale: f32,
     pub written_at_flush_seq: u64,
+    /// The state of the line it shows, see `ensure_lyrics_line_bitmap`.
+    pub rev: u32,
 }
 
 #[derive(Default)]

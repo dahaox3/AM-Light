@@ -40,6 +40,12 @@ pub mod window_placement;
 #[cfg(feature = "full-app")]
 pub mod drm_fix;
 #[cfg(feature = "full-app")]
+mod furigana;
+#[cfg(feature = "full-app")]
+mod ruby_text;
+#[cfg(feature = "full-app")]
+mod lyrics_rows;
+#[cfg(feature = "full-app")]
 pub mod http_client;
 pub mod i18n;
 mod i18n_extra;

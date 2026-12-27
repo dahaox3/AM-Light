@@ -1026,6 +1026,9 @@ pub struct AppSettings {
     pub lyrics_show_translation: bool,
     #[serde(default = "default_true")]
     pub lyrics_show_romaji: bool,
+    /// Readings above the kanji of Japanese lyrics.
+    #[serde(default)]
+    pub lyrics_show_furigana: bool,
     #[serde(default)]
     pub lyrics_font_style: d2d_renderer::LyricsFontStyle,
     #[serde(default)]
@@ -1463,6 +1466,7 @@ impl Default for AppSettings {
             lyrics_auto_hide_trad_zh_translation: true,
             lyrics_show_translation: true,
             lyrics_show_romaji: true,
+            lyrics_show_furigana: false,
             lyrics_font_style: d2d_renderer::LyricsFontStyle::default(),
             lyrics_view_engine: crate::plugins::lyrics_canvas::LyricsViewEngine::Builtin,
             language: AppLanguage::Auto,

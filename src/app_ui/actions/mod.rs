@@ -3344,6 +3344,20 @@ impl AppUi {
                     self.save_settings();
                 }
             }
+            UiAction::ToggleLyricsShowFurigana
+                if !self.settings.lyrics_show_furigana && crate::furigana::reader_missing() =>
+            {
+                self.set_banner("需要先在 Windows 设置的“语言和区域”中添加日语".to_string(), true);
+            }
+            UiAction::ToggleLyricsShowFurigana => {
+                self.settings.lyrics_show_furigana = !self.settings.lyrics_show_furigana;
+                self.lyrics_view.show_furigana = self.settings.lyrics_show_furigana;
+                self.settled_home_baseline_valid = false;
+                self.backdrop_fp.valid = false;
+                if self.wake_hwnd != 0 {
+                    self.save_settings();
+                }
+            }
             UiAction::SetLyricsFontScale(scale) => {
                 let snapped = (scale * 20.0).round() / 20.0;
                 self.settings.lyrics_font_style.lyrics_font_scale = snapped.clamp(

@@ -7303,8 +7303,8 @@ fn strip_yrc_word_tags(body: &str) -> String {
 
 /// Parses a NetEase `/api/song/lyric/v1` (or legacy `/api/song/lyric`) JSON response into
 /// `ParsedLyrics`, preferring syllable-synced `yrc` over line-synced `lrc`, aligning `ytlrc` /
-/// `tlyric` translation (falling back to `yromalrc` / `romalrc` romanization when no translation
-/// exists), extracting JSON credits into `songwriters`, and respecting `nolyric` / `pureMusic`.
+/// `tlyric` translation and `yromalrc` / `romalrc` romanization, extracting JSON credits into
+/// `songwriters`, and respecting `nolyric` / `pureMusic`.
 pub fn parse_netease_lyrics_json(json: &Value) -> Option<ParsedLyrics> {
     let pick_str = |ptr: &str| {
         json.pointer(ptr)
@@ -7346,11 +7346,7 @@ pub fn parse_netease_lyrics_json(json: &Value) -> Option<ParsedLyrics> {
 
     let mut parsed_opt = None;
     if let Some(y) = yrc {
-        let with_aux = match roma.as_deref() {
-            Some(roma) => lyrics::parse_yrc_lyrics(y, Some(roma)),
-            None => lyrics::parse_yrc_lyrics_with_lrc(y, word_tr, lrc, line_tr),
-        };
-        if let Some(mut parsed) = with_aux {
+        if let Some(mut parsed) = lyrics::parse_yrc_lyrics_with_lrc(y, word_tr, lrc, line_tr) {
             parsed.source_name = if used_roma_only {
                 "网易云逐字歌词 (YRC·音译)".to_string()
             } else {
@@ -7366,7 +7362,7 @@ pub fn parse_netease_lyrics_json(json: &Value) -> Option<ParsedLyrics> {
             } else {
                 "网易云歌词 (LRC)"
             };
-            let aux_ref = line_tr.or(word_tr).or(roma.as_deref());
+            let aux_ref = line_tr.or(word_tr);
             if let Some(parsed) = lyrics::parse_lrc_lyrics(l, aux_ref, label) {
                 parsed_opt = Some(parsed);
             }
@@ -7374,6 +7370,14 @@ pub fn parse_netease_lyrics_json(json: &Value) -> Option<ParsedLyrics> {
     }
 
     if let Some(mut parsed) = parsed_opt {
+        // The pronunciation has a row of its own. Beside a translation, only Japanese brings it.
+        let spoken = roma.or_else(|| {
+            let wanted = crate::furigana::is_japanese(&parsed);
+            wanted.then(|| aux(yromalrc).or_else(|| aux(romalrc))).flatten()
+        });
+        if let Some(spoken) = spoken {
+            lyrics::add_pronunciation(&mut parsed.lines, &spoken);
+        }
         for c in credits {
             if !parsed.songwriters.iter().any(|s| s == &c) {
                 parsed.songwriters.push(c);
@@ -7806,7 +7810,7 @@ mod tests {
         let parsed_roma = parse_netease_lyrics_json(&roma_only).expect("lrc + roma parsed");
         assert_eq!(parsed_roma.source_name, "网易云歌词 (LRC·音译)");
         assert_eq!(
-            parsed_roma.lines[0].translation.as_deref(),
+            parsed_roma.lines[0].romaji.as_deref(),
             Some("yo ru ni ka ke ru")
         );
 
@@ -8089,6 +8093,26 @@ mod tests {
     }
 
     #[test]
+    fn japanese_keeps_its_pronunciation_beside_the_translation() {
+        let song = |text: &str| {
+            json!({
+                "code": 200,
+                "lrc": { "lyric": format!("[00:01.00]{text}\n[00:05.00]{text}\n") },
+                "tlyric": { "lyric": "[00:01.00]明天的天空\n" },
+                "romalrc": { "lyric": "[00:01.00]a shi ta  no so ra\n[00:05.00]a su no so ra\n" }
+            })
+        };
+        let parsed = parse_netease_lyrics_json(&song("明日の空")).expect("lyrics");
+        assert_eq!(parsed.source_name, "网易云歌词 (LRC)");
+        assert_eq!(parsed.lines[0].translation.as_deref(), Some("明天的天空"));
+        assert_eq!(parsed.lines[0].romaji.as_deref(), Some("a shi ta no so ra"));
+        assert_eq!(parsed.lines[1].translation, None);
+        assert_eq!(parsed.lines[1].romaji.as_deref(), Some("a su no so ra"));
+        let other = parse_netease_lyrics_json(&song("明天的天空呀")).expect("lyrics");
+        assert!(other.lines.iter().all(|l| l.romaji.is_none()), "only for Japanese");
+    }
+
+    #[test]
     fn parse_netease_lyrics_falls_through_credit_only_aux_to_tlyric_and_romalrc() {
         // Credit-only ytlrc normalizes to empty and must fall through to valid tlyric (not roma-only).
         let credit_only_ytlrc = json!({
@@ -8120,7 +8144,7 @@ mod tests {
             parse_netease_lyrics_json(&fallback_to_roma).expect("lrc + fallback romalrc");
         assert_eq!(parsed_roma.source_name, "网易云歌词 (LRC·音译)");
         assert_eq!(
-            parsed_roma.lines[0].translation.as_deref(),
+            parsed_roma.lines[0].romaji.as_deref(),
             Some("yo ru ni ka ke ru")
         );
     }

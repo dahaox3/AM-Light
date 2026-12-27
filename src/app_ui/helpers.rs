@@ -1996,6 +1996,7 @@ pub(in crate::app_ui) fn ui_action_label(act: &UiAction) -> &'static str {
         UiAction::ToggleLyricsAutoHideTradZhTranslation => "ToggleLyricsAutoHideTradZhTranslation",
         UiAction::ToggleLyricsShowTranslation => "ToggleLyricsShowTranslation",
         UiAction::ToggleLyricsShowRomaji => "ToggleLyricsShowRomaji",
+        UiAction::ToggleLyricsShowFurigana => "ToggleLyricsShowFurigana",
         UiAction::SetLyricsFontScale(_) | UiAction::ScrubLyricsFontScale(_) => "LyricsFontScale",
         UiAction::SetLyricsFontWeight(_) => "SetLyricsFontWeight",
         UiAction::ToggleLyricsFontItalic => "ToggleLyricsFontItalic",
