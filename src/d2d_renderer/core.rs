@@ -10,6 +10,27 @@ fn hairline_px(width: f32, dpi_scale: f32) -> f32 {
 
 impl D2DRenderer {
     pub fn new(hwnd: HWND, width_px: u32, height_px: u32, dpi_scale: f32) -> Result<Self, String> {
+        Self::new_with_composition_order(hwnd, width_px, height_px, dpi_scale, false)
+    }
+
+    /// Only the player paints native controls and menus over a windowed WebView2 stage.
+    #[cfg(feature = "full-app")]
+    pub(crate) fn new_for_player(
+        hwnd: HWND,
+        width_px: u32,
+        height_px: u32,
+        dpi_scale: f32,
+    ) -> Result<Self, String> {
+        Self::new_with_composition_order(hwnd, width_px, height_px, dpi_scale, true)
+    }
+
+    fn new_with_composition_order(
+        hwnd: HWND,
+        width_px: u32,
+        height_px: u32,
+        dpi_scale: f32,
+        above_children: bool,
+    ) -> Result<Self, String> {
         unsafe {
             let d2d_factory: ID2D1Factory1 =
                 D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)
@@ -183,10 +204,9 @@ impl D2DRenderer {
             if let Some(dc_dev) = crate::win_compat::try_create_dcomp_device(&dxgi_device) {
                 if let (Ok(sc), Ok(tgt), Ok(vis)) = (
                     dxgi_factory.CreateSwapChainForComposition(&d3d_device, &desc_comp, None),
-                    // `topmost = false` renders the premultiplied-alpha DComp visual tree behind
-                    // child HWNDs so on-demand WebView2 lyrics controllers stay visible instead of
-                    // being occluded by the swapchain (AM-Light creates no other `WS_CHILD` HWNDs).
-                    dc_dev.CreateTargetForHwnd(hwnd, false),
+                    // The player clears the stage to transparent before drawing overlays,
+                    // so DWM can composite the live child HWND underneath those controls.
+                    dc_dev.CreateTargetForHwnd(hwnd, above_children),
                     dc_dev.CreateVisual(),
                 ) {
                     if vis.SetContent(&sc).is_ok()
@@ -1243,6 +1263,7 @@ impl D2DRenderer {
                 dcomp_window_fx_attached: false,
                 dcomp_window_opacity_attached: false,
                 premultiplied_swapchain,
+                composes_above_children: above_children && premultiplied_swapchain,
                 needs_dcomp_commit: false,
                 swap_buffer_count,
                 target_bitmap: None,
@@ -2984,6 +3005,27 @@ impl D2DRenderer {
 
     pub fn logical_height(&self) -> f32 {
         (self.height_px as f32) / self.dpi_scale
+    }
+
+    /// Expose the live child through the player swap chain. Use the same integer pixel
+    /// edges as SetWindowPos, avoiding one-pixel seams at fractional Windows scaling.
+    #[cfg(feature = "full-app")]
+    pub(crate) fn reveal_child_window(&self, x: i32, y: i32, width: i32, height: i32) {
+        if !self.composes_above_children || width <= 0 || height <= 0 {
+            return;
+        }
+        let dpi = self.dpi_scale.max(1.0);
+        let clip = D2D_RECT_F {
+            left: x as f32 / dpi,
+            top: y as f32 / dpi,
+            right: x.saturating_add(width) as f32 / dpi,
+            bottom: y.saturating_add(height) as f32 / dpi,
+        };
+        unsafe {
+            self.dc.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED);
+            self.dc.Clear(Some(&D2D1_COLOR_F::default()));
+            self.dc.PopAxisAlignedClip();
+        }
     }
 
     pub fn begin_draw(&mut self, clear_color: Color) {

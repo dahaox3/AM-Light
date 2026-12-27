@@ -417,6 +417,7 @@ pub struct D2DRenderer {
     dcomp_window_fx_attached: bool,
     dcomp_window_opacity_attached: bool,
     pub premultiplied_swapchain: bool,
+    pub(crate) composes_above_children: bool,
     pub needs_dcomp_commit: bool,
     pub swap_buffer_count: u32,
     pub target_bitmap: Option<ID2D1Bitmap1>,
@@ -1084,6 +1085,17 @@ impl Drop for D2DRenderer {
             unsafe {
                 let _ = self.dwrite.UnregisterFontFileLoader(&loader);
             }
+        }
+    }
+}
+
+impl D2DRenderer {
+    /// A dark-tinted panel can opt out of the extra glyph shadow immediately after
+    /// drawing its glass. Leave every other surface registered for this frame.
+    pub(crate) fn suppress_glass_glyph_shadow(&self, rect: RectF) {
+        let mut surfaces = self.last_glass_surface_rects.borrow_mut();
+        if surfaces.last() == Some(&rect) {
+            surfaces.pop();
         }
     }
 }

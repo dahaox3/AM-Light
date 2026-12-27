@@ -3,7 +3,7 @@
 use crate::d2d_renderer::lyrics_glyphs::{shape_text_layout, ShapedLyricLine};
 use crate::lyrics_rows::READINGS;
 use crate::d2d_renderer::{
-    eval_marquee_next_wake_sec, eval_marquee_scroll, D2DRenderer,
+    eval_marquee_next_wake_sec, eval_marquee_scroll, D2DRenderer, GlassBtnVariant,
     LyricsLatinLetterSpacing, LyricsLineBmpKey, SfIcon, TextAlign, BACKDROP_DIRTY_ALL,
     LYRICS_LATIN_FONT_WEIGHT, MARQUEE_DEFAULT_GAP_DIP, MARQUEE_DEFAULT_PAUSE_SEC,
     MARQUEE_DEFAULT_SPEED_DIP_S,
@@ -507,6 +507,46 @@ pub fn custom_bottom_bar_rect(win_rect: RectF) -> RectF {
     let pill_x = win_rect.center_x() - pill_w * 0.5;
     let pill_y = win_rect.bottom() - pill_h - Theme::MINI_PLAYER_BOTTOM_MARGIN;
     RectF::new(pill_x, pill_y, pill_w, pill_h)
+}
+
+pub(crate) const LYRICS_CONTROL_LABEL: Color = Color::rgb(246, 246, 247);
+
+/// WebView pixels are on a different surface. Back the native lens with a local tint so
+/// even white web content stays behind dark, legible controls during the menu animation.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_lyrics_panel(
+    r: &mut D2DRenderer,
+    rect: RectF,
+    radius: f32,
+    fill: Color,
+    alpha: f32,
+    shadow_scale: f32,
+    blur_boost: f32,
+    glass_off: bool,
+) {
+    let alpha = alpha.clamp(0.0, 1.0);
+    if alpha <= 0.004 || rect.w <= 2.0 || rect.h <= 2.0 {
+        return;
+    }
+    if !glass_off {
+        r.fill_rounded_rect(rect, radius, fill.with_alpha(fill.a * alpha));
+    }
+    // The GPU clamps rim intensity, so scale the lens itself and keep the tinted base.
+    r.draw_liquid_glass_ex(
+        rect,
+        radius,
+        17.0,
+        fill.with_alpha(0.52),
+        Color::rgba(255, 255, 255, 0.14),
+        if glass_off { alpha } else { alpha * 0.68 },
+        shadow_scale * 0.55,
+        blur_boost,
+        glass_off,
+    );
+    if !glass_off {
+        r.suppress_glass_glyph_shadow(rect);
+        r.fill_rounded_rect(rect, radius, fill.with_alpha(0.28 * alpha));
+    }
 }
 
 /// Complete resolved geometry for the Lyrics View left/centered stage (cover, title/artist/more,
@@ -1631,11 +1671,16 @@ pub struct LyricsViewState {
     /// Unified lyrics-page audio quality badge configuration (normal + narrow modes).
     pub audio_quality_badge_cfg: crate::d2d_renderer::AudioQualityBadgeConfig,
     pub source_pref: LyricsSourcePref,
+    /// Use the actual Apple catalog ID until the listener explicitly cycles sources.
+    pub follow_apple_source: bool,
     pub sync_offset_sec: f64,
     /// Non-zero offsets the user set, by track key, oldest first.
     pub remembered_offsets: Vec<(String, f64)>,
     pub synced_playhead_sec: f64,
     pub end_latched_playhead: Option<f64>,
+    // A live agent ID may advance before the next lyrics fetch updates last_track_key.
+    custom_stage_track_key: String,
+    custom_stage_track_meta: (String, String),
     last_track_key: String,
     current_track_title_raw: String,
     current_track_artist_raw: String,
@@ -1788,10 +1833,13 @@ impl Default for LyricsViewState {
             auto_emphasis_fx: LyricsEmphasisEffectConfig::glow_only(),
             audio_quality_badge_cfg: crate::d2d_renderer::AudioQualityBadgeConfig::default(),
             source_pref: LyricsSourcePref::Auto,
+            follow_apple_source: true,
             sync_offset_sec: 0.0,
             remembered_offsets: Vec::new(),
             synced_playhead_sec: 0.0,
             end_latched_playhead: None,
+            custom_stage_track_key: String::new(),
+            custom_stage_track_meta: (String::new(), String::new()),
             last_track_key: String::new(),
             current_track_title_raw: String::new(),
             current_track_artist_raw: String::new(),
@@ -4029,6 +4077,73 @@ impl LyricsViewState {
         r.restore_default_dc_aa_state();
     }
 
+    /// A fullscreen web stage can skip every native control, including the two menu anchors.
+    pub(crate) fn clear_custom_stage_chrome_hits(&mut self) {
+        self.hit_zones.clear();
+        self.progress_bar_rect = RectF::default();
+        self.volume_bar_rect = RectF::default();
+        self.lyrics_column_rect = RectF::default();
+        self.queue_column_rect = RectF::default();
+        self.last_draw_dots_btn_rect = RectF::default();
+        self.last_draw_translate_btn_rect = RectF::default();
+        self.bottom_pill_hotzone = RectF::default();
+    }
+
+    /// Keep the custom clock on the playing song even while the old lyrics key is still visible.
+    /// The common step() already handles normal key changes and user offsets.
+    fn sync_custom_stage_track(&mut self, smtc: &SmtcState, lyrics_key: &str) {
+        if self.custom_stage_track_key.is_empty()
+            && self.custom_stage_track_meta.0.is_empty()
+            && !self.last_track_key.is_empty()
+        {
+            self.custom_stage_track_key.clone_from(&self.last_track_key);
+            self.custom_stage_track_meta.clone_from(&self.last_track_meta);
+        }
+        let id = smtc.adam_id.as_deref().map(str::trim).filter(|id| !id.is_empty());
+        let prev = &self.custom_stage_track_key;
+        let prev_meta = &self.custom_stage_track_meta;
+        let meta = &self.current_track_meta;
+        let key_changed = match id {
+            Some(id) => prev.strip_prefix("id:") != Some(id),
+            None => !lyrics_key.is_empty() && prev != lyrics_key,
+        };
+        if !key_changed && prev_meta == meta {
+            return;
+        }
+        let meta_changed = !prev_meta.0.is_empty()
+            && !meta.0.is_empty()
+            && !track_meta_matches(&prev_meta.0, &prev_meta.1, &meta.0, &meta.1);
+        let reset_hold = if key_changed {
+            let next = id.map_or_else(|| lyrics_key.to_owned(), |id| format!("id:{id}"));
+            let new_song = (!prev.is_empty() || meta_changed)
+                && !is_in_place_track_key_upgrade(prev, &next, prev_meta, meta);
+            if let Some(offset) = self.remembered_offset(&next) {
+                self.sync_offset_sec = offset;
+            } else if new_song {
+                self.sync_offset_sec = 0.0;
+            }
+            let stepped = self.last_track_key == next && self.end_latched_playhead.is_none();
+            self.custom_stage_track_key = next;
+            new_song && !stepped
+        } else if id.is_none() && meta_changed {
+            // Metadata arrived before a new key. The previous song's saved offset is invalid.
+            self.sync_offset_sec = 0.0;
+            true
+        } else {
+            false
+        };
+        if reset_hold {
+            self.clear_end_latch();
+            self.was_playing = false;
+            self.last_raw_playhead_sec = -1.0;
+        }
+        if !self.current_track_meta.0.is_empty()
+            && self.custom_stage_track_meta != self.current_track_meta
+        {
+            self.custom_stage_track_meta.clone_from(&self.current_track_meta);
+        }
+    }
+
     /// Resets per-frame hit zones and synchronizes track metadata / calibrated playhead before a
     /// custom (`lyrics_canvas` / `lyrics_webview`) stage renders onto the main swapchain.
     pub fn prepare_custom_stage_frame(
@@ -4037,11 +4152,7 @@ impl LyricsViewState {
         lyrics_key: &str,
         win_rect: RectF,
     ) -> f64 {
-        self.hit_zones.clear();
-        self.progress_bar_rect = RectF::default();
-        self.volume_bar_rect = RectF::default();
-        self.lyrics_column_rect = RectF::default();
-        self.queue_column_rect = RectF::default();
+        self.clear_custom_stage_chrome_hits();
         self.marquee_overflow_dims = None;
         self.last_draw_win_size = (win_rect.w.round() as i32, win_rect.h.round() as i32);
         let title_trim = smtc.title.trim();
@@ -4049,18 +4160,35 @@ impl LyricsViewState {
         if !title_trim.is_empty() {
             self.sync_track_meta(title_trim, artist_trim);
         }
+        self.sync_custom_stage_track(smtc, lyrics_key);
         if !lyrics_key.is_empty() && self.last_track_key.is_empty() {
             self.last_track_key = lyrics_key.to_string();
         }
+        let playing = smtc.status == "Playing";
+        if playing
+            && (self.end_latched_playhead.is_some() || self.paused_frozen_acoustic_lat.is_some())
+        {
+            self.clear_end_latch();
+            self.last_raw_playhead_sec = -1.0;
+        }
+        // step() has already calibrated this sample, including its pause jitter hold.
+        // Recomputing from the raw position here would undo that hold for plugins only.
+        if self.last_raw_playhead_sec >= 0.0
+            && self.last_raw_playhead_sec == smtc.position_sec
+            && self.last_calibrated_offset_sec == self.sync_offset_sec
+            && self.was_playing == playing
+        {
+            return self.synced_playhead_sec;
+        }
         let effective_raw = self.end_latched_playhead.unwrap_or(smtc.position_sec);
         let synced = self.calibrated_playhead(effective_raw);
+        // The fallback has no matching step() sample. Leave its offset/clamp state untouched.
+        self.last_raw_playhead_sec = -1.0;
         self.synced_playhead_sec = synced;
         synced
     }
 
-    /// Captures the live Liquid Glass backdrop snapshot (AFTER the custom canvas/WebView stage has
-    /// rendered on the main swapchain) and draws the top window-control chrome plus the floating
-    /// bottom Liquid Glass transport control bar so it genuinely refracts the stage behind it.
+    /// Draw native window buttons and transport controls after the custom lyrics stage.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_custom_stage_chrome(
         &mut self,
@@ -4104,13 +4232,29 @@ impl LyricsViewState {
 
         let use_glass_batch = !glass_off && !r.is_in_lyrics_transition_sheet();
         if use_glass_batch {
-            let top_spans = [(0.0f32, 0.0f32); 2];
+            // Only the hovered top control needs a lens. Idle frames still capture just the bar.
+            let top_lens = if a_tl > 0.02 && close_btn.contains(hovered_pt.0, hovered_pt.1) {
+                Some(close_btn)
+            } else if a_tr > 0.02 {
+                [fs_btn, RectF::new(min_x, top_y, btn_h, btn_h), RectF::new(max_x, top_y, btn_h, btn_h)]
+                    .into_iter()
+                    .find(|btn| btn.contains(hovered_pt.0, hovered_pt.1))
+            } else {
+                None
+            };
+            let mut top_spans = [(0.0f32, 0.0f32); 2];
+            let top_strip_dip = if let Some(btn) = top_lens {
+                top_spans[0] = (btn.x - 12.0, btn.right() + 12.0);
+                (btn.bottom() + 12.0).max(60.0)
+            } else {
+                0.0
+            };
             let bot_span = Some((bar.x - 12.0, bar.right() + 12.0));
             let bot_strip_dip = (r.logical_height() - bar.y + 18.0).max(bar.h + 34.0);
-            r.set_glass_snapshot_x_rois(top_spans, 0, bot_span);
+            r.set_glass_snapshot_x_rois(top_spans, u8::from(top_lens.is_some()), bot_span);
             r.begin_glass_backdrop_snapshot_strips_ex(
                 false,
-                0.0,
+                top_strip_dip,
                 bot_strip_dip,
                 None,
                 BACKDROP_DIRTY_ALL,
@@ -4120,13 +4264,17 @@ impl LyricsViewState {
         // Top-bar floating glass buttons
         let prev_glass_sh_scale = r.glass_shadow_scale();
         r.set_glass_shadow_scale(0.26);
+        let draw_hover = |r: &mut D2DRenderer, btn: RectF| {
+            r.draw_liquid_glass_button_alpha(
+                btn, btn_r, GlassBtnVariant::Subtle, true, mouse_down, hovered_pt, glass_off, 0.72,
+            );
+        };
         let mut top_hits: Vec<LyricsHitZone> = Vec::with_capacity(6);
         if a_tl > 0.02 {
             let pushed = a_tl < 0.995 && r.push_opacity_layer(close_btn.inset(-12.0, -12.0), a_tl);
             let hov = close_btn.contains(hovered_pt.0, hovered_pt.1);
             if hov {
-                let fa = if mouse_down { 0.30 } else { 0.14 };
-                r.fill_rounded_rect(close_btn, btn_r, Color::rgba(255, 255, 255, fa));
+                draw_hover(r, close_btn);
             }
             r.draw_icon(
                 SfIcon::ChevronDown,
@@ -4154,8 +4302,7 @@ impl LyricsViewState {
             let pushed = a_tr < 0.995 && r.push_opacity_layer(tr_bounds, a_tr);
             let fs_hov = fs_btn.contains(hovered_pt.0, hovered_pt.1);
             if fs_hov {
-                let fa = if mouse_down { 0.30 } else { 0.14 };
-                r.fill_rounded_rect(fs_btn, btn_r, Color::rgba(255, 255, 255, fa));
+                draw_hover(r, fs_btn);
             }
             let fs_fg = if fs_hov {
                 Theme::TEXT_PRIMARY
@@ -4211,12 +4358,12 @@ impl LyricsViewState {
                 let wb = RectF::new(wx, top_y, btn_h, btn_h);
                 let whov = wb.contains(hovered_pt.0, hovered_pt.1);
                 if whov {
-                    let fill = if is_cls {
-                        Color::rgba(232, 17, 35, if mouse_down { 0.92 } else { 0.80 })
+                    if is_cls {
+                        let fill = Color::rgba(232, 17, 35, if mouse_down { 0.92 } else { 0.80 });
+                        r.fill_rounded_rect(wb, btn_r, fill);
                     } else {
-                        Color::rgba(255, 255, 255, if mouse_down { 0.30 } else { 0.14 })
-                    };
-                    r.fill_rounded_rect(wb, btn_r, fill);
+                        draw_hover(r, wb);
+                    }
                 }
                 r.draw_icon(
                     wic,
@@ -4237,23 +4384,18 @@ impl LyricsViewState {
         }
         r.set_glass_shadow_scale(prev_glass_sh_scale);
 
-        // Floating Bottom Liquid Glass Control Bar (drawn over the stage so refraction samples it!)
-        let bar_r = bar.h * 0.5;
-        r.draw_liquid_glass_ex(
-            bar,
-            bar_r,
-            15.0,
-            Color::rgba(20, 22, 30, 0.24),
-            Theme::GLASS_RIM_LIGHT,
-            sa,
-            0.36,
-            0.0,
-            glass_off,
-        );
+        // Tint only the bar with the current cover. The surrounding frame meets the web stage
+        // at a constant color, even while the next cover is still loading.
         let bar_hov = bar.contains(hovered_pt.0, hovered_pt.1);
+        let base = if bar_hov { Color::rgb(45, 45, 49) } else { Color::rgb(39, 39, 43) };
+        let fill = artwork_key
+            .and_then(|key| r.get_artwork_palette(key))
+            .map_or(base, |colors| base.lerp(colors[0].lerp(colors[1], 0.35), 0.055));
+        let bar_r = bar.h * 0.5;
+        draw_lyrics_panel(r, bar, bar_r, fill.with_alpha(0.56), sa, 0.44, 0.0, glass_off);
         r.draw_surface_hover_border_highlight(bar, bar_r, bar_hov, false, hovered_pt);
 
-        // Swallow clicks on empty glass area so they never pass through to underlying canvas rows.
+        // Swallow clicks on empty bar area so they never pass through to underlying canvas rows.
         self.hit_zones.push(LyricsHitZone {
             rect: bar,
             action: LyricsHitAction::Swallow,
@@ -4302,18 +4444,28 @@ impl LyricsViewState {
             let br = RectF::new(cx - btn_sz * 0.5, cy - btn_sz * 0.5, btn_sz, btn_sz);
             let hov = br.contains(hovered_pt.0, hovered_pt.1);
             if hov {
-                let fa = if mouse_down { 0.22 } else { 0.14 };
-                r.fill_circle(br.center_x(), br.center_y(), btn_sz * 0.5, Color::rgba(255, 255, 255, fa));
+                r.draw_liquid_glass_button_alpha(
+                    br,
+                    btn_sz * 0.5,
+                    GlassBtnVariant::Subtle,
+                    hov,
+                    mouse_down,
+                    hovered_pt,
+                    glass_off,
+                    0.72,
+                );
             }
             if is_play && playback_loading {
-                r.draw_loading_spinner(cx, cy, 11.0, spinner_phase, Theme::TEXT_PRIMARY);
+                r.draw_loading_spinner(cx, cy, 11.0, spinner_phase, LYRICS_CONTROL_LABEL);
             } else {
                 let ic_col = if is_play || is_active || hov {
-                    Color::rgba(255, 255, 255, 0.96)
+                    LYRICS_CONTROL_LABEL
+                } else if btn_sz >= 32.0 {
+                    LYRICS_CONTROL_LABEL.with_alpha(0.91)
                 } else {
-                    Color::rgba(255, 255, 255, 0.72)
+                    LYRICS_CONTROL_LABEL.with_alpha(0.78)
                 };
-                let inset = if is_play { 7.5 } else if btn_sz >= 32.0 { 7.0 } else { 5.8 };
+                let inset = if is_play { 7.0 } else if btn_sz >= 32.0 { 6.0 } else { 5.5 };
                 r.draw_icon(icon, br.inset(inset, inset), ic_col);
                 if is_active {
                     r.fill_circle(br.center_x(), br.bottom() + 2.0, 1.8, Color::rgba(255, 255, 255, 0.94));
@@ -4348,30 +4500,26 @@ impl LyricsViewState {
         ] {
             let hov = ur.contains(hovered_pt.0, hovered_pt.1);
             if active || hov {
-                let fa = if active {
-                    if hov { 0.28 } else { 0.22 }
-                } else if mouse_down {
-                    0.22
-                } else {
-                    0.14
-                };
-                r.fill_circle(ur.center_x(), ur.center_y(), util_sz * 0.5, Color::rgba(255, 255, 255, fa));
+                r.draw_liquid_glass_button_alpha(
+                    ur,
+                    util_sz * 0.5,
+                    if active { GlassBtnVariant::Regular } else { GlassBtnVariant::Subtle },
+                    hov,
+                    mouse_down,
+                    hovered_pt,
+                    glass_off,
+                    if active { 0.85 } else { 0.68 },
+                );
                 if active {
-                    r.stroke_circle(
-                        ur.center_x(),
-                        ur.center_y(),
-                        util_sz * 0.5,
-                        Color::rgba(255, 255, 255, 0.26),
-                        0.9,
-                    );
+                    r.fill_circle(ur.center_x(), ur.center_y(), util_sz * 0.5, Color::rgba(255, 255, 255, 0.11));
                 }
             }
             let ic_col = if active || hov {
-                Color::rgba(255, 255, 255, 0.96)
+                LYRICS_CONTROL_LABEL
             } else {
-                Color::rgba(255, 255, 255, 0.68)
+                LYRICS_CONTROL_LABEL.with_alpha(0.80)
             };
-            r.draw_icon(icon, ur.inset(6.8, 6.8), ic_col);
+            r.draw_icon(icon, ur.inset(6.5, 6.5), ic_col);
             self.hit_zones.push(LyricsHitZone {
                 rect: ur,
                 action: act,
@@ -4380,20 +4528,20 @@ impl LyricsViewState {
         }
 
         // Center cover thumbnail, track title/artist, and scrubbable hairline progress bar
-        let art_r = RectF::new(cx, cy - 20.0, 40.0, 40.0);
-        let meta_x = art_r.right() + 12.0;
+        // Snap the image to physical pixels. Keep the original DIP slot for the scrub hit zone.
+        let slot = RectF::new(cx, cy - 20.0, 40.0, 40.0);
+        let dpi = r.dpi_scale.max(1.0);
+        let snap = |value: f32| (value * dpi).round() / dpi;
+        let art_r = RectF::new(snap(slot.x), snap(cy - 21.0), snap(42.0), snap(42.0));
+        let meta_x = slot.right() + 12.0;
         let meta_w = (tr_r.x - 18.0 - meta_x).max(60.0);
+        // The hero lookup already falls back to the same artwork's thumbnail.
         let drew_cov = artwork_key
-            .map(|k| {
-                r.draw_rounded_artwork(k, false, art_r, 8.0, sa)
-                    || r.draw_rounded_artwork(k, true, art_r, 8.0, sa)
-            })
-            .unwrap_or(false);
+            .is_some_and(|key| r.draw_rounded_artwork(key, true, art_r, 7.0, sa));
         if !drew_cov {
-            r.fill_rounded_rect(art_r, 8.0, Color::rgba(255, 255, 255, 0.12));
+            r.fill_rounded_rect(art_r, 7.0, Color::rgba(255, 255, 255, 0.09));
             r.draw_icon(SfIcon::MusicNote, art_r.inset(10.0, 10.0), Color::rgba(255, 255, 255, 0.50));
         }
-        r.stroke_rounded_rect(art_r, 8.0, Color::rgba(255, 255, 255, 0.16), 0.8);
 
         let title_owned;
         let title_str: &str = if smtc.title.trim().is_empty() {
@@ -4411,35 +4559,36 @@ impl LyricsViewState {
         let pos = smtc.position_sec.clamp(0.0, dur.max(0.01));
         let (elapsed_s, rem_s, _) = compute_conserved_progress_secs(pos, dur);
         let time_str = format!("{} / -{}", format_mmss_secs(elapsed_s), format_mmss_secs(rem_s));
-        let time_w = 80.0f32.min(meta_w * 0.42);
+        let show_time = dur > 0.5 && meta_w >= 140.0;
+        let time_w = if show_time { 92.0f32.min(meta_w * 0.55) } else { 0.0 };
 
         r.draw_text(
             title_str,
-            RectF::new(meta_x, bar.y + 11.0, (meta_w - 4.0).max(40.0), 19.0),
-            13.2,
+            RectF::new(snap(meta_x), snap(bar.y + 9.0), (meta_w - 4.0).max(40.0), 19.0),
+            13.6,
             600,
-            Color::rgba(255, 255, 255, 0.96),
+            LYRICS_CONTROL_LABEL,
             TextAlign::Left,
             true,
             false,
         );
         r.draw_text(
             artist_str,
-            RectF::new(meta_x, bar.y + 29.0, (meta_w - time_w - 6.0).max(32.0), 16.0),
-            11.4,
+            RectF::new(snap(meta_x), snap(bar.y + 27.5), (meta_w - time_w - 6.0).max(32.0), 17.0),
+            12.0,
             400,
-            Color::rgba(255, 255, 255, 0.66),
+            Color::rgb(200, 200, 207),
             TextAlign::Left,
             true,
             false,
         );
-        if dur > 0.5 && meta_w >= 140.0 {
+        if show_time {
             r.draw_mono_text_volatile(
                 &time_str,
-                RectF::new(meta_x + meta_w - time_w, bar.y + 29.0, time_w, 16.0),
-                10.4,
+                RectF::new(snap(meta_x + meta_w - time_w), snap(bar.y + 27.5), time_w, 17.0),
+                11.0,
                 500,
-                Color::rgba(255, 255, 255, 0.56),
+                Color::rgb(185, 185, 193),
                 TextAlign::Right,
                 true,
             );
@@ -4466,7 +4615,6 @@ impl LyricsViewState {
         if use_glass_batch {
             r.end_glass_backdrop_snapshot();
         }
-        self.bottom_pill_hotzone = RectF::default();
         self.hit_zones.extend(top_hits);
     }
 
@@ -7744,6 +7892,113 @@ pub use portrait::{resolve_audio_quality_badge, ResolvedAudioQualityBadge};
 fn format_mmss(sec: f64) -> String {
     let s = sec.max(0.0).floor() as u64;
     format!("{}:{:02}", s / 60, s % 60)
+}
+
+#[cfg(test)]
+mod custom_stage_tests {
+    use super::*;
+
+    fn sample() -> SmtcState {
+        SmtcState {
+            title: "First".into(),
+            artist: "Artist".into(),
+            status: "Paused".into(),
+            ..Default::default()
+        }
+    }
+
+    fn frame(view: &mut LyricsViewState, state: &SmtcState, lyrics_key: &str) -> f64 {
+        view.sync_track_meta(&state.title, &state.artist);
+        view.step(
+            None, false, lyrics_key, state.position_sec, state.status == "Playing",
+            0.0, None, 760.0, 1.0 / 60.0, true, true,
+        );
+        view.prepare_custom_stage_frame(state, lyrics_key, RectF::default())
+    }
+
+    #[test]
+    fn live_id_beats_stale_lyrics_key_even_for_same_title_and_artist() {
+        let mut view = LyricsViewState::default();
+        view.remembered_offsets = vec![("id:1".into(), 0.4), ("id:2".into(), 0.9)];
+        let mut state = sample();
+        state.adam_id = Some("1".into());
+        assert_eq!(frame(&mut view, &state, "id:1"), 0.4);
+        view.end_latched_playhead = Some(215.0);
+        view.paused_frozen_acoustic_lat = Some(0.048);
+        state.adam_id = Some("2".into());
+        assert_eq!(frame(&mut view, &state, "id:1"), 0.9);
+        assert_eq!(view.end_latched_playhead, None);
+        assert_eq!(view.paused_frozen_acoustic_lat, None);
+        assert_eq!(frame(&mut view, &state, "id:2"), 0.9);
+        state.adam_id = Some("3".into());
+        assert_eq!(frame(&mut view, &state, "id:2"), 0.0);
+        assert_eq!(view.remembered_offset("id:1"), Some(0.4));
+        assert_eq!(view.remembered_offset("id:2"), Some(0.9));
+    }
+
+    #[test]
+    fn key_upgrades_preserve_offset_but_metadata_only_song_change_releases_end_hold() {
+        let mut view = LyricsViewState::default();
+        let mut state = sample();
+        view.set_offset_for_track("meta:first|artist", 0.7);
+        assert_eq!(frame(&mut view, &state, "meta:first|artist"), 0.7);
+        state.adam_id = Some("i.library".into());
+        assert_eq!(frame(&mut view, &state, "id:i.library"), 0.7);
+        state.adam_id = Some("2".into());
+        assert_eq!(frame(&mut view, &state, "id:2"), 0.7);
+        view.end_latched_playhead = Some(180.0);
+        state.adam_id = None;
+        state.title = "Second".into();
+        assert_eq!(frame(&mut view, &state, ""), 0.0);
+        assert_eq!(view.end_latched_playhead, None);
+        assert_eq!(view.sync_offset_sec, 0.0);
+    }
+
+    #[test]
+    fn custom_frame_keeps_the_step_pause_hold_and_honors_seek_and_resume() {
+        let mut view = LyricsViewState::default();
+        let mut state = sample();
+        state.status = "Playing".into();
+        state.position_sec = 10.0;
+        frame(&mut view, &state, "id:1");
+        view.last_playing_acoustic_lat = Some(0.048);
+        state.status = "Paused".into();
+        state.position_sec = 9.7;
+        let held = frame(&mut view, &state, "id:1");
+        assert!((held - (10.0 - 0.048)).abs() < 1e-6);
+        view.animator.reset_word_clamps();
+        state.position_sec = 9.55;
+        let sought = frame(&mut view, &state, "id:1");
+        assert!((sought - (9.55 - 0.048)).abs() < 1e-6);
+        view.end_latched_playhead = Some(215.0);
+        state.status = "Playing".into();
+        state.position_sec = 0.0;
+        let resumed = view.prepare_custom_stage_frame(&state, "id:1", RectF::default());
+        assert_eq!(resumed, 0.0);
+        assert_eq!(view.end_latched_playhead, None);
+        assert_eq!(view.paused_frozen_acoustic_lat, None);
+    }
+
+    #[test]
+    fn fullscreen_stage_drops_transport_hits_and_menu_anchors_before_skipping_chrome() {
+        let mut view = LyricsViewState::default();
+        let rect = RectF::new(1.0, 1.0, 30.0, 30.0);
+        view.hit_zones.push(LyricsHitZone {
+            rect,
+            action: LyricsHitAction::TogglePlayPause,
+            line_idx: None,
+        });
+        view.last_draw_dots_btn_rect = rect;
+        view.last_draw_translate_btn_rect = rect;
+        view.progress_bar_rect = rect;
+        view.volume_bar_rect = rect;
+        view.prepare_custom_stage_frame(&sample(), "", RectF::new(0.0, 0.0, 1380.0, 806.0));
+        assert!(view.hit_test_click(15.0, 15.0).is_none());
+        assert_eq!(view.last_draw_dots_btn_rect, RectF::default());
+        assert_eq!(view.last_draw_translate_btn_rect, RectF::default());
+        assert_eq!(view.progress_bar_rect, RectF::default());
+        assert_eq!(view.volume_bar_rect, RectF::default());
+    }
 }
 
 #[cfg(test)]

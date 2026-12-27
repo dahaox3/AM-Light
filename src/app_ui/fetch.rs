@@ -314,6 +314,17 @@ impl AppUi {
         }
     }
 
+    pub(in crate::app_ui) fn resolved_lyrics_source(&self) -> lyrics::LyricsSourcePref {
+        if self.lyrics_view.follow_apple_source
+            && self.lyrics_view.source_pref == lyrics::LyricsSourcePref::Auto
+            && self.effective_playing_backend() == PlaybackBackend::AppleMusicNative
+        {
+            lyrics::LyricsSourcePref::AppleMusic
+        } else {
+            self.lyrics_view.source_pref
+        }
+    }
+
     pub(in crate::app_ui) fn attach_current_lyrics(&mut self, lyrics_opt: Option<ParsedLyrics>) {
         self.lyrics_view.current_lyrics_is_redundant_trad_zh = lyrics_opt
             .as_ref()
@@ -372,7 +383,17 @@ impl AppUi {
         self.lyrics_manual_override_key.clear();
         self.lyrics_req_seq = self.lyrics_req_seq.wrapping_add(1);
         let req_seq = self.lyrics_req_seq;
-        let pref = self.lyrics_view.source_pref;
+        let pref = self.resolved_lyrics_source();
+        if pref == lyrics::LyricsSourcePref::AppleMusic
+            && self.effective_playing_backend() == PlaybackBackend::AppleMusicNative
+            && !lyrics::exact_apple_lyrics_id(adam_id.as_deref())
+        {
+            // A temporary SMTC title is not an edition ID. When the Agent supplies
+            // its ID the new cache key triggers the fetch. Never guess by title.
+            self.lyrics_loading = false;
+            self.attach_current_lyrics(None);
+            return;
+        }
         let scoped_cache_key = if pref == lyrics::LyricsSourcePref::Auto {
             cache_key.clone()
         } else {

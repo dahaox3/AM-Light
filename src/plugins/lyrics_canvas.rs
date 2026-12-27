@@ -392,72 +392,14 @@ pub enum WebViewStageOutcome {
     FallbackToBuiltin,
 }
 
-/// Integration seam for Phase 4 Plan B (`lyrics_webview::LyricsWebViewHost`).
-///
-/// Before `p4-webview` is wired into `render_loop.rs`, draws a restrained dark stage card
-/// informing the user that the WebView2 lyrics stage is awaiting runtime attachment so the
-/// unified switcher and bottom Liquid Glass control bar remain fully responsive.
+/// The native frame remains visible above and below the WebView. Keep its edges neutral
+/// across cover changes, including the interval before the first web frame arrives.
 pub fn on_render_webview_stage(
     r: &mut D2DRenderer,
     ctx: &WebViewStageRenderContext<'_>,
 ) -> WebViewStageOutcome {
     let rect = ctx.rect;
-    r.fill_linear_gradient_rect(
-        rect,
-        0.0,
-        rect.x,
-        rect.y,
-        rect.x,
-        rect.bottom(),
-        Color {
-            r: 0.055,
-            g: 0.075,
-            b: 0.135,
-            a: 1.0,
-        },
-        Color {
-            r: 0.085,
-            g: 0.125,
-            b: 0.185,
-            a: 1.0,
-        },
-    );
-    r.fill_radial_glow(
-        rect.x + rect.w * 0.34,
-        rect.bottom() - 36.0,
-        240.0,
-        150.0,
-        Color {
-            r: 0.22,
-            g: 0.56,
-            b: 0.88,
-            a: 0.34,
-        },
-        Color {
-            r: 0.22,
-            g: 0.56,
-            b: 0.88,
-            a: 0.0,
-        },
-    );
-    r.fill_radial_glow(
-        rect.x + rect.w * 0.68,
-        rect.bottom() - 32.0,
-        220.0,
-        140.0,
-        Color {
-            r: 0.48,
-            g: 0.32,
-            b: 0.82,
-            a: 0.30,
-        },
-        Color {
-            r: 0.48,
-            g: 0.32,
-            b: 0.82,
-            a: 0.0,
-        },
-    );
+    r.fill_rect(rect, Color::rgb(19, 19, 22));
 
     if ctx.is_mounted {
         return WebViewStageOutcome::Rendered;
@@ -471,8 +413,8 @@ pub fn on_render_webview_stage(
         card_w,
         card_h,
     );
-    r.fill_rounded_rect(card, 18.0, Color::rgba(22, 26, 36, 0.72));
-    r.stroke_rounded_rect(card, 18.0, Color::rgba(255, 255, 255, 0.14), 1.0);
+    r.fill_rounded_rect(card, 18.0, Color::rgb(38, 38, 42));
+    r.stroke_rounded_rect(card, 18.0, Color::rgba(255, 255, 255, 0.10), 1.0 / r.dpi_scale.max(1.0));
     let heading = ctx.status_message.unwrap_or("正在加载歌词…");
     r.draw_text(
         heading,

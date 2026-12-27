@@ -3534,7 +3534,14 @@ impl AppUi {
                 self.execute_action(UiAction::ToggleRepeatMode);
             }
             LyricsHitAction::CycleLyricsSource => {
-                self.lyrics_view.source_pref = self.lyrics_view.source_pref.next();
+                self.lyrics_view.source_pref = if self.lyrics_view.follow_apple_source
+                    && self.effective_playing_backend() == PlaybackBackend::AppleMusicNative
+                {
+                    lyrics::LyricsSourcePref::Auto
+                } else {
+                    self.lyrics_view.source_pref.next()
+                };
+                self.lyrics_view.follow_apple_source = false;
                 self.set_lyrics_offset(0.0);
                 self.attach_current_lyrics(None);
                 self.lyrics_view.invalidate_layout_cache();

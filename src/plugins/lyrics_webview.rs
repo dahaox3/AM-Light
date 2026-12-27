@@ -39,12 +39,16 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
+#[cfg(target_os = "windows")]
+mod stage_window;
+
 /// Official Microsoft Edge WebView2 download page shown when runtime or loader is unavailable.
 pub const WEBVIEW2_DOWNLOAD_URL: &str =
     "https://developer.microsoft.com/en-us/microsoft-edge/webview2/";
 
 /// Built-in reference `lyrics_webview` showcase plugin identifier.
 pub const SHOWCASE_WEBVIEW_PLUGIN_ID: &str = "showcase.aurora-webview";
+pub(crate) const FOLIA_WEBVIEW_PLUGIN_ID: &str = "local.folia-luminous";
 
 /// Size in bytes of the compact `AMLK` binary audio telemetry payload.
 pub const AUDIO_BINARY_FRAME_BYTES: usize = 256;
@@ -209,6 +213,7 @@ pub enum WebViewLyricsCommand {
     Next,
     Prev,
     SeekMs(f64),
+    FoliaHandwriting(bool),
 }
 
 // ============================================================================
@@ -226,6 +231,10 @@ pub struct WebViewClockState {
     pub acoustic_latency_ms: f64,
     pub duration_ms: f64,
     pub playback_rate: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_fps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folia_handwriting: Option<bool>,
 }
 
 impl Default for WebViewClockState {
@@ -238,11 +247,35 @@ impl Default for WebViewClockState {
             acoustic_latency_ms: 0.0,
             duration_ms: 0.0,
             playback_rate: 1.0,
+            display_fps: None,
+            folia_handwriting: None,
         }
     }
 }
 
 impl WebViewClockState {
+    pub(crate) fn for_stage(
+        synced_pos_sec: f64,
+        duration_sec: f64,
+        playing: bool,
+        display_fps: u32,
+        plugin_id: &str,
+        handwriting: bool,
+    ) -> Self {
+        Self {
+            anchor_pos_ms: synced_pos_sec.max(0.0) * 1000.0,
+            playing,
+            paused: !playing,
+            // prepare_custom_stage_frame already calibrated the host playhead,
+            // including the audio plug-in chain and the user's lyrics offset.
+            acoustic_latency_ms: 0.0,
+            duration_ms: duration_sec.max(0.0) * 1000.0,
+            display_fps: Some(display_fps),
+            folia_handwriting: (plugin_id == FOLIA_WEBVIEW_PLUGIN_ID).then_some(handwriting),
+            ..Self::default()
+        }
+    }
+
     /// Evaluates the acoustic-compensated playback position in milliseconds at `now_unix_ms`.
     /// When paused or stopped, the position remains strictly frozen at `anchor_pos_ms`.
     pub fn evaluate_ms(&self, now_unix_ms: f64) -> f64 {
@@ -307,6 +340,8 @@ pub struct WebViewTrackState {
     pub duration_ms: f64,
     #[serde(default)]
     pub cover_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_id: Option<String>,
 }
 
 /// Active application theme palette pushed to the web lyrics stage.
@@ -400,7 +435,27 @@ pub struct WebViewLyricLine {
 #[serde(rename_all = "camelCase")]
 pub struct WebViewLyricsPayload {
     pub has_word_sync: bool,
+    #[serde(default)]
+    pub source_name: String,
     pub lines: Vec<WebViewLyricLine>,
+}
+
+// ParsedLyrics may also come from a third-party provider or an old cache. Pass
+// public provider/format labels only, never a filename, URL, or arbitrary text.
+fn public_lyrics_source(raw: &str) -> &str {
+    match raw.trim() {
+        name @ ("" | "TTML" | "ttml" | "LRC" | "YRC" | "KRC" | "逐字同步歌词"
+            | "Apple Music" | "Apple Music TTML" | "Apple Music 逐词歌词" | "Apple Music 同步歌词"
+            | "AMLL" | "AMLL 逐词歌词" | "AMLL 同步歌词" | "LRCLIB" | "LRCLIB 同步歌词"
+            | "网易云逐字歌词 (YRC)" | "网易云逐字歌词 (YRC·音译)" | "网易云歌词 (LRC)"
+            | "网易云歌词 (LRC·音译)" | "QQ 音乐" | "QQ 音乐歌词 (LRC)"
+            | "QQ 音乐歌词 (LRC + 翻译)" | "QQ 音乐歌词 (LRC + 音译)"
+            | "酷狗逐字 (KRC)" | "酷狗歌词 (LRC)" | "Spotify 官方歌词" | "B 站字幕歌词"
+            | "本地 TTML 逐词歌词" | "本地 YRC 逐字歌词" | "本地 LRC 歌词"
+            | "本地词库 TTML 逐词歌词" | "本地词库 YRC 逐字歌词" | "本地词库 LRC 歌词"
+            | "本地内嵌逐词歌词" | "本地内嵌歌词" | "自定义音源") => name,
+        _ => "自定义歌词",
+    }
 }
 
 impl WebViewLyricsPayload {
@@ -445,6 +500,7 @@ impl WebViewLyricsPayload {
         }
         Self {
             has_word_sync,
+            source_name: public_lyrics_source(&parsed.source_name).to_string(),
             lines,
         }
     }
@@ -786,6 +842,10 @@ fn compute_ws_accept_key(client_key: &str) -> String {
 }
 
 fn parse_command_json(raw: &str) -> Option<WebViewLyricsCommand> {
+    parse_stage_command(raw, false)
+}
+
+fn parse_stage_command(raw: &str, native_message: bool) -> Option<WebViewLyricsCommand> {
     let val: JsonValue = serde_json::from_str(raw).ok()?;
     let obj = match &val {
         JsonValue::Object(map) => map.clone(),
@@ -802,6 +862,9 @@ fn parse_command_json(raw: &str) -> Option<WebViewLyricsCommand> {
         "toggle_play" => Some(WebViewLyricsCommand::TogglePlay),
         "next" => Some(WebViewLyricsCommand::Next),
         "prev" => Some(WebViewLyricsCommand::Prev),
+        "folia_handwriting" if native_message => {
+            Some(WebViewLyricsCommand::FoliaHandwriting(obj.get("enabled")?.as_bool()?))
+        }
         "seek" => {
             let ms = obj.get("ms")?.as_f64()?;
             if ms.is_finite() && ms >= 0.0 {
@@ -852,8 +915,34 @@ enum BridgeSource {
     },
 }
 
+#[derive(Default)]
+struct StageFullscreen {
+    active: AtomicBool,
+    exit_requested: AtomicBool,
+}
+
+impl StageFullscreen {
+    fn set(&self, active: bool) -> bool {
+        if self.active.load(Ordering::Acquire) == active {
+            return false;
+        }
+        self.exit_requested.store(false, Ordering::Release);
+        self.active.store(active, Ordering::Release);
+        true
+    }
+
+    fn request_exit(&self) -> bool {
+        self.active.load(Ordering::Acquire) && !self.exit_requested.swap(true, Ordering::AcqRel)
+    }
+
+    fn take_exit(&self) -> bool {
+        self.exit_requested.swap(false, Ordering::AcqRel)
+    }
+}
+
 struct BridgeShared {
     port: u16,
+    fullscreen: Arc<StageFullscreen>,
     token: String,
     csp: String,
     source: BridgeSource,
@@ -877,6 +966,10 @@ impl BridgeShared {
             Some(gen) => format!("/cover?token={}&v={gen}", self.token),
             None => String::new(),
         }
+    }
+
+    fn inject_bridge(&self, html: &str) -> String {
+        inject_bridge_script(html, &self.token, self.fullscreen.active.load(Ordering::Acquire))
     }
 
     fn broadcast_track_locked(&self, track: &mut WebViewTrackState, cover_gen: Option<u64>) {
@@ -1004,6 +1097,7 @@ impl WebViewBridgeServer {
 
                     let shared = Arc::new(BridgeShared {
                         port,
+                        fullscreen: Arc::new(StageFullscreen::default()),
                         token,
                         csp,
                         source,
@@ -1601,33 +1695,31 @@ fn has_forbidden_raw_path_tokens(raw_path: &str) -> bool {
         || lower.contains(':')
 }
 
-fn inject_bridge_script(html: &str, token: &str) -> String {
-    if html.contains("am-lyrics-bridge.js") {
-        return html.to_string();
-    }
-    let tag = format!("<script src=\"/am-lyrics-bridge.js?token={token}\"></script>");
-    // `to_ascii_lowercase` strictly preserves UTF-8 byte offsets in Rust.
+fn inject_bridge_script(html: &str, token: &str, fullscreen: bool) -> String {
+    // The first style/layout pass must already have the host state, including
+    // when the document ships its own bridge tag or reloads in fullscreen.
     let lower = html.to_ascii_lowercase();
-    if let Some(pos) = lower.find("</head>") {
-        let mut out = String::with_capacity(html.len() + tag.len() + 1);
-        out.push_str(&html[..pos]);
-        out.push_str(&tag);
-        out.push('\n');
-        out.push_str(&html[pos..]);
-        out
-    } else {
-        let mut out = String::with_capacity(html.len() + tag.len() + 1);
-        out.push_str(&tag);
-        out.push('\n');
-        out.push_str(html);
-        out
+    let mut out = html.to_owned();
+    if !html.contains("am-lyrics-bridge.js") {
+        let pos = lower.find("</head>").unwrap_or(0);
+        out.insert_str(pos, &format!("<script src=\"/am-lyrics-bridge.js?token={token}\"></script>\n"));
     }
+    let lower = out.to_ascii_lowercase();
+    if let Some(pos) = lower.find("<html") {
+        out.insert_str(pos + 5, &format!(" data-am-fullscreen=\"{fullscreen}\""));
+    } else {
+        let pos = lower.find("<script").unwrap_or(0);
+        out.insert_str(pos, &format!(
+            "<script>document.documentElement.dataset.amFullscreen='{fullscreen}'</script>\n"
+        ));
+    }
+    out
 }
 
 async fn serve_entry_html(stream: &mut TcpStream, shared: &BridgeShared) {
     match &shared.source {
         BridgeSource::Inline { html, .. } => {
-            let body = inject_bridge_script(html, &shared.token);
+            let body = shared.inject_bridge(html);
             write_http_response(
                 stream,
                 200,
@@ -1658,7 +1750,7 @@ async fn serve_entry_html(stream: &mut TcpStream, shared: &BridgeShared) {
             match read_contained_file(root_dir, canon_root, entry) {
                 Ok(bytes) => {
                     let html = String::from_utf8_lossy(&bytes);
-                    let body = inject_bridge_script(&html, &shared.token);
+                    let body = shared.inject_bridge(&html);
                     write_http_response(
                         stream,
                         200,
@@ -1690,7 +1782,7 @@ async fn serve_static_asset(stream: &mut TcpStream, shared: &BridgeShared, rel: 
     match &shared.source {
         BridgeSource::Inline { entry, html } => {
             if rel == entry.as_str() {
-                let body = inject_bridge_script(html, &shared.token);
+                let body = shared.inject_bridge(html);
                 write_http_response(
                     stream,
                     200,
@@ -1753,7 +1845,7 @@ async fn serve_static_asset(stream: &mut TcpStream, shared: &BridgeShared, rel: 
                     let mime = mime_for_path(decoded_str);
                     if is_entry || mime.starts_with("text/html") {
                         let html = String::from_utf8_lossy(&bytes);
-                        let body = inject_bridge_script(&html, &shared.token);
+                        let body = shared.inject_bridge(&html);
                         write_http_response(
                             stream,
                             200,
@@ -2155,6 +2247,8 @@ mod win32_com {
         GUID::from_u128(0xd4c185fe_c81c_4989_97af_2d3fa7ab5651);
     const IID_WEB_MESSAGE_RECEIVED_HANDLER: GUID =
         GUID::from_u128(0x57213f19_00e6_49fa_8e07_898ea01ecbd2);
+    const IID_ACCELERATOR_KEY_PRESSED_HANDLER: GUID =
+        GUID::from_u128(0xb29c7e28_fa79_41a8_8e44_65811c76dcb2);
 
     type FnCreateEnvWithOptions = unsafe extern "system" fn(
         browser_executable_folder: *const u16,
@@ -2271,6 +2365,17 @@ mod win32_com {
         close: unsafe extern "system" fn(*mut c_void) -> i32,
         // slot 25
         get_core_webview2: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> i32,
+    }
+
+    #[repr(C)]
+    struct AcceleratorKeyArgsVtbl {
+        base: IUnknownVtbl,
+        get_kind: unsafe extern "system" fn(*mut c_void, *mut i32) -> i32,
+        get_key: unsafe extern "system" fn(*mut c_void, *mut u32) -> i32,
+        get_lparam: unsafe extern "system" fn(*mut c_void, *mut i32) -> i32,
+        get_physical_key_status: unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32,
+        get_handled: unsafe extern "system" fn(*mut c_void, *mut i32) -> i32,
+        put_handled: unsafe extern "system" fn(*mut c_void, i32) -> i32,
     }
 
     #[repr(C)]
@@ -2915,6 +3020,8 @@ mod win32_com {
     pub(super) struct ComSessionSlot {
         pub(super) phase: ComPhase,
         parent_hwnd: isize,
+        stage_hwnd: isize,
+        fullscreen: Arc<StageFullscreen>,
         bounds: WebViewBounds,
         visible: bool,
         entry_url: String,
@@ -2929,6 +3036,7 @@ mod win32_com {
         frame_nav_token: i64,
         new_win_token: i64,
         msg_token: i64,
+        key_token: Option<i64>,
         pub(super) browser_pid: Option<u32>,
         module: Option<Arc<WebView2Module>>,
         counted_active: bool,
@@ -2967,6 +3075,9 @@ mod win32_com {
                 }
                 if !controller.is_null() {
                     let vt = vtbl_of::<ICoreWebView2ControllerVtbl>(controller);
+                    if let Some(token) = self.key_token.take() {
+                        let _ = (vt.remove_accelerator_key_pressed)(controller, token);
+                    }
                     let _ = (vt.put_is_visible)(controller, 0);
                     let _ = (vt.close)(controller);
                 }
@@ -3073,7 +3184,9 @@ mod win32_com {
         com_add_ref(created_env);
         slot.env = created_env as usize;
         slot.phase = ComPhase::CreatingController;
-        let hwnd = HWND(wake_hwnd as *mut c_void);
+        // Keep posting UI wakes to the main window, even though WebView2 now
+        // lives under a dedicated child for input and legacy clipping.
+        let hwnd = HWND(slot.stage_hwnd as *mut c_void);
         drop(slot);
 
         let ctrl_handler = Box::into_raw(Box::new(ControllerCompletedHandler {
@@ -3167,7 +3280,7 @@ mod win32_com {
         created_ctrl: *mut c_void,
     ) -> i32 {
         let me = &*(this as *const ControllerCompletedHandler);
-        let (wake_hwnd, bounds, visible, entry_url, allowed_prefix, cmd_tx, cancelled) = {
+        let (wake_hwnd, bounds, visible, entry_url, allowed_prefix, cmd_tx, cancelled, fullscreen) = {
             let Ok(mut slot) = me.slot.lock() else {
                 if !created_ctrl.is_null() {
                     let _ = (vtbl_of::<ICoreWebView2ControllerVtbl>(created_ctrl).close)(
@@ -3208,6 +3321,7 @@ mod win32_com {
                 slot.allowed_prefix.clone(),
                 slot.cmd_tx.clone(),
                 Arc::clone(&slot.cancelled),
+                Arc::clone(&slot.fullscreen),
             )
         };
 
@@ -3278,11 +3392,28 @@ mod win32_com {
         let _ = (wv_vt.add_new_window_requested)(webview, new_win_handler, &mut new_win_token);
         com_release(new_win_handler);
 
-        let msg_handler = Box::into_raw(Box::new(WebMessageReceivedHandler {
+        let key_handler = Box::into_raw(Box::new(StageEventHandler {
+            vtbl: &ACCELERATOR_VTBL,
+            iid: IID_ACCELERATOR_KEY_PRESSED_HANDLER,
+            ref_count: AtomicU32::new(1),
+            allowed_prefix: String::new(),
+            cmd_tx: cmd_tx.clone(),
+            wake_hwnd: wake_hwnd as usize,
+            fullscreen: Arc::clone(&fullscreen),
+        })) as *mut c_void;
+        let mut key_token: i64 = 0;
+        let keys_registered =
+            (ctrl_vt.add_accelerator_key_pressed)(created_ctrl, key_handler, &mut key_token) == S_OK;
+        com_release(key_handler);
+
+        let msg_handler = Box::into_raw(Box::new(StageEventHandler {
             vtbl: &WEB_MSG_VTBL,
+            iid: IID_WEB_MESSAGE_RECEIVED_HANDLER,
             ref_count: AtomicU32::new(1),
             allowed_prefix,
             cmd_tx,
+            wake_hwnd: wake_hwnd as usize,
+            fullscreen,
         })) as *mut c_void;
         let mut msg_token: i64 = 0;
         let _ = (wv_vt.add_web_message_received)(webview, msg_handler, &mut msg_token);
@@ -3308,6 +3439,7 @@ mod win32_com {
             slot.frame_nav_token = frame_nav_token;
             slot.new_win_token = new_win_token;
             slot.msg_token = msg_token;
+            slot.key_token = keys_registered.then_some(key_token);
             slot.browser_pid = browser_pid;
             if nav_hr == S_OK {
                 slot.phase = ComPhase::Ready;
@@ -3480,11 +3612,61 @@ mod win32_com {
     }
 
     #[repr(C)]
-    struct WebMessageReceivedHandler {
+    struct StageEventHandler {
         vtbl: &'static EventHandlerVtbl,
+        iid: GUID,
         ref_count: AtomicU32,
         allowed_prefix: String,
         cmd_tx: SyncSender<WebViewLyricsCommand>,
+        wake_hwnd: usize,
+        fullscreen: Arc<StageFullscreen>,
+    }
+
+    impl StageEventHandler {
+        fn request_exit(&self) {
+            if self.fullscreen.request_exit() {
+                crate::app_ui::AppUi::post_ui_wake(self.wake_hwnd);
+            }
+        }
+    }
+
+    static ACCELERATOR_VTBL: EventHandlerVtbl = EventHandlerVtbl {
+        base: IUnknownVtbl {
+            query_interface: msg_qi,
+            add_ref: msg_add_ref,
+            release: msg_release,
+        },
+        invoke: accelerator_invoke,
+    };
+
+    unsafe extern "system" fn accelerator_invoke(
+        this: *mut c_void,
+        _sender: *mut c_void,
+        args: *mut c_void,
+    ) -> i32 {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            GetKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+        };
+        let me = &*(this as *const StageEventHandler);
+        if args.is_null() || !me.fullscreen.active.load(Ordering::Acquire) {
+            return S_OK;
+        }
+        let vt = vtbl_of::<AcceleratorKeyArgsVtbl>(args);
+        let (mut kind, mut key, mut lp) = (0, 0, 0);
+        if (vt.get_kind)(args, &mut kind) == S_OK && kind == 0
+            && (vt.get_key)(args, &mut key) == S_OK && matches!(key, 0x1b | 0x7a)
+            && (vt.get_lparam)(args, &mut lp) == S_OK
+            && ![VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN]
+                .iter().any(|vk| GetKeyState(vk.0 as i32) < 0)
+        {
+            // The browser is synchronously waiting for this answer. Defer the
+            // window change to the UI loop and coalesce repeated keydown events.
+            let _ = (vt.put_handled)(args, 1);
+            if lp & (1 << 30) == 0 {
+                me.request_exit();
+            }
+        }
+        S_OK
     }
 
     static WEB_MSG_VTBL: EventHandlerVtbl = EventHandlerVtbl {
@@ -3509,7 +3691,7 @@ mod win32_com {
             return E_NOINTERFACE;
         }
         let id = *riid;
-        if id == IID_IUNKNOWN || id == IID_WEB_MESSAGE_RECEIVED_HANDLER {
+        if id == IID_IUNKNOWN || id == (*(this as *const StageEventHandler)).iid {
             *ppv = this;
             msg_add_ref(this);
             S_OK
@@ -3519,16 +3701,16 @@ mod win32_com {
     }
 
     unsafe extern "system" fn msg_add_ref(this: *mut c_void) -> u32 {
-        let me = &*(this as *const WebMessageReceivedHandler);
+        let me = &*(this as *const StageEventHandler);
         me.ref_count.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
     }
 
     unsafe extern "system" fn msg_release(this: *mut c_void) -> u32 {
-        let me = &*(this as *const WebMessageReceivedHandler);
+        let me = &*(this as *const StageEventHandler);
         let prev = me.ref_count.fetch_sub(1, Ordering::Release);
         if prev == 1 {
             std::sync::atomic::fence(Ordering::Acquire);
-            drop(Box::from_raw(this as *mut WebMessageReceivedHandler));
+            drop(Box::from_raw(this as *mut StageEventHandler));
             0
         } else {
             prev.wrapping_sub(1)
@@ -3537,13 +3719,13 @@ mod win32_com {
 
     unsafe extern "system" fn msg_invoke(
         this: *mut c_void,
-        _sender: *mut c_void,
+        sender: *mut c_void,
         args: *mut c_void,
     ) -> i32 {
         if args.is_null() {
             return S_OK;
         }
-        let me = &*(this as *const WebMessageReceivedHandler);
+        let me = &*(this as *const StageEventHandler);
         let vt = vtbl_of::<ICoreWebView2WebMessageReceivedEventArgsVtbl>(args);
         let mut src_ptr: *mut u16 = ptr::null_mut();
         let source_ok = if (vt.get_source)(args, &mut src_ptr) == S_OK {
@@ -3558,8 +3740,14 @@ mod win32_com {
         let mut json_ptr: *mut u16 = ptr::null_mut();
         if (vt.get_web_message_as_json)(args, &mut json_ptr) == S_OK {
             if let Some(raw) = take_co_task_mem_string(json_ptr) {
-                if let Some(cmd) = parse_command_json(&raw) {
-                    let _ = me.cmd_tx.try_send(cmd);
+                if raw == r#""am-exit-fullscreen""# {
+                    me.request_exit();
+                } else if raw == r#""am-fullscreen-ready""# {
+                    post_fullscreen(sender, me.fullscreen.active.load(Ordering::Acquire));
+                } else if let Some(cmd) = parse_stage_command(&raw, true) {
+                    if me.cmd_tx.try_send(cmd).is_ok() {
+                        crate::app_ui::AppUi::post_ui_wake(me.wake_hwnd);
+                    }
                 }
             }
         }
@@ -3570,9 +3758,19 @@ mod win32_com {
     // Live Handle Owned by `LyricsWebViewHost`
     // ------------------------------------------------------------------------
 
+    unsafe fn post_fullscreen(webview: *mut c_void, active: bool) {
+        if !webview.is_null() {
+            let json = to_wide_nul(&format!(r#"{{"type":"am-fullscreen","value":{active}}}"#));
+            let _ = (vtbl_of::<ICoreWebView2Vtbl>(webview).post_web_message_as_json)(
+                webview, json.as_ptr(),
+            );
+        }
+    }
+
     pub(super) struct LiveWebViewCom {
         slot: Arc<Mutex<ComSessionSlot>>,
         com_init_thread: Option<std::thread::ThreadId>,
+        pub(super) stage: super::stage_window::StageWindow,
     }
 
     impl LiveWebViewCom {
@@ -3585,7 +3783,9 @@ mod win32_com {
             entry_url: String,
             allowed_prefix: String,
             cmd_tx: SyncSender<WebViewLyricsCommand>,
+            fullscreen: Arc<StageFullscreen>,
         ) -> Result<Self, String> {
+            let stage = super::stage_window::StageWindow::create(parent_hwnd, bounds)?;
             let co_hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.0;
             let com_init_thread = if co_hr == S_OK || co_hr == S_FALSE {
                 Some(std::thread::current().id())
@@ -3607,7 +3807,9 @@ mod win32_com {
             let slot = Arc::new(Mutex::new(ComSessionSlot {
                 phase: ComPhase::CreatingEnv,
                 parent_hwnd,
-                bounds,
+                stage_hwnd: stage.hwnd(),
+                fullscreen,
+                bounds: stage.local_bounds(),
                 visible: true,
                 entry_url,
                 allowed_prefix,
@@ -3620,6 +3822,7 @@ mod win32_com {
                 frame_nav_token: 0,
                 new_win_token: 0,
                 msg_token: 0,
+                key_token: None,
                 browser_pid: None,
                 module: Some(Arc::clone(&module)),
                 counted_active: true,
@@ -3653,46 +3856,56 @@ mod win32_com {
             Ok(Self {
                 slot,
                 com_init_thread,
+                stage,
             })
         }
 
-        pub(super) fn set_bounds(&self, bounds: WebViewBounds) {
+        pub(super) fn set_bounds(&mut self, bounds: WebViewBounds) {
+            if !self.stage.set_bounds(bounds) {
+                return;
+            }
+            let bounds = self.stage.local_bounds();
             let Ok(mut slot) = self.slot.lock() else {
                 return;
             };
-            if slot.bounds == bounds {
-                return;
-            }
             slot.bounds = bounds;
             if slot.controller != 0 && slot.phase != ComPhase::Closed {
                 let ctrl = slot.controller as *mut c_void;
                 drop(slot);
                 unsafe {
-                    let _ = (vtbl_of::<ICoreWebView2ControllerVtbl>(ctrl).put_bounds)(
-                        ctrl,
-                        bounds_to_rect(bounds),
-                    );
+                    let vt = vtbl_of::<ICoreWebView2ControllerVtbl>(ctrl);
+                    let _ = (vt.put_bounds)(ctrl, bounds_to_rect(bounds));
+                    let _ = (vt.notify_parent_window_position_changed)(ctrl);
                 }
             }
         }
 
-        pub(super) fn set_visible(&self, visible: bool) {
+        pub(super) fn sync_visibility(&mut self, requested: Option<bool>) {
             let Ok(mut slot) = self.slot.lock() else {
                 return;
             };
-            if slot.visible == visible {
-                return;
-            }
+            let visible = requested.unwrap_or(slot.visible);
+            let changed = slot.visible != visible;
             slot.visible = visible;
-            if slot.controller != 0 && slot.phase != ComPhase::Closed {
-                let ctrl = slot.controller as *mut c_void;
-                drop(slot);
+            let ready = slot.phase == ComPhase::Ready;
+            let ctrl = slot.controller as *mut c_void;
+            drop(slot);
+            if changed && !ctrl.is_null() {
                 unsafe {
                     let _ = (vtbl_of::<ICoreWebView2ControllerVtbl>(ctrl).put_is_visible)(
                         ctrl,
                         if visible { 1 } else { 0 },
                     );
                 }
+            }
+            self.stage.show(ready && visible);
+        }
+
+        pub(super) fn post_fullscreen(&self, active: bool) {
+            if let Ok(slot) = self.slot.lock() {
+                let webview = slot.webview as *mut c_void;
+                drop(slot);
+                unsafe { post_fullscreen(webview, active) };
             }
         }
 
@@ -3894,6 +4107,7 @@ impl LyricsWebViewHost {
                 entry_url.clone(),
                 allowed_prefix,
                 cmd_tx,
+                Arc::clone(&bridge.shared.fullscreen),
             ) {
                 Ok(c) => c,
                 Err(reason) => {
@@ -3983,6 +4197,11 @@ impl LyricsWebViewHost {
             match outcome {
                 None => self.last_state.clone(),
                 Some(((win32_com::ComPhase::Ready, browser_pid), plugin_id, runtime_version, url, _)) => {
+                    if !matches!(self.last_state, WebViewMountState::Mounted { .. }) {
+                        if let Some(active) = &mut self.session {
+                            active.com.sync_visibility(None);
+                        }
+                    }
                     self.last_state = WebViewMountState::Mounted {
                         plugin_id,
                         runtime_version,
@@ -4076,7 +4295,7 @@ impl LyricsWebViewHost {
     /// Resizes the live `WebView2` controller bounds (or queues the bounds while mounting).
     pub fn set_bounds(&mut self, bounds: WebViewBounds) {
         #[cfg(target_os = "windows")]
-        if let Some(ref active) = self.session {
+        if let Some(ref mut active) = self.session {
             active.com.set_bounds(bounds);
         }
         #[cfg(not(target_os = "windows"))]
@@ -4086,11 +4305,56 @@ impl LyricsWebViewHost {
     /// Shows or hides the live `WebView2` controller.
     pub fn set_visible(&mut self, visible: bool) {
         #[cfg(target_os = "windows")]
-        if let Some(ref active) = self.session {
-            active.com.set_visible(visible);
+        if let Some(ref mut active) = self.session {
+            active.com.sync_visibility(Some(visible));
         }
         #[cfg(not(target_os = "windows"))]
         let _ = visible;
+    }
+
+    pub(crate) fn set_fullscreen(&self, active: bool) {
+        if let Some(session) = &self.session {
+            if session.bridge.shared.fullscreen.set(active) {
+                #[cfg(target_os = "windows")]
+                session.com.post_fullscreen(active);
+            }
+        }
+    }
+
+    pub(crate) fn take_fullscreen_exit(&self) -> bool {
+        self.session.as_ref().is_some_and(|s| s.bridge.shared.fullscreen.take_exit())
+    }
+
+    /// Native menus must keep receiving input over a still-live browser.
+    pub(crate) fn block_stage_input(&mut self, blocked: bool) {
+        #[cfg(target_os = "windows")]
+        if let Some(active) = &mut self.session {
+            active.com.stage.block_input(blocked);
+        }
+        #[cfg(not(target_os = "windows"))]
+        let _ = blocked;
+    }
+
+    pub(crate) fn record_legacy_menu(
+        &mut self,
+        submenu: bool,
+        rect: crate::theme::RectF,
+        radius: f32,
+        scale: f32,
+    ) {
+        #[cfg(target_os = "windows")]
+        if let Some(active) = &mut self.session {
+            active.com.stage.record_menu(submenu, rect, radius, scale);
+        }
+        #[cfg(not(target_os = "windows"))]
+        let _ = (submenu, rect, radius, scale);
+    }
+
+    pub(crate) fn finish_legacy_menus(&mut self) {
+        #[cfg(target_os = "windows")]
+        if let Some(active) = &mut self.session {
+            active.com.stage.finish_menus();
+        }
     }
 
     /// Drains all queued commands received over WebSocket or `window.chrome.webview.postMessage`.
@@ -4100,6 +4364,11 @@ impl LyricsWebViewHost {
         };
         let mut out = Vec::new();
         while let Ok(cmd) = rx.try_recv() {
+            if matches!(cmd, WebViewLyricsCommand::FoliaHandwriting(_))
+                && self.active_plugin_id() != Some(FOLIA_WEBVIEW_PLUGIN_ID)
+            {
+                continue;
+            }
             out.push(cmd);
         }
         out
@@ -4270,6 +4539,40 @@ pub const AM_LYRICS_BRIDGE_JS: &str = r####"(function () {
       existing.__attachToken(lateToken);
     }
     return;
+  }
+
+  // The initial HTML already carries this state before plugin styles run.
+  // Ask again at DOM readiness to cover a native toggle during navigation.
+  var nativeView = window.chrome && window.chrome.webview;
+  if (nativeView && typeof nativeView.addEventListener === "function" &&
+      typeof nativeView.postMessage === "function" && window === window.top) {
+    function syncFullscreen() {
+      nativeView.postMessage("am-fullscreen-ready");
+    }
+    nativeView.addEventListener("message", function (event) {
+      var msg = event.data;
+      if (msg && msg.type === "am-fullscreen" && typeof msg.value === "boolean" &&
+          document.documentElement) {
+        document.documentElement.dataset.amFullscreen = String(msg.value);
+      }
+    });
+    if (document.readyState === "loading") {
+      document.addEventListener("DOMContentLoaded", syncFullscreen, { once: true });
+    } else {
+      syncFullscreen();
+    }
+    function exitFullscreen(event) {
+      if (!document.documentElement || document.documentElement.dataset.amFullscreen !== "true" ||
+          event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+      if (event.type === "keydown") {
+        if (event.key !== "Escape" && event.key !== "F11") return;
+      } else if (event.button !== 0) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      if (!event.repeat) nativeView.postMessage("am-exit-fullscreen");
+    }
+    window.addEventListener("keydown", exitFullscreen, true);
+    window.addEventListener("dblclick", exitFullscreen, true);
   }
 
   var listeners = {
@@ -5067,6 +5370,99 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::TcpStream as StdTcpStream;
 
+    #[test]
+    fn webview_overlay_folia_clock_uses_calibrated_position_and_resolved_fps() {
+        let clock = WebViewClockState::for_stage(
+            12.375, 180.0, true, 144, FOLIA_WEBVIEW_PLUGIN_ID, true,
+        );
+        assert_eq!(clock.acoustic_latency_ms, 0.0);
+        assert_eq!(clock.evaluate_ms(clock.anchor_unix_ms + 250.0), 12_625.0);
+        let json = serde_json::to_value(&clock).unwrap();
+        assert_eq!(json["displayFps"], 144);
+        assert_eq!(json["foliaHandwriting"], true);
+        let paused = WebViewClockState::for_stage(12.375, 180.0, false, 60, "other", true);
+        assert_eq!(paused.evaluate_ms(paused.anchor_unix_ms + 500.0), 12_375.0);
+        let json = serde_json::to_value(&paused).unwrap();
+        assert_eq!(json["displayFps"], 60);
+        assert!(json.get("foliaHandwriting").is_none());
+    }
+
+    #[test]
+    fn webview_overlay_folia_pref_requires_native_boolean_command() {
+        let on = r#"{"cmd":"folia_handwriting","enabled":true}"#;
+        assert_eq!(parse_stage_command(on, true), Some(WebViewLyricsCommand::FoliaHandwriting(true)));
+        assert_eq!(parse_command_json(on), None, "WebSocket can only send playback commands");
+        for invalid in [
+            r#"{"cmd":"folia_handwriting","enabled":"true"}"#,
+            r#"{"cmd":"folia_handwriting","enabled":1}"#,
+            r#"{"cmd":"folia_handwriting"}"#,
+        ] {
+            assert_eq!(parse_stage_command(invalid, true), None);
+        }
+        assert_eq!(parse_command_json(r#"{"cmd":"play"}"#), Some(WebViewLyricsCommand::Play));
+    }
+
+    #[test]
+    fn webview_overlay_legacy_payloads_and_public_source_names() {
+        let clock: WebViewClockState = serde_json::from_str(
+            r#"{"anchorPosMs":0,"anchorUnixMs":0,"playing":false,"paused":true,"acousticLatencyMs":0,"durationMs":0,"playbackRate":1}"#,
+        ).unwrap();
+        assert_eq!(clock.display_fps, None);
+        assert_eq!(clock.folia_handwriting, None);
+        let track: WebViewTrackState = serde_json::from_str(
+            r#"{"title":"Song","artist":"Artist","album":"","durationMs":2500}"#,
+        ).unwrap();
+        assert!(track.catalog_id.is_none());
+        let legacy: WebViewLyricsPayload =
+            serde_json::from_str(r#"{"hasWordSync":false,"lines":[]}"#).unwrap();
+        assert!(legacy.source_name.is_empty());
+        let mut doc = sample_parsed_lyrics();
+        doc.source_name = "Apple Music 逐词歌词".into();
+        let payload = WebViewLyricsPayload::from_parsed_lyrics(&doc);
+        assert_eq!(payload.source_name, doc.source_name);
+        assert_eq!(serde_json::to_value(payload).unwrap()["sourceName"], doc.source_name);
+        for sensitive in [r"C:\Users\private\demo.ttml", "https://host/song?token=secret", "secret.lrc"] {
+            doc.source_name = sensitive.to_string();
+            let json = serde_json::to_string(&WebViewLyricsPayload::from_parsed_lyrics(&doc)).unwrap();
+            assert!(!json.contains("private") && !json.contains("secret"));
+        }
+    }
+
+    #[test]
+    fn webview_overlay_fullscreen_is_exit_only_and_coalesces_requests() {
+        let mode = StageFullscreen::default();
+        assert!(!mode.request_exit(), "windowed plugins cannot enter fullscreen");
+        assert!(mode.set(true));
+        assert!(mode.request_exit());
+        assert!(!mode.request_exit(), "native and DOM handlers can see the same key");
+        assert!(!mode.set(true));
+        assert!(mode.take_exit());
+        assert!(!mode.take_exit());
+        assert!(mode.request_exit());
+        assert!(mode.set(false));
+        assert!(!mode.take_exit(), "discard stale requests on a host mode change");
+        assert!(!mode.request_exit());
+        assert!(parse_command_json(r#"{"cmd":"enter_fullscreen"}"#).is_none());
+        assert!(parse_command_json(r#"{"cmd":"exit_fullscreen"}"#).is_none());
+    }
+
+    #[test]
+    fn webview_overlay_fullscreen_state_precedes_plugin_scripts_and_styles() {
+        let html = "<!doctype html><HTML lang='zh'><head><style></style></head><body>歌词</body></html>";
+        for active in [true, false] {
+            let page = inject_bridge_script(html, "test", active);
+            let attr = format!(r#"data-am-fullscreen="{active}""#);
+            assert!(page.find(&attr).unwrap() < page.find("<style>").unwrap());
+            assert!(page.contains("lang='zh'"));
+            assert!(page.contains("歌词"));
+            assert_eq!(page.matches("am-lyrics-bridge.js").count(), 1);
+        }
+        let tagged = "<html><head><script src='/am-lyrics-bridge.js'></script></head></html>";
+        let page = inject_bridge_script(tagged, "test", true);
+        assert_eq!(page.matches("am-lyrics-bridge.js").count(), 1);
+        assert!(page.contains(r#"data-am-fullscreen="true""#));
+    }
+
     fn make_temp_dir(tag: &str) -> PathBuf {
         let seq = SESSION_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
@@ -5358,6 +5754,7 @@ mod tests {
             acoustic_latency_ms: 48.0,
             duration_ms: 180_000.0,
             playback_rate: 1.0,
+            ..WebViewClockState::default()
         };
         assert_eq!(paused.evaluate_ms(1_050_000.0), 12_345.0);
         let playing = WebViewClockState {
@@ -5537,6 +5934,8 @@ mod tests {
             acoustic_latency_ms: 35.0,
             duration_ms: 210_000.0,
             playback_rate: 1.0,
+            display_fps: Some(120),
+            folia_handwriting: Some(false),
         });
         server.push_track(WebViewTrackState {
             title: "Starlight".to_string(),
@@ -5544,6 +5943,7 @@ mod tests {
             album: "Night".to_string(),
             duration_ms: 210_000.0,
             cover_url: String::new(),
+            catalog_id: Some("10001234".to_string()),
         });
         server.set_cover(vec![0xFF, 0xD8, 0xFF, 0xE0, 9, 8], "image/jpeg");
         server.push_theme(WebViewThemeState {
@@ -5568,6 +5968,10 @@ mod tests {
         }
         assert_eq!(seen["clock"]["anchorPosMs"], 5000.0);
         assert_eq!(seen["clock"]["acousticLatencyMs"], 35.0);
+        assert_eq!(seen["clock"]["displayFps"], 120);
+        assert_eq!(seen["clock"]["foliaHandwriting"], false);
+        assert_eq!(seen["track"]["catalogId"], "10001234");
+        assert_eq!(seen["lyrics"]["sourceName"], "ttml");
         assert_eq!(seen["track"]["title"], "Starlight");
         assert!(seen["track"]["coverUrl"]
             .as_str()

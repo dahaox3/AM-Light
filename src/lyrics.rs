@@ -6028,7 +6028,21 @@ pub enum LyricsSourcePref {
     Lrclib,
 }
 
+/// A library identifier may be resolved by Apple's own library agent, never
+/// guessed from a title. Do not send synthetic IDs to Apple.
+pub(crate) fn exact_apple_lyrics_id(id: Option<&str>) -> bool {
+    let Some(id) = id.map(str::trim) else { return false };
+    if let Some(key) = id.strip_prefix("i.") {
+        return !key.is_empty() && key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_');
+    }
+    !id.is_empty() && id.bytes().all(|c| c.is_ascii_digit()) && id.bytes().any(|c| c != b'0')
+}
+
 impl LyricsSourcePref {
+    fn allow_translation_backfill(self) -> bool {
+        self != Self::AppleMusic
+    }
+
     pub const ALL: &'static [Self] = &[
         Self::Auto,
         Self::AppleMusic,
@@ -6173,7 +6187,7 @@ fn parse_best_amp_ttml_pair(
             }
             if base.is_syllable_synced {
                 // O(L + T) two-pointer backfill of localized translations from sorted `loc.lines`
-                // onto sorted syllable-synced `base.lines` within 1.0s
+                // onto the matching Apple line. A one-second window paired quick replies with adjacent lines.
                 let mut used = vec![false; loc.lines.len()];
                 let mut cursor = 0usize;
                 let mut prev_t = f64::NEG_INFINITY;
@@ -6181,8 +6195,9 @@ fn parse_best_amp_ttml_pair(
                     if bl.translation.is_some() {
                         continue;
                     }
-                    let min_t = bl.start_sec - 1.0;
-                    let max_t = bl.start_sec + 1.0;
+                    let tolerance = 0.15_f64;
+                    let min_t = bl.start_sec - tolerance;
+                    let max_t = bl.start_sec + tolerance;
                     if bl.start_sec < prev_t {
                         cursor = loc.lines.partition_point(|ll| ll.start_sec < min_t);
                     } else {
@@ -6198,7 +6213,7 @@ fn parse_best_amp_ttml_pair(
                     while idx < loc.lines.len() && loc.lines[idx].start_sec <= max_t {
                         if !used[idx] {
                             let diff = (loc.lines[idx].start_sec - bl.start_sec).abs();
-                            if diff <= 1.0 && best_tr.is_none_or(|(bd, _)| diff < bd) {
+                            if diff <= tolerance && best_tr.is_none_or(|(bd, _)| diff < bd) {
                                 best_tr = Some((diff, idx));
                             }
                         }
@@ -6521,7 +6536,7 @@ pub async fn fetch_lyrics_with_pref_ex(
     }
 
     match result {
-        Some(parsed) if crate::plugins::bridge::has_lyrics_transforms() => {
+        Some(parsed) if pref != LyricsSourcePref::AppleMusic && crate::plugins::bridge::has_lyrics_transforms() => {
             Some(crate::plugins::bridge::apply_plugin_lyrics_transforms(parsed).await)
         }
         other => other,
@@ -6923,6 +6938,8 @@ async fn fetch_lyrics_with_pref_ex_inner(
         .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
     {
         Some(digits) => Some(digits.to_string()),
+        None if pref == LyricsSourcePref::AppleMusic
+            && adam_id.as_deref().is_some_and(|s| s.trim().starts_with("i.")) => None,
         None if try_am || try_amll => {
             resolve_numeric_catalog_adam_id_ex(
                 &title,
@@ -6950,7 +6967,8 @@ async fn fetch_lyrics_with_pref_ex_inner(
                     "Apple Music 逐词歌词",
                 ) {
                     if parsed.is_syllable_synced {
-                        if parsed.lines.iter().all(|l| l.translation.is_none())
+                        if pref.allow_translation_backfill()
+                            && parsed.lines.iter().all(|l| l.translation.is_none())
                             && !title.trim().is_empty()
                         {
                             backfill_netease_translations_ex(
@@ -7031,7 +7049,8 @@ async fn fetch_lyrics_with_pref_ex_inner(
                         parsed.source_name = "Apple Music 同步歌词".to_string();
                     }
                     if parsed.is_syllable_synced || pref == LyricsSourcePref::AppleMusic {
-                        if parsed.lines.iter().all(|l| l.translation.is_none())
+                        if pref.allow_translation_backfill()
+                            && parsed.lines.iter().all(|l| l.translation.is_none())
                             && !title.trim().is_empty()
                         {
                             backfill_netease_translations_ex(
@@ -7073,7 +7092,8 @@ async fn fetch_lyrics_with_pref_ex_inner(
                         parsed.source_name = "AMLL 同步歌词".to_string();
                     }
                     if parsed.is_syllable_synced || pref == LyricsSourcePref::AmllDb {
-                        if parsed.lines.iter().all(|l| l.translation.is_none())
+                        if pref.allow_translation_backfill()
+                            && parsed.lines.iter().all(|l| l.translation.is_none())
                             && !title.trim().is_empty()
                         {
                             backfill_netease_translations_ex(
@@ -7233,7 +7253,8 @@ async fn fetch_lyrics_with_pref_ex_inner(
     }
 
     if let Some(mut fb) = line_fallback {
-        if fb.lines.iter().all(|l| l.translation.is_none())
+        if pref.allow_translation_backfill()
+            && fb.lines.iter().all(|l| l.translation.is_none())
             && fb.source_name.starts_with("Apple Music")
             && !title.trim().is_empty()
         {
@@ -9626,6 +9647,19 @@ mod bg_vocal_blur_regression_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn apple_edition_accepts_only_catalog_or_library_keys() {
+        for key in ["269573341", "i.Xx-8_y"] {
+            assert!(exact_apple_lyrics_id(Some(key)));
+        }
+        for key in ["", " ", "0", "i.", "i.//", "local:17", "ne:123", "meta:t|artist", "42x"] {
+            assert!(!exact_apple_lyrics_id(Some(key)));
+        }
+        assert!(!exact_apple_lyrics_id(None));
+        assert!(!LyricsSourcePref::AppleMusic.allow_translation_backfill());
+        assert!(LyricsSourcePref::Auto.allow_translation_backfill());
+    }
 
     #[test]
     fn ttml_preserves_source_translation_and_inline_language_ranges() {

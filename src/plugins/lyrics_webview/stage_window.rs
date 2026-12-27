@@ -1,0 +1,340 @@
+//! A host-owned input boundary for the windowed WebView2 controller.
+//! Keep all HWND operations on the UI thread and outside the COM session lock.
+
+use super::WebViewBounds;
+use crate::theme::RectF;
+use windows::core::w;
+use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Gdi::{
+    CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, SetWindowRgn, RGN_DIFF, RGN_ERROR,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DestroyWindow, GetForegroundWindow, IsChild, SetWindowPos, ShowWindow,
+    SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOWNA, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct MenuShape {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    diameter: i32,
+}
+
+impl MenuShape {
+    fn from_dips(stage: WebViewBounds, rect: RectF, radius: f32, scale: f32) -> Option<Self> {
+        // Translate the complete outline before clipping. Intersecting the menu and
+        // stage first would introduce spurious rounded corners at the control bar.
+        let left = (rect.x * scale).floor() as i32 - stage.x;
+        let top = (rect.y * scale).floor() as i32 - stage.y;
+        let right = (rect.right() * scale).ceil() as i32 - stage.x;
+        let bottom = (rect.bottom() * scale).ceil() as i32 - stage.y;
+        if left >= stage.width || top >= stage.height || right <= 0 || bottom <= 0
+            || right <= left || bottom <= top
+        {
+            return None;
+        }
+        let diameter = ((2.0 * radius * scale).round() as i32)
+            .clamp(0, (right - left).min(bottom - top));
+        Some(Self { left, top, right, bottom, diameter })
+    }
+}
+
+type MenuShapes = [Option<MenuShape>; 2];
+
+pub(super) struct StageWindow {
+    owner: isize,
+    hwnd: isize,
+    bounds: WebViewBounds,
+    visible: bool,
+    input_blocked: bool,
+    pending: MenuShapes,
+    applied: Option<(WebViewBounds, MenuShapes)>,
+}
+
+impl StageWindow {
+    pub(super) fn create(owner: isize, bounds: WebViewBounds) -> Result<Self, String> {
+        // A dedicated parent avoids depending on Edge's private HWND names or
+        // disabling unrelated controls. It stays hidden until the controller is ready.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                w!("STATIC"),
+                w!(""),
+                WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+                bounds.x,
+                bounds.y,
+                bounds.width.max(0),
+                bounds.height.max(0),
+                Some(HWND(owner as _)),
+                None,
+                None,
+                None,
+            )
+        }.map_err(|e| format!("创建 WebView2 歌词舞台窗口失败: {e}"))?;
+        Ok(Self {
+            owner,
+            hwnd: hwnd.0 as isize,
+            bounds,
+            visible: false,
+            input_blocked: false,
+            pending: [None; 2],
+            applied: None,
+        })
+    }
+
+    pub(super) fn hwnd(&self) -> isize {
+        self.hwnd
+    }
+
+    pub(super) fn local_bounds(&self) -> WebViewBounds {
+        WebViewBounds::new(0, 0, self.bounds.width, self.bounds.height)
+    }
+
+    pub(super) fn set_bounds(&mut self, bounds: WebViewBounds) -> bool {
+        if self.bounds == bounds {
+            return false;
+        }
+        let moved = unsafe {
+            SetWindowPos(
+                HWND(self.hwnd as _),
+                None,
+                bounds.x,
+                bounds.y,
+                bounds.width.max(0),
+                bounds.height.max(0),
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            )
+        };
+        if moved.is_err() {
+            return false;
+        }
+        self.bounds = bounds;
+        true
+    }
+
+    pub(super) fn show(&mut self, visible: bool) {
+        if self.visible != visible {
+            self.visible = visible;
+            unsafe {
+                let _ = ShowWindow(HWND(self.hwnd as _), if visible { SW_SHOWNA } else { SW_HIDE });
+            }
+        }
+    }
+
+    pub(super) fn block_input(&mut self, blocked: bool) {
+        if self.input_blocked == blocked {
+            return;
+        }
+        self.input_blocked = blocked;
+        unsafe {
+            let owner = HWND(self.owner as _);
+            // Disabled children are skipped by Win32 hit testing, including clicks
+            // outside the menu and in the hover corridor to a cascading submenu.
+            let _ = EnableWindow(HWND(self.hwnd as _), !blocked);
+            if blocked && GetForegroundWindow() == owner {
+                // The browser may still own keyboard focus after a lyric seek.
+                let _ = SetFocus(Some(owner));
+            }
+        }
+    }
+
+    pub(super) fn record_menu(&mut self, submenu: bool, rect: RectF, radius: f32, scale: f32) {
+        self.pending[usize::from(submenu)] = MenuShape::from_dips(self.bounds, rect, radius, scale);
+    }
+
+    /// Legacy HWND swap chains have no per-pixel alpha. Expose just the animated
+    /// menu silhouettes in the host beneath the browser, then restore the full stage.
+    pub(super) fn finish_menus(&mut self) {
+        let shapes = std::mem::take(&mut self.pending);
+        let next = shapes.iter().any(Option::is_some).then_some((self.bounds, shapes));
+        if self.applied == next {
+            return;
+        }
+        let hwnd = HWND(self.hwnd as _);
+        unsafe {
+            if next.is_none() {
+                if SetWindowRgn(hwnd, None, true) != 0 {
+                    self.applied = None;
+                }
+                return;
+            }
+            let region = CreateRectRgn(0, 0, self.bounds.width, self.bounds.height);
+            if region.is_invalid() {
+                return;
+            }
+            for m in shapes.into_iter().flatten() {
+                let cut = CreateRoundRectRgn(
+                    m.left, m.top, m.right, m.bottom, m.diameter, m.diameter,
+                );
+                if cut.is_invalid() {
+                    let _ = DeleteObject(region.into());
+                    return;
+                }
+                let result = CombineRgn(Some(region), Some(region), Some(cut), RGN_DIFF);
+                let _ = DeleteObject(cut.into());
+                if result == RGN_ERROR {
+                    let _ = DeleteObject(region.into());
+                    return;
+                }
+            }
+            // Win32 takes ownership only after a successful SetWindowRgn.
+            if SetWindowRgn(hwnd, Some(region), true) != 0 {
+                self.applied = next;
+            } else {
+                let _ = DeleteObject(region.into());
+            }
+        }
+    }
+}
+
+impl Drop for StageWindow {
+    fn drop(&mut self) {
+        unsafe {
+            let child = HWND(self.hwnd as _);
+            if IsChild(HWND(self.owner as _), child).as_bool() {
+                let _ = DestroyWindow(child);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::{GetWindowRgn, PtInRegion};
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+    use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        ChildWindowFromPointEx, GetWindowLongPtrW, IsWindow, CWP_SKIPDISABLED, GWL_STYLE,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
+    };
+
+    struct HiddenPlayer(HWND);
+
+    impl HiddenPlayer {
+        fn new() -> Self {
+            unsafe {
+                CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+                Self(CreateWindowExW(
+                    WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                    w!("STATIC"), w!(""), WS_POPUP, -32000, -32000, 800, 600,
+                    None, None, None, None,
+                ).unwrap())
+            }
+        }
+    }
+
+    impl Drop for HiddenPlayer {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = DestroyWindow(self.0);
+                CoUninitialize();
+            }
+        }
+    }
+
+    #[test]
+    fn webview_overlay_routes_input_without_hiding_stage_and_releases_hwnd() {
+        let parent = HiddenPlayer::new();
+        let mut stage = StageWindow::create(
+            parent.0.0 as isize, WebViewBounds::new(10, 90, 700, 400),
+        ).unwrap();
+        stage.show(true);
+        let child = HWND(stage.hwnd() as _);
+        for blocked in [false, true, true, false, true, false] {
+            stage.block_input(blocked);
+            unsafe {
+                assert_eq!(IsWindowEnabled(child).as_bool(), !blocked);
+                assert_ne!(GetWindowLongPtrW(child, GWL_STYLE) & WS_VISIBLE.0 as isize, 0);
+                assert_eq!(
+                    ChildWindowFromPointEx(parent.0, POINT { x: 300, y: 150 }, CWP_SKIPDISABLED),
+                    if blocked { parent.0 } else { child },
+                );
+            }
+        }
+        drop(stage);
+        assert!(!unsafe { IsWindow(Some(child)) }.as_bool());
+    }
+
+    #[test]
+    fn webview_overlay_legacy_clips_both_rounded_menus_and_restores_stage() {
+        let parent = HiddenPlayer::new();
+        let mut stage = StageWindow::create(
+            parent.0.0 as isize, WebViewBounds::new(0, 90, 750, 420),
+        ).unwrap();
+        let child = HWND(stage.hwnd() as _);
+        let main = RectF::new(200.0, 120.0, 140.0, 250.0);
+        let sub = RectF::new(350.0, 200.0, 100.0, 90.0);
+        let visible = |x, y| unsafe {
+            let region = CreateRectRgn(0, 0, 1, 1);
+            let clipped = GetWindowRgn(child, region) != RGN_ERROR;
+            let result = !clipped || PtInRegion(region, x, y).as_bool();
+            let _ = DeleteObject(region.into());
+            result
+        };
+        for _ in 0..2 {
+            stage.record_menu(false, main, 28.0, 1.5);
+            stage.record_menu(true, sub, 22.0, 1.5);
+            stage.finish_menus();
+            assert!(visible(300, 90), "rounded corner must retain the lyrics");
+            assert!(!visible(360, 120), "main menu uses stage-local pixels");
+            assert!(!visible(360, 419), "the main menu extends below the stage");
+            assert!(visible(518, 270), "gap between menus must retain the lyrics");
+            assert!(!visible(600, 260), "submenu");
+            stage.record_menu(false, main, 28.0, 1.5);
+            stage.finish_menus();
+            assert!(visible(600, 260));
+            assert!(!visible(360, 120));
+            stage.finish_menus();
+            assert!(visible(360, 120));
+        }
+        assert!(stage.set_bounds(WebViewBounds::new(12, 130, 780, 400)));
+        assert_eq!(stage.local_bounds(), WebViewBounds::new(0, 0, 780, 400));
+        stage.record_menu(false, main, 28.0, 2.25);
+        stage.finish_menus();
+        assert!(visible(360, 120));
+        assert!(!visible(580, 200));
+    }
+
+    #[test]
+    fn webview_overlay_player_composites_alpha_without_dpi_seams() {
+        use crate::d2d_renderer::D2DRenderer;
+        use crate::theme::Color;
+
+        let parent = HiddenPlayer::new();
+        let mut renderer = D2DRenderer::new_for_player(parent.0, 480, 320, 2.25).unwrap();
+        if !renderer.premultiplied_swapchain {
+            eprintln!("DirectComposition unavailable, legacy HWND test covers this environment");
+            return;
+        }
+        assert!(renderer.composes_above_children);
+        for menu in [false, true, false, true] {
+            renderer.begin_draw(Color::rgb(8, 10, 16));
+            renderer.reveal_child_window(7, 31, 462, 240);
+            if menu {
+                renderer.fill_rounded_rect(
+                    RectF::new(40.0, 40.0, 80.0, 50.0), 12.0, Color::rgba(30, 30, 35, 0.85),
+                );
+            }
+            unsafe { renderer.dc.EndDraw(None, None).unwrap() };
+            let (width, _, pixels) = renderer.readback_backbuffer_bgra().unwrap();
+            let alpha = |x: u32, y: u32| pixels[((y * width + x) * 4 + 3) as usize];
+            assert_eq!(alpha(7, 31), 0);
+            assert_eq!(alpha(468, 270), 0);
+            assert_eq!(alpha(6, 31), 255);
+            assert_eq!(alpha(7, 30), 255);
+            assert_eq!(alpha(469, 270), 255);
+            assert_eq!(alpha(468, 271), 255);
+            assert_eq!(alpha(90, 90), 0, "rounded menu corner");
+            if menu {
+                assert!((210..=225).contains(&alpha(180, 135)));
+            } else {
+                assert_eq!(alpha(180, 135), 0);
+            }
+        }
+    }
+}

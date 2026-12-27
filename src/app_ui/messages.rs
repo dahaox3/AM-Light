@@ -4842,6 +4842,7 @@ impl AppUi {
             }
             // Preserve currently displayed lyrics smoothly while upgrading key (`meta:` -> `id:` or `i.xxx` -> `storeAdamID`) on the same song
             let saved_same_song_lyrics = if !track_meta_changed
+                && self.resolved_lyrics_source() != lyrics::LyricsSourcePref::AppleMusic
                 && !self.smtc.title.is_empty()
                 && self.current_lyrics.is_some()
             {

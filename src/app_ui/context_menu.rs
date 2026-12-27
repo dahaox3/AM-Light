@@ -1,4 +1,53 @@
 use super::*;
+use crate::lyrics_view::{draw_lyrics_panel, LYRICS_CONTROL_LABEL};
+
+const LYRICS_MENU_TINT: Color = Color::rgba(43, 43, 47, 0.88);
+
+fn draw_menu_divider(
+    r: &D2DRenderer,
+    from_lyrics: bool,
+    x0: f32,
+    x1: f32,
+    y: f32,
+    color: Color,
+) {
+    if from_lyrics {
+        let dpi = r.dpi_scale.max(1.0);
+        let center = ((y * dpi - 0.5).round() + 0.5) / dpi;
+        r.draw_line(x0, center, x1, center, Color::rgba(255, 255, 255, 0.14), 1.0 / dpi);
+    } else {
+        r.draw_line(x0, y, x1, y, color, 1.0);
+    }
+}
+
+fn draw_context_surface(
+    r: &mut D2DRenderer,
+    pose: &LiquidGlassMorePose,
+    from_lyrics: bool,
+    glass_off: bool,
+) {
+    if from_lyrics && !glass_off {
+        draw_lyrics_panel(
+            r,
+            pose.rect,
+            pose.radius,
+            LYRICS_MENU_TINT,
+            pose.alpha,
+            pose.shadow_scale,
+            pose.blur_boost,
+            glass_off,
+        );
+    } else {
+        r.draw_liquid_glass_more_popover(
+            pose.rect,
+            pose.radius,
+            pose.alpha,
+            pose.shadow_scale,
+            pose.blur_boost,
+            glass_off,
+        );
+    }
+}
 
 const DL_LOCKED_HINT: &str = "已锁定（鼠标穿透）";
 /// Measures of the menu that switches the source.
@@ -1033,6 +1082,7 @@ impl AppUi {
                 !sub_want,
                 !is_closing && sub_want,
                 self.menu_turns.more_submenu,
+                false,
                 &mut sy,
             );
             self.more_popover_submenu_scroll_y = sy;
@@ -2676,9 +2726,14 @@ impl AppUi {
                     disabled: !has_track,
                 });
                 items.push(CtxMenuItem::LyricsOffsetStepper);
+                let source_label = if self.resolved_lyrics_source() == lyrics::LyricsSourcePref::AppleMusic {
+                    "仅 Apple Music"
+                } else {
+                    self.lyrics_view.source_pref.label()
+                };
                 items.push(CtxMenuItem::IconAction {
                     icon: SfIcon::LyricsBubble,
-                    label: format!("歌词来源：{}", self.lyrics_view.source_pref.label()),
+                    label: format!("歌词来源：{}", source_label),
                     action: Some(UiAction::CycleLyricsSourceFromMenu),
                     accent: false,
                     toggle_state: None,
@@ -3249,14 +3304,12 @@ impl AppUi {
             is_closing,
             &self.menu_turns.context,
         );
-        r.draw_liquid_glass_more_popover(
-            pose.rect,
-            pose.radius,
-            pose.alpha,
-            pose.shadow_scale,
-            pose.blur_boost,
-            self.glass_off(),
-        );
+        if !r.composes_above_children && self.lyrics_webview_host.is_mounted() {
+            self.lyrics_webview_host.record_legacy_menu(
+                false, pose.rect, pose.radius, r.dpi_scale,
+            );
+        }
+        draw_context_surface(r, &pose, cm.from_lyrics, self.glass_off());
         if pose.alpha <= 0.015 {
             if cm.from_lyrics {
                 r.set_light_mode(prev_r_light);
@@ -3327,13 +3380,13 @@ impl AppUi {
                         } else {
                             Theme::separator()
                         };
-                        r.draw_line(
+                        draw_menu_divider(
+                            r,
+                            cm.from_lyrics,
                             menu_r.x + inset_x,
-                            cy + div_h * 0.5,
                             menu_r.right() - inset_x,
                             cy + div_h * 0.5,
                             div_col,
-                            1.0,
                         );
                     }
                     cy += div_h;
@@ -3393,10 +3446,10 @@ impl AppUi {
                         .is_some_and(|hr| hr.contains(self.mouse_pos.0, self.mouse_pos.1));
                     r.fill_rounded_rect(minus_r, 7.5, step_fill(minus_hov));
                     r.draw_text(
-                        "-",
+                        if cm.from_lyrics { "−" } else { "-" },
                         minus_r,
                         14.0,
-                        700,
+                        if cm.from_lyrics { 600 } else { 700 },
                         Theme::text_primary(),
                         TextAlign::Center,
                         true,
@@ -3434,7 +3487,7 @@ impl AppUi {
                         &off_txt,
                         val_r,
                         12.0,
-                        600,
+                        if cm.from_lyrics { 500 } else { 600 },
                         if off_nonzero {
                             Theme::accent().lerp(Theme::text_primary(), 0.25)
                         } else {
@@ -3458,7 +3511,7 @@ impl AppUi {
                         "+",
                         plus_r,
                         14.0,
-                        700,
+                        if cm.from_lyrics { 600 } else { 700 },
                         Theme::text_primary(),
                         TextAlign::Center,
                         true,
@@ -3527,6 +3580,8 @@ impl AppUi {
                         Theme::text_primary().with_alpha(0.36)
                     } else if accent {
                         Theme::accent()
+                    } else if cm.from_lyrics {
+                        LYRICS_CONTROL_LABEL
                     } else {
                         Theme::text_primary()
                     };
@@ -3786,6 +3841,7 @@ impl AppUi {
                     !sub_want,
                     !is_closing && sub_want,
                     self.menu_turns.context_submenu,
+                    cm.from_lyrics,
                     &mut cm.submenu_scroll_y,
                 );
                 cm.submenu_max_scroll_y = max_sy;
@@ -3823,6 +3879,7 @@ impl AppUi {
         is_closing: bool,
         emit_hits: bool,
         turn: MenuTurn,
+        from_lyrics: bool,
         scroll_y: &mut f32,
     ) -> (RectF, f32) {
         let has_icons = items
@@ -3909,14 +3966,12 @@ impl AppUi {
         let morph_anchor = RectF::new(edge_x, anchor_row.y, 20.0, anchor_row.h.max(24.0));
         let pose =
             compute_turned_menu_pose(sub_r, morph_anchor, r.menu_radius(24.0), open_t, is_closing, &turn);
-        r.draw_liquid_glass_more_popover(
-            pose.rect,
-            pose.radius,
-            pose.alpha,
-            pose.shadow_scale,
-            pose.blur_boost,
-            self.glass_off(),
-        );
+        if !r.composes_above_children && self.lyrics_webview_host.is_mounted() {
+            self.lyrics_webview_host.record_legacy_menu(
+                true, pose.rect, pose.radius, r.dpi_scale,
+            );
+        }
+        draw_context_surface(r, &pose, from_lyrics, self.glass_off());
         if pose.alpha <= 0.015 {
             return (sub_r, max_scroll_y);
         }
@@ -4015,13 +4070,13 @@ impl AppUi {
                 }
                 CascadingSubmenuItem::Divider => {
                     if !clipped || (cy + div_h >= clip_r.y && cy <= clip_r.bottom()) {
-                        r.draw_line(
+                        draw_menu_divider(
+                            r,
+                            from_lyrics,
                             sub_r.x + 18.0,
-                            cy + div_h * 0.5,
                             sub_r.right() - 18.0,
                             cy + div_h * 0.5,
                             sub_div_col,
-                            1.0,
                         );
                     }
                     cy += div_h;
@@ -4061,7 +4116,7 @@ impl AppUi {
                         };
                         r.fill_menu_row(rr, pill_col);
                     }
-                    let fg = Theme::text_primary();
+                    let fg = if from_lyrics { LYRICS_CONTROL_LABEL } else { Theme::text_primary() };
                     if toggle_state.unwrap_or(*selected) {
                         r.draw_menu_mark(rr, fg);
                     }

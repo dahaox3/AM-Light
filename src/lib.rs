@@ -4352,7 +4352,7 @@ mod win_app {
             let h_px = (rc.bottom - rc.top).max(64) as u32;
             let scale = dpi_scale_for_hwnd(hwnd);
 
-            let renderer = match D2DRenderer::new(hwnd, w_px, h_px, scale) {
+            let renderer = match D2DRenderer::new_for_player(hwnd, w_px, h_px, scale) {
                 Ok(r) => r,
                 Err(e) => {
                     let _modal = watchdog::enter_modal_pause();
