@@ -1484,6 +1484,7 @@ impl AppUi {
         {
             self.visible_home_motion_urls.clear();
             self.visible_home_motion_targets.clear();
+            self.visible_home_hd_picks.clear();
             self.prefetch_home_motion_targets.clear();
             if !motion_on
                 || self.minimal_mode
@@ -2504,7 +2505,7 @@ impl AppUi {
                 && self.last_home_scroll_at.elapsed() >= std::time::Duration::from_millis(80);
             if uncached_settled {
                 self.motion_art
-                    .sync_visible_urls_with_targets(&self.visible_home_motion_targets);
+                    .sync_visible_urls_with_picks(&self.visible_home_motion_targets, &self.visible_home_hd_picks);
                 self.motion_art
                     .sync_prefetch_urls(&self.prefetch_home_motion_targets);
             } else {
@@ -2515,7 +2516,12 @@ impl AppUi {
                         + self.prefetch_home_motion_targets.len(),
                 );
                 for (u, target_px) in &self.visible_home_motion_targets {
-                    if self.motion_art.is_url_cached_ready_nonblocking(u)
+                    let lookup_px = if self.visible_home_hd_picks.contains(u.trim()) {
+                        *target_px
+                    } else {
+                        512
+                    };
+                    if self.motion_art.is_url_cached_ready_nonblocking_for_target(u, lookup_px)
                         || self.motion_art.latest_frame_for_url(u).is_some()
                     {
                         immediate_visible.push((u.clone(), *target_px));
@@ -2529,7 +2535,7 @@ impl AppUi {
                     }
                 }
                 self.motion_art
-                    .sync_visible_urls_with_targets(&immediate_visible);
+                    .sync_visible_urls_with_picks(&immediate_visible, &self.visible_home_hd_picks);
                 self.motion_art.sync_prefetch_urls(&active_prefetch);
             }
         }

@@ -601,6 +601,7 @@ impl AppUi {
         if !hero {
             let hero_dim = if self.settings.aggressive_memory_release { 512u32 } else { 720u32 };
             if self.pending_art.contains(&format!("true:{hero_dim}:{stem}"))
+                || self.pending_art.contains(&format!("true:1024:{stem}"))
                 || self.pending_art.contains(&format!(
                     "true:{}:{stem}",
                     d2d_renderer::MAX_UNCOMPRESSED_HERO_DECODE_DIM
@@ -688,6 +689,9 @@ impl AppUi {
                         Self::post_ui_wake(hwnd);
                     } else {
                         let _ = tx.send(AsyncMsg::ArtworkFailed { req_key });
+                        if hero && max_dim > 720 {
+                            Self::post_ui_wake(hwnd);
+                        }
                     }
                 }
                 Err(e) if e == "CANCELLED" => {
@@ -695,6 +699,9 @@ impl AppUi {
                 }
                 Err(_) => {
                     let _ = tx.send(AsyncMsg::ArtworkFailed { req_key });
+                    if hero && max_dim > 720 {
+                        Self::post_ui_wake(hwnd);
+                    }
                 }
             }
         });
@@ -1328,6 +1335,7 @@ impl AppUi {
         self.last_detail_motion_url = None;
         self.visible_home_motion_urls.clear();
         self.visible_home_motion_targets.clear();
+        self.visible_home_hd_picks.clear();
         self.prefetch_home_motion_targets.clear();
         self.rendered_home_motion_urls.clear();
         self.rendered_home_motion_cards.clear();

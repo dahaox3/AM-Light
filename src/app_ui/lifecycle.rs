@@ -627,6 +627,7 @@ impl AppUi {
             motion_art: MotionArtManager::new(),
             visible_home_motion_urls: Vec::with_capacity(MAX_VIEWPORT_SLOTS),
             visible_home_motion_targets: Vec::with_capacity(MAX_VIEWPORT_SLOTS),
+            visible_home_hd_picks: HashSet::with_capacity(4),
             prefetch_home_motion_targets: Vec::with_capacity(32),
             rendered_home_motion_urls: Vec::with_capacity(MAX_VIEWPORT_SLOTS),
             rendered_home_motion_cards: Vec::with_capacity(MAX_VIEWPORT_SLOTS),
