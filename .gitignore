@@ -1,0 +1,15 @@
+# Build and local preview output
+/node_modules/
+/dist2/
+/checks/
+/export/
+*.log
+*.zip
+
+# Personal handwriting data is not distributed with the plugin
+private/
+*.bin
+*.dat
+*.asar
+.env
+.env.*

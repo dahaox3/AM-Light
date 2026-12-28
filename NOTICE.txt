@@ -1,0 +1,23 @@
+Folia · 流光 for AM-Light main 0d38f49 + local enhancements  |  local independent adaptation  |  2026-12-28
+Folia v0.8.6, Folia contributors, AGPL-3.0. Copyright remains with its authors.
+https://github.com/chthollyphile/folia-major/tree/770fe5c925249bd1ae43b91cf067cfd819c777ed
+Source for the plugin and offline preview, including build scripts, is provided in
+AM-Light-Folia-源码.zip. See README.md in that archive for build instructions.
+Modifications as of 2026-12-28 include a WebView adapter, clock, permissions-limited host
+bindings, local asset URLs, paused-state initialization, settings, preview and test harness.
+This is an independent plugin for the AM-Light fork. Its renderer does not control audio.
+
+The plugin's WebView interface is provided at runtime by AM-Light. The test bridge is copied
+under the MIT license. Copyright (c) 2026 N20xDuli. See licenses/AM-Light-MIT.txt.
+https://github.com/dahaox3/AM-Light/tree/eb44d1588616c32178fb212322c7b24762170e06
+
+See licenses/ for the Noto Serif SC and Fusion Pixel Font OFL notices, original
+Metaphor attribution (AGPL option), raindrop and ASCII effect licenses, third-party
+modules with their NOTICE texts, and the separate AnimCJK stroke data terms (Arphic
+Public License). The offline preview includes the same license files in 来源与许可.
+
+Optional local handwriting model files full6 and own2 by lantudou are external data,
+not part of this package or its AGPL code. No model redistribution or commercial use
+is provided by this project. No official Folia permissions are transferred.
+https://huggingface.co/lantudou/bihua
+https://creativecommons.org/licenses/by-nc-nd/4.0/

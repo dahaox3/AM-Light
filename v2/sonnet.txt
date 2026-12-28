@@ -1,0 +1,12 @@
+const textures = new Map();
+         const pool = new SonnetTexturePool(
+           async (url:string)=>{
+             if(!url.startsWith('data:image/'))return pixi.Assets.load(url);
+             const img=new Image();img.src=url;await img.decode();
+             const can=document.createElement('canvas');
+             can.width=img.naturalWidth;can.height=img.naturalHeight;
+             can.getContext('2d')!.drawImage(img,0,0,can.width,can.height);
+             const texture=pixi.Texture.from(can);textures.set(url,texture);return texture;
+           },
+           async (url:string)=>{const tex=textures.get(url);if(tex){tex.destroy(true);textures.delete(url)}else await pixi.Assets.unload(url)}
+         );

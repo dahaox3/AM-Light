@@ -1,0 +1,14 @@
+{
+  "full6": {
+    "file": "strokes-full6-wgsl.bin",
+    "bytes": 19608698,
+    "sha256": "24361ecb2f048fe91a188018644090b2d39f09a239cd771c3ab89d87861c142c",
+    "parts": 2
+  },
+  "own2": {
+    "file": "strokes-own2-wgsl.bin",
+    "bytes": 4009690,
+    "sha256": "0dff64ec6b9a51b1782b2acebf358476aaa025b1c06fea9df0de388908404825",
+    "parts": 1
+  }
+}

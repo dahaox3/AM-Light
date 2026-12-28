@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "id": "local.folia-luminous",
+  "name": "Folia · 流光",
+  "version": "0.5.3",
+  "author": "Folia contributors / local adaptation",
+  "description": "基于 Folia 0.8.6 的 20 种歌词样式，默认流光。跟随宿主帧率，提供纯净全屏、词源、时间微调、翻译和音译。只渲染歌词，不控制播放。",
+  "kind": "lyrics_web_view",
+  "capabilities": [
+    "lyrics_web_view"
+  ],
+  "entry": "index.html"
+}

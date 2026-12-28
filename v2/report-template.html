@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>流光 ｜ Folia 与 AM-Light 逐帧对照</title>
+<style>
+:root{color-scheme:dark;--t:#f3f1f6;--s:#b0b4c5;--l:#313542;--b:#11141d;--mint:#91e8ce;--pink:#fbc59d}
+*{box-sizing:border-box}body{margin:0;background:#0d0f16;color:var(--t);font:16px/1.7 "Segoe UI","Microsoft YaHei",sans-serif;-webkit-font-smoothing:antialiased}
+main{max-width:1450px;padding:44px clamp(18px,5vw,80px) 70px;margin:auto}
+.top{display:flex;align-items:center;justify-content:space-between;gap:15px;flex-wrap:wrap;border-bottom:1px solid var(--l);padding-bottom:22px}
+.brand{display:flex;align-items:center;gap:14px;letter-spacing:.125em;font-size:14px;font-weight:660}
+.brand i{display:inline-block;width:25px;height:25px;background:radial-gradient(at 30% 25%,#fff9ed,#ffd1a6 28%,#957ac2 66%,#25283c);box-shadow:0 0 25px #e0acc347;border-radius:50%}
+.pill,.desc{color:var(--s);font-size:14px}.pill{font-variant-numeric:tabular-nums}.pill b{color:var(--mint);font-weight:500;margin-right:9px}
+h1{font-size:clamp(32px,4vw,56px);margin:34px 0 4px;line-height:1.26;letter-spacing:-.04em;font-weight:640}
+h2{margin:0;font-weight:620;font-size:23px}p{margin:4px 0 10px;color:var(--s)}p strong{color:#ffe2c9}
+section{margin-top:44px}button,a,select{font:inherit;color:inherit}button,select{background:transparent;border:1px solid var(--l);border-radius:10px;cursor:pointer;min-height:43px;padding:8px 16px}
+select{background:var(--b)}button:hover,button:focus-visible,select:focus-visible{border-color:var(--pink);color:var(--pink)}button[aria-pressed=true]{background:#f2dfd0;color:#16141a;border-color:#f2dfd0}
+button:disabled{cursor:auto;opacity:.4}.tabs,.line,.opts{display:flex;flex-wrap:wrap;gap:8px;align-items:center}.tabs{margin-top:27px}
+.line{justify-content:space-between;margin:18px 0 9px}.line:first-child{margin-top:0}
+.stats{display:grid;grid-template-columns:repeat(4,1fr);margin:21px 0;padding:17px 0 21px;border-block:1px solid var(--l);gap:20px}.stats small{color:var(--s);font-size:13px}.stats strong{display:block;line-height:1.35;font-size:clamp(21px,2.2vw,35px);font-weight:590;font-variant-numeric:tabular-nums}.stats>div:first-child strong{color:var(--mint)}
+.pair{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}.pair>figure,figure{margin:0;min-width:0}.pair img,.gal img{width:100%;background:#181b25;display:block;aspect-ratio:16/9;border-radius:12px;object-fit:contain}
+.pair figcaption,.gal figcaption{padding:8px 1px;font-size:14px;color:#dfe5f4;display:flex;align-items:center;justify-content:space-between}
+figcaption small{color:#a5abc5}.pair.zoom{grid-template-columns:1fr}.pair.zoom img{width:auto;max-width:100%;margin:auto}
+.dbar{display:flex;align-items:center;gap:15px;flex-wrap:wrap}.dbar button{font-size:14px}.dbar input{flex:1;min-width:110px;accent-color:var(--pink);cursor:pointer}
+#summary{font-size:15px;color:var(--mint);padding-top:12px}
+table{border-collapse:collapse;width:100%;font-size:15px;text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+th,td{padding:11px 13px;border-bottom:1px solid var(--l)}th{font-weight:480;color:#bbc3db}th:first-child,td:first-child{padding-left:0;text-align:left}tr.sel td{color:var(--mint)}.scroll{overflow:auto}
+.mono{font:14px/1.6 ui-monospace,Consolas,monospace;color:var(--s);letter-spacing:.02em}
+.gal{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:17px;margin-top:18px}.gal figcaption{justify-content:flex-start;gap:8px}
+.note{margin-top:19px;padding:20px 23px;border-radius:13px;background:#181b25}.note p{margin:9px 0;font-size:15px}.note b{color:var(--t)}
+details{border-top:1px solid var(--l);margin-top:26px;padding-top:17px}summary{cursor:pointer}li{color:var(--s);margin:9px 0}
+a{color:var(--pink);text-underline-offset:4px}.small{color:var(--s);font-size:14px;margin:16px 0}.dot{width:9px;height:9px;border-radius:50%;display:inline-block;background:var(--mint);margin-right:7px}
+footer{margin-top:34px;border-top:1px solid var(--l);padding-top:17px;display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;color:#98a3b5;font-size:13px}
+@media(max-width:875px){.gal{grid-template-columns:repeat(2,minmax(0,1fr))}.pair{grid-template-columns:1fr}.stats{grid-template-columns:1fr 1fr}.pair img{max-width:680px}.tabs{display:grid;grid-template-columns:1fr 1fr}.opts button{font-size:14px}.top{padding-bottom:16px}main{padding-top:22px}.dbar{gap:6px}}
+@media(max-width:490px){.gal{gap:10px}.note{padding:12px 16px}.dbar input{order:-1;flex-basis:100%}.dbar button{flex:auto;padding:6px}button{padding:8px 11px}h1{font-size:30px}.pill{font-size:13px}}
+.pair img{cursor:zoom-in}.pair.zoom img{cursor:zoom-out}#heat{display:none}#heat.on{display:block}#heat canvas{display:block;width:100%;max-width:960px;aspect-ratio:16/9;background:#080a10;border-radius:12px;margin:10px auto}.mono{overflow-wrap:anywhere}.stats strong{white-space:nowrap}button:focus-visible,select:focus-visible,input:focus-visible{outline:3px solid var(--mint);outline-offset:3px}
+.gal button{display:block;background:transparent;width:100%;text-align:left;border:1px solid transparent;border-radius:15px;padding:3px}
+.gal figcaption{padding-inline:5px}.gal figcaption span{margin-left:auto;color:var(--mint);font-size:13px}.gal img{cursor:zoom-in}
+#compareStyles{max-height:94dvh;width:min(96vw,1675px);max-width:none;background:#141720;border:1px solid #363a48;border-radius:21px;color:var(--t);padding:clamp(12px,2vw,30px);box-shadow:0 25px 90px #0008}
+#compareStyles::backdrop{background:#090b13ce}#compareStyles .pair img,#coldNotes img{cursor:auto}#compareStyles .pair{margin:12px 0 4px}
+#compareStyles h2{margin:0;font-size:clamp(19px,2.3vw,28px)}#compareStyles p{margin-block:9px;font-size:14px}#styleSeek{min-width:60px}
+#closeStyles{margin-left:auto}.styleControls{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+#styleInfo{font-variant-numeric:tabular-nums;color:var(--mint)}#compareStyles figcaption{padding:3px 0 6px}
+@media(max-width:490px){#compareStyles .pair{gap:5px}.styleControls{gap:5px}.styleControls select{padding-inline:8px}.gal{gap:6px}#compareStyles .dbar input{margin:8px 0 3px}}
+</style></head>
+<body><main>
+<header class="top"><div class="brand"><i></i>FOLIA　×　AM-LIGHT</div><span class="pill"><b>● 无声测试</b> 960 × 540　／　60 帧每秒</span></header>
+<h1>流光，逐帧看。</h1>
+<p>以自制测试词《沿着微光》对照 Folia 0.8.6 的 OBS 画面和 AM-Light 的 Folia <span id="plugin-version"></span> 插件。插件只保留一套渲染，字形直接按显示尺寸绘制。下方可查看相同时间点的运动位置、笔画遮罩与像素差。</p>
+<nav class="tabs" aria-label="选择测试组" id="tabs"></nav>
+<div class="stats" id="stats"></div>
+<div class="line"><h2>关键帧</h2><div class="opts"><select id="frame" aria-label="关键帧"></select><button id="size" aria-pressed="false">原始尺寸</button></div></div>
+<div class="pair" id="pair">
+<figure><img id="a" alt="Folia 原版画面"><figcaption>Folia 原版 <small>OBS 渲染器</small></figcaption></figure>
+<figure><img id="b" alt="插件对照画面"><figcaption>移植版 <small>AM-Light 模拟宿主</small></figcaption></figure>
+</div>
+<div class="dbar"><button id="prev">上一个</button><input id="seek" type="range" aria-label="浏览关键帧" min="0" step="1"><button id="next">下一个</button><button id="diff" aria-pressed="false">显示像素差</button></div>
+<div id="summary" role="status"></div>
+<div id="heat"><canvas id="channel" width="960" height="540" aria-label="按像素显示 RGB 三通道的最大绝对差，放大八倍"></canvas><p class="small">差异图取每个像素三个颜色通道中最大的绝对差，放大八倍。黑色为一致，越亮差异越大。</p></div>
+<div class="small">这里展示选取的关键帧。下表统计每一个原始帧，所有帧的逐项数据在同目录压缩包内。截图以 RGB 原始值比较，任何一个通道相差 1 也会记为不同。</div>
+<section><h2>逐帧结果</h2>
+<div class="scroll"><table><thead><tr><th>测试组</th><th>像素相同帧</th><th>通道平均差</th><th>差值超过 8 的像素</th><th>字框最大偏差</th><th>遮罩不一致</th><th>光晕不透明度最大差</th></tr></thead><tbody id="results"></tbody></table></div>
+<p id="observations" class="small"></p>
+<details><summary>查看每个差异帧的坐标范围</summary><div class="scroll"><table><thead><tr><th>组别</th><th>帧序号</th><th>时间</th><th>像素数</th><th>左上至右下坐标</th></tr></thead><tbody id="diffs"></tbody></table></div></details>
+</section>
+<section><h2>同步与渲染检查</h2>
+<div class="note"><p><b>本机无声测试</b>　使用独立的浏览器配置模拟新版宿主。31 个汉字的笔画全部就绪，关闭后推理线程由 1 降至 0，重新载入没有模型请求。在模拟 4K 显示器上切到原生档，两层背景画布均为 3840 × 2160。全屏隐藏所有操作按钮。</p>
+<p id="sharp"></p><p id="clock"></p>
+<p id="motion"></p><p id="cadence" hidden></p><p id="startup"></p>
+<p><b>音画边界</b>　这次逐帧比较未播放 Apple Music 曲目，也未测量实际 ASIO 出声时间。软件测试不包含屏幕扫描、显示器处理、声卡缓冲和首次模型运算等待。初始校准为 0 毫秒，每次可调 10 毫秒。</p></div>
+</section>
+<section><h2>20 种歌词样式</h2>
+<p>点开任意样式，可并排查看 7 个时间点的原版与移植版。每组使用相同输入，以 800 × 450、每秒 30 帧运行。这里是抽帧对照，流光另有上方四组连续逐帧数据。</p>
+<p class="small" id="styleSummary"></p>
+<p class="small">流光与云阶改变了文字边缘的绘制方式。商籁会随机决定描边字的视差和粒子轨迹，町景也有随机雨滴。两端的装饰细节可能不同。这里只抽查默认样式，未覆盖每一种参数组合和依赖整首歌分轨的智能动感效果。</p>
+<div class="gal" id="gal"></div>
+<details id="coldNotes" hidden><summary>单独查看雾笺首次加载</summary><p id="coldIntro"></p>
+<div class="pair"><figure><img id="coldOriginal" alt="未等待着色器的原版雾笺"><figcaption>Folia 原版</figcaption></figure><figure><img id="coldPort" alt="未等待着色器的插件雾笺"><figcaption>移植版</figcaption></figure></div></details>
+<dialog id="compareStyles" aria-labelledby="styleTitle">
+<div class="styleControls"><h2 id="styleTitle">样式对照</h2><select id="chooseStyle" aria-label="选择歌词样式"></select><button id="closeStyles" autofocus>关闭</button></div>
+<div class="pair">
+<figure><img id="originalStyle" alt="原版的对应测试帧"><figcaption>Folia 原版 <small>OBS 渲染器</small></figcaption></figure>
+<figure><img id="pluginStyle" alt="插件的对应测试帧"><figcaption>移植版 <small>AM-Light 模拟宿主</small></figcaption></figure>
+</div>
+<div class="dbar"><button id="prevStyle">上一帧</button><input type="range" id="styleSeek" min="0" step="1" max="6" value="3" aria-label="选择样式采样时间"><button id="nextStyle">下一帧</button></div>
+<p id="styleInfo" role="status"></p><p id="modeAverage" class="small"></p>
+</dialog></section>
+<details><summary>测试条件、限制与文件来源</summary>
+<ul>
+<li>参考程序取自官方 Folia 0.8.6 安装归档，读取版本并校验 SHA-256。只挂载 <code>dist/</code>，原程序文件保持不变。使用 OBS 入口和本机模拟事件流。手写测试补入本机模型读取接口。</li>
+<li>同一台电脑上两个独立浏览器进程分别加载原版和插件。相同字体、封面、翻译、和声、模拟频谱与时间，固定随机序列和动画时钟。插件端通过新版 AM-Light 主机提供的桥接脚本接收信号，截图隐藏插件专用设置按钮。手写组等两端各完成 31 个字的预热后再取样。普通、手写和暗色底文字层为 24 秒，楷体为首句约 4.47 秒。</li>
+<li>帧序号从 0 开始。Web Animations 的起点和动画帧都使用同一测试时间，避免两次启动浏览器的时差影响光晕。逐字读取光晕不透明度，取值 0 到 1，保留四位小数。字框包括主要歌词元素的位置和宽高，按 0.001 个 CSS 像素记录。遮罩比较使用规范化 SVG 的长度与签名，另做实际画面逐像素比较。手写文字层关闭动态背景，两边使用相同暗色底。全帧对照没有排除背景。</li>
+<li>本机使用原版逐笔算法和两份用户自备的模型。汉字及假名用笔顺，英文沿用原样式。仅有行时间时使用原算法估计字间时间。首批字的笔画尚未算好时，可能先使用常规字形。宿主未提供 Folia 全套音源分轨、第三方扩展和下一曲预取。新版宿主会保存支持的显示设置。</li>
+<li>源文件和重现方法见同目录源码包。模型由 lantudou 创作，适用 <a href="https://huggingface.co/lantudou/bihua#授权">作者列出的权重授权</a>。插件和源码压缩包不含这两份个人权重。</li>
+</ul><p class="mono" id="hash"></p></details>
+<footer><span>Folia 0.8.6 · AGPL-3.0　/　AM-Light · Apple Rust 分支 · MIT</span><span>本机离线报告　2026.12.28</span></footer>
+</main>
+<script>
+const evidence=/*CAPTURES*/;
+document.getElementById('plugin-version').textContent=evidence.version;
+const $=id=>document.getElementById(id), sets=evidence.variants;
+let mode=1,n=0;
+const fmt=x=>x.toLocaleString('zh-CN');
+const at=i=>(i/1000).toFixed(3)+' 秒';
+const summary=x=>x.exact+' / '+x.frames;
+function row(t,d){return '<div><small>'+t+'</small><strong>'+d+'</strong></div>'}
+$('hash').textContent='AM-Light Folia '+evidence.version+' · index.html SHA-256 '+evidence.entry+' · 测试时钟 SHA-256 '+evidence.tapeSha256+' · 官方归档 SHA-256 '+evidence.officialDigest;
+let job=0;
+async function heat(){
+ const nonce=++job;
+ if(!$('heat').classList.contains('on'))return;
+ const a=$('a'),b=$('b'),canvas=$('channel'),g=canvas.getContext('2d',{willReadFrequently:true});
+ await Promise.all([a.decode(),b.decode()]).catch(()=>{});
+ if(nonce!==job || !a.naturalWidth || !b.naturalWidth)return;
+ const read=x=>{g.drawImage(x,0,0);return g.getImageData(0,0,960,540)};
+ const d=read(a),x=d.data,y=read(b).data;
+ for(let i=0;i<x.length;i+=4){const c=Math.max(Math.abs(x[i]-y[i]),Math.abs(x[i+1]-y[i+1]),Math.abs(x[i+2]-y[i+2]));x[i]=x[i+1]=x[i+2]=8*c}
+ g.putImageData(d,0,0)
+}
+function show(index){
+ const v=sets[mode],f=v.keys[index],s=v.series[f.i];n=index;$('frame').value=String(n);$('seek').value=String(n);
+ $('a').src=evidence.snaps[f.a];$('b').src=evidence.snaps[f.b];heat();$('prev').disabled=n===0;$('next').disabled=n===v.keys.length-1;
+ $('summary').textContent='第 '+f.i+' 帧　·　'+at(s[0])+'　·　'+(s[1]===0?'全部像素一致':s[1]+' 个像素有差异')+'　·　字框偏差 '+s[3]+' px　·　光晕不透明度最大差 '+(s[6]==null?'未配对':Number(s[6].toFixed(4)))+(s[4]?'　·　遮罩签名'+(s[5]?'一致':'不同'):'');
+}
+function pick(k){
+ mode=k;const v=sets[k];for(const b of $('tabs').children)b.setAttribute('aria-pressed',b.dataset.k==k);
+ $('stats').innerHTML=row('主歌词相同的帧',v.same+' / '+v.frames)+row('平均通道差值',v.mean.toFixed(3)+' / 255')+row('主歌词字框最大偏差',v.boxMax+' px')+row('包含书写遮罩的帧',fmt(v.maskFrames));
+ $('frame').innerHTML=v.keys.map((f,i)=>'<option value="'+i+'">'+at(v.series[f.i][0])+(v.series[f.i][1]?' · 差异':'')+'</option>').join('');
+ $('seek').max=v.keys.length-1;$('diff').disabled=!v.changed;[...$('results').children].forEach((r,i)=>r.classList.toggle('sel',i===k));
+ show(Math.max(0,v.keys.findIndex(f=>f.i===102)));
+}
+sets.forEach((v,i)=>{
+ const b=document.createElement('button');b.textContent=v.title;b.dataset.k=i;b.onclick=()=>pick(i);$('tabs').appendChild(b);
+ $('results').insertAdjacentHTML('beforeend','<tr><td>'+v.title+'</td><td>'+summary(v)+'</td><td>'+v.mean.toFixed(3)+' / 255</td><td>'+v.largePct.toFixed(2)+' %</td><td>'+v.boxMax+' px</td><td>'+(v.maskFrames?v.maskMismatch+' 帧':'无手写')+'</td><td>'+(v.glowMax==null?'未配对':v.glowMax)+'</td></tr>');
+ $('diffs').insertAdjacentHTML('beforeend',v.boxes.map(([j,count,box])=>'<tr><td>'+v.title+'</td><td>'+j+'</td><td>'+at(v.series[j][0])+'</td><td>'+count+'</td><td>('+box[0]+', '+box[1]+') – ('+box[2]+', '+box[3]+')</td></tr>').join(''));
+});
+$('observations').textContent='逐笔手写组共比较 '+fmt(sets[1].frames*960*540)+' 个像素位置，其中 '+sets[1].changed+' 个有差异，落在记录的主歌词字框内的有 '+sets[1].overlap+' 个。四组共 '+fmt(sets.reduce((n,s)=>n+s.glowRampFrames,0))+' 帧出现了正在渐变的光晕，逐字光晕不透明度有差异的帧数为 '+sets.reduce((n,s)=>n+s.glowDiff,0)+'。';
+if(evidence.sharp){const s=evidence.sharp;$('sharp').textContent='字形边缘　另用 225% 缩放单独对照稳定字形，边缘过渡宽度从英文 '+s.upstream.en.edgePx+'、中文 '+s.upstream.zh.edgePx+' 像素降到 '+s.sharp.en.edgePx+' 和 '+s.sharp.zh.edgePx+' 像素。云阶和流光去掉入场虚化，保留渐显、缩放、光晕与退场虚化。'}
+if(evidence.motion)$('motion').textContent='首帧与跳转　225% 缩放下通过 '+evidence.motion+' 项检查，包括带时间戳的延迟包、乱序、暂停、前后跳转和原版间奏。检查的是页面提交时的词状态，屏幕送显另有延迟。';
+if(evidence.cadence){
+ const c=evidence.cadence;
+ $('cadence').hidden=false;
+ $('cadence').textContent='帧率联动　模拟 30、60、120 赫兹和 60 赫兹限制到 30 帧，回调数与输入数依次为 '+c.map(q=>q.accepted+' / '+q.inputs).join('、')+'。对照相同显示帧率的原版，'+fmt(c.reduce((n,q)=>n+q.wordStates,0))+' 个词的时间、位置、状态及光晕都相同。这里统计的是虚拟时钟下的回调，实际显示还受显卡和屏幕影响。';
+}
+if(evidence.startup){
+ const s=evidence.startup,a=s.old.afterTwo.median,b=s.current.afterTwo.median;
+ $('startup').textContent='独立页面冷启动　从导航到歌词和背景就绪后两帧，中位耗时 '+a+' → '+b+' 毫秒。8 组配对中 '+s.wins+' 组新版更快。使用 960 × 540 的无声页面，不含浏览器进程启动和原生窗口切换时间。';
+}
+const jitter=Math.max(...evidence.clock.report.filter(r=>r.binary).map(r=>r.p95Ms));
+$('clock').innerHTML='<b>模拟时钟</b>　通过 '+evidence.clock.tests+' 项时间与数据检查、'+evidence.bridge.count+' 项网页桥接检查。模拟 1 至 5 毫秒传输抖动、60 和 120 Hz 刷新时，含二进制进度的两组时钟绝对误差第 95 百分位最大为 '+jitter+' 毫秒。';
+$('frame').onchange=e=>show(+e.target.value);$('seek').oninput=e=>show(+e.target.value);$('next').onclick=()=>show(n+1);$('prev').onclick=()=>show(n-1);
+$('size').onclick=()=>{$('size').setAttribute('aria-pressed',$('pair').classList.toggle('zoom'))};
+$('diff').onclick=()=>{const on=$('heat').classList.toggle('on');$('diff').setAttribute('aria-pressed',String(on));$('diff').textContent=on?'隐藏像素差':'显示像素差';heat()};
+$('a').onclick=$('b').onclick=()=>$('size').click();
+const cmp=$('compareStyles'), selectStyle=$('chooseStyle'), timeline=$('styleSeek');
+const meanOf=frames=>frames.reduce((n,f)=>n+f.mae,0)/frames.length;
+function showStyle(){
+ const mode=evidence.modes[+selectStyle.value], frames=mode.frames, atIndex=+timeline.value;
+ const f=frames[atIndex],title=mode.name+' · '+at(f.ms);
+ $('originalStyle').src=evidence.snaps[f.a];$('pluginStyle').src=evidence.snaps[f.b];
+ $('originalStyle').alt=title+' · Folia 原版';$('pluginStyle').alt=title+' · AM-Light 插件';
+ $('prevStyle').disabled=atIndex===0;$('nextStyle').disabled=atIndex===frames.length-1;
+ timeline.setAttribute('aria-valuetext',at(f.ms));
+ $('styleInfo').textContent=title+'　·　抽帧 '+(atIndex+1)+' / '+frames.length+'　·　'+(f.exact?'此帧像素一致':'通道平均差 '+f.mae.toFixed(4)+' / 255，'+fmt(f.large)+' 个像素的差值超过 8');
+ $('modeAverage').textContent='7 个采样点的通道平均差为 '+meanOf(frames).toFixed(4)+' / 255，像素完全一致的有 '+frames.filter(q=>q.exact).length+' 帧。三通道差值按绝对值计算。';
+}
+if(evidence.cold){
+ const cold=evidence.cold;
+ $('coldNotes').hidden=false;
+ $('coldOriginal').src=evidence.snaps[cold.a];$('coldPort').src=evidence.snaps[cold.b];
+ $('coldIntro').textContent='雾笺会异步编译着色器。上方样式对照等两边都画出场景后再计时。另一次直接计时的启动测试里，差异最大的一组出现在模拟歌词时间 '+at(cold.ms)+'，通道平均差为 '+cold.mae.toFixed(4)+' / 255。测试反复停表截图，不能据此推算日常打开时等了多久。';
+}else{$('coldNotes').remove()}
+const sampled=evidence.modes.flatMap(m=>m.frames);
+$('styleSummary').textContent='共 '+sampled.length+' 组画面，其中 '+sampled.filter(f=>f.exact).length+' 组的 RGB 像素完全一致。雾笺等两端完成首帧再计时。';
+for(const [i,mode] of evidence.modes.entries()){
+ const figure=document.createElement('figure'),button=document.createElement('button');
+ selectStyle.append(new Option(mode.name,i));button.setAttribute('aria-haspopup','dialog');
+ button.setAttribute('aria-label','对照'+mode.name+'的 7 个时间点');
+ const preview=new Image();preview.loading='lazy';preview.alt='';preview.src=mode.preview;
+ button.append(preview);button.addEventListener('click',()=>{
+  selectStyle.value=String(i);timeline.value='3';showStyle();cmp.showModal();
+ });
+ figure.append(button);const label=document.createElement('figcaption');
+ label.innerHTML='<small>'+String(i+1).padStart(2,'0')+'</small>'+mode.name+'<span>对照 ↗</span>';
+ label.style.cursor='pointer';label.onclick=()=>button.click();
+ figure.append(label);$('gal').append(figure);
+}
+$('closeStyles').onclick=()=>cmp.close();
+$('prevStyle').onclick=()=>{timeline.stepDown();showStyle()};
+$('nextStyle').onclick=()=>{timeline.stepUp();showStyle()};
+selectStyle.onchange=timeline.oninput=showStyle;
+showStyle();
+pick(0);
+</script>
+</body></html>
