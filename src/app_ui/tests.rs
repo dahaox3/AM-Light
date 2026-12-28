@@ -4914,6 +4914,47 @@ pub(super) fn create_offscreen_test_renderer(
     (hwnd, com_init, renderer)
 }
 
+struct OffscreenTestWindow {
+    hwnd: windows::Win32::Foundation::HWND,
+    com_init: bool,
+}
+
+impl Drop for OffscreenTestWindow {
+    fn drop(&mut self) {
+        destroy_offscreen_test_window(self.hwnd, self.com_init);
+    }
+}
+
+/// Passing the renderer's window to AppUi::new installs
+/// process-wide playback callbacks and starts account, device and network
+/// workers before a test can clear wake_hwnd. Bind these locals in order so
+/// the UI and renderer drop before DestroyWindow and CoUninitialize, even
+/// when an assertion unwinds.
+fn create_offscreen_test_ui(
+    title: windows::core::PCWSTR,
+    width: u32,
+    height: u32,
+) -> (OffscreenTestWindow, D2DRenderer, AppUi) {
+    let (hwnd, com_init, renderer) = create_offscreen_test_renderer(title);
+    let window = OffscreenTestWindow { hwnd, com_init };
+    let mut renderer = renderer;
+    renderer.resize(width, height, 1.0);
+    let ui = AppUi::new(0);
+    (window, renderer, ui)
+}
+
+/// Tests of the windowed navigation and overlay paths still need a message
+/// target. Attach the offscreen HWND only after the isolated UI is ready.
+fn create_offscreen_windowed_ui(
+    title: windows::core::PCWSTR,
+    width: u32,
+    height: u32,
+) -> (OffscreenTestWindow, D2DRenderer, AppUi) {
+    let (window, renderer, mut ui) = create_offscreen_test_ui(title, width, height);
+    ui.wake_hwnd = window.hwnd.0 as usize;
+    (window, renderer, ui)
+}
+
 pub(super) fn destroy_offscreen_test_window(hwnd: windows::Win32::Foundation::HWND, com_init: bool) {
     use windows::Win32::System::Com::CoUninitialize;
     use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
@@ -21518,9 +21559,8 @@ fn lyrics_credits_multiline_renders_without_clipping_proof() {
     i18n::set_active_language(AppLanguage::ZhCn);
     Theme::set_light_mode(false);
 
-    let (hwnd, com_init, mut r) = create_offscreen_test_renderer(w!("AMLightCreditsMultiline"));
-    r.resize(1280, 800, 1.0);
-    let mut ui = AppUi::new(hwnd.0 as usize);
+    let (_window, mut r, mut ui) =
+        create_offscreen_windowed_ui(w!("AMLightCreditsMultiline"), 1280, 800);
     ui.settings.theme_mode = AppThemeMode::Dark;
     ui.settings.reduce_motion = true;
     ui.settings.lyrics_free_blur = false;
@@ -21619,22 +21659,37 @@ fn lyrics_credits_multiline_renders_without_clipping_proof() {
 
     Theme::set_light_mode(prev_light);
     i18n::set_active_language(prev_lang);
-    drop(r);
-    destroy_offscreen_test_window(hwnd, com_init);
 }
 
 #[test]
 fn non_am_exclusive_bitperfect_and_desktop_lyrics_popover_status_proof() {
     use windows::core::w;
     let _sb = crate::paths::ScopedTestDataDir::temp_unique("non-am-bitperfect-dl-status");
-    let prev_light = Theme::is_light();
-    let prev_lang = i18n::active_language();
+    struct RestoreGlobals {
+        light: bool,
+        language: AppLanguage,
+        playing: backends::BackendId,
+        bitperfect: bool,
+    }
+    impl Drop for RestoreGlobals {
+        fn drop(&mut self) {
+            Theme::set_light_mode(self.light);
+            i18n::set_active_language(self.language);
+            set_active_playing_backend_id(self.playing);
+            crate::native_player::set_bitperfect_enabled(self.bitperfect);
+        }
+    }
+    let _restore = RestoreGlobals {
+        light: Theme::is_light(),
+        language: i18n::active_language(),
+        playing: get_active_playing_backend_id(),
+        bitperfect: crate::native_player::is_bitperfect_enabled(),
+    };
     i18n::set_active_language(AppLanguage::ZhCn);
     Theme::set_light_mode(false);
 
-    let (hwnd, com_init, mut r) = create_offscreen_test_renderer(w!("AMLightBitPerfectPopover"));
-    r.resize(1280, 800, 1.0);
-    let mut ui = AppUi::new(hwnd.0 as usize);
+    let (_window, mut r, mut ui) =
+        create_offscreen_test_ui(w!("AMLightBitPerfectPopover"), 1280, 800);
     ui.settings.theme_mode = AppThemeMode::Dark;
     ui.settings.reduce_motion = true;
     ui.settings.local_bitperfect_enabled = false;
@@ -21799,11 +21854,8 @@ fn non_am_exclusive_bitperfect_and_desktop_lyrics_popover_status_proof() {
         "AM Native must not expose ToggleLocalBitPerfect"
     );
 
+    assert!(!ui.desktop_lyrics.is_window_running());
     assert_eq!(r.total_d2d_end_draw_errors(), err_before);
-    Theme::set_light_mode(prev_light);
-    i18n::set_active_language(prev_lang);
-    drop(r);
-    destroy_offscreen_test_window(hwnd, com_init);
 }
 
 #[test]
@@ -21943,9 +21995,8 @@ fn four_items_d2d_visual_proof() {
     let prev_lang = i18n::active_language();
     i18n::set_active_language(AppLanguage::ZhCn);
 
-    let (hwnd, com_init, mut r) = create_offscreen_test_renderer(w!("AMLightFourItemsProof"));
-    r.resize(1280, 820, 1.0);
-    let mut ui = AppUi::new(hwnd.0 as usize);
+    let (_window, mut r, mut ui) =
+        create_offscreen_windowed_ui(w!("AMLightFourItemsProof"), 1280, 820);
     // Home would draw its loading placeholder under the panel.
     ui.route = PageRoute::LocalMusic;
     ui.settings.reduce_motion = true;
@@ -22213,8 +22264,6 @@ fn four_items_d2d_visual_proof() {
     assert_eq!(r.total_d2d_end_draw_errors(), err_before);
     Theme::set_light_mode(prev_light);
     i18n::set_active_language(prev_lang);
-    drop(r);
-    destroy_offscreen_test_window(hwnd, com_init);
 }
 
 #[test]
@@ -22232,9 +22281,8 @@ fn sidebar_footer_popover_d2d_visual_proof() {
         let _ = std::fs::create_dir_all(dir);
     }
 
-    let (hwnd, com_init, mut r) = create_offscreen_test_renderer(w!("AMLightSidebarPopoverProof"));
-    r.resize(1280, 800, 1.0);
-    let mut ui = AppUi::new(hwnd.0 as usize);
+    let (_window, mut r, mut ui) =
+        create_offscreen_windowed_ui(w!("AMLightSidebarPopoverProof"), 1280, 800);
     ui.settings.ui_surface_style = UiSurfaceStyle::LiquidGlass;
     ui.settings.liquid_glass_enabled = true;
     ui.settings.reduce_transparency = false;
@@ -22399,8 +22447,6 @@ fn sidebar_footer_popover_d2d_visual_proof() {
     assert_eq!(r.total_d2d_end_draw_errors(), err_before);
     Theme::set_light_mode(prev_light);
     i18n::set_active_language(prev_lang);
-    drop(r);
-    destroy_offscreen_test_window(hwnd, com_init);
 }
 
 #[test]
@@ -22457,9 +22503,8 @@ fn compact_narrow_fullbleed_and_liquid_rust_tabbar_proof() {
         }
     };
 
-    let (hwnd, com_init, mut r) = create_offscreen_test_renderer(w!("AMLightCompactFullbleedProof"));
-    r.resize(460, 780, 1.0);
-    let mut ui = AppUi::new(hwnd.0 as usize);
+    let (_window, mut r, mut ui) =
+        create_offscreen_windowed_ui(w!("AMLightCompactFullbleedProof"), 460, 780);
     ui.settings.ui_surface_style = UiSurfaceStyle::LiquidGlass;
     ui.settings.liquid_glass_enabled = true;
     ui.settings.reduce_transparency = false;
@@ -22687,8 +22732,6 @@ fn compact_narrow_fullbleed_and_liquid_rust_tabbar_proof() {
     assert_eq!(r.total_d2d_end_draw_errors(), err_before);
     Theme::set_light_mode(prev_light);
     i18n::set_active_language(prev_lang);
-    drop(r);
-    destroy_offscreen_test_window(hwnd, com_init);
 }
 
 #[test]
@@ -22720,9 +22763,8 @@ fn dispersion_default_zero_migration_and_turkey_storefront_support() {
         crate::am_api::apple_storefront_id_to_code("143480").as_deref(),
         Some("tr")
     );
-    let (hwnd, com_init, mut r) = create_offscreen_test_renderer(windows::core::w!("AMLightTRStorefrontProof"));
-    r.resize(1280, 820, 1.0);
-    let mut ui = AppUi::new(hwnd.0 as usize);
+    let (_window, mut r, mut ui) =
+        create_offscreen_windowed_ui(windows::core::w!("AMLightTRStorefrontProof"), 1280, 820);
     ui.settings.playback_backend = PlaybackBackend::AppleMusicNative;
     ui.route = PageRoute::Settings;
     ui.route_trans = 1.0;
@@ -22738,8 +22780,6 @@ fn dispersion_default_zero_migration_and_turkey_storefront_support() {
     );
     ui.execute_action(UiAction::SetStorefront("tr".to_string()));
     assert_eq!(ui.settings.storefront, "tr");
-    drop(r);
-    destroy_offscreen_test_window(hwnd, com_init);
 }
 
 mod local_library;
@@ -22963,9 +23003,8 @@ fn sidebar_footer_identity_icons_and_theme_hover_proof() {
         let _ = std::fs::create_dir_all(dir);
     }
 
-    let (hwnd, com_init, mut r) = create_offscreen_test_renderer(w!("AMLightFooterIdentityProof"));
-    r.resize(1280, 800, 1.0);
-    let mut ui = AppUi::new(hwnd.0 as usize);
+    let (_window, mut r, mut ui) =
+        create_offscreen_windowed_ui(w!("AMLightFooterIdentityProof"), 1280, 800);
     ui.settings.ui_surface_style = UiSurfaceStyle::LiquidGlass;
     ui.settings.liquid_glass_enabled = true;
     ui.settings.sidebar_buttons_recessed = false;
@@ -23145,8 +23184,6 @@ fn sidebar_footer_identity_icons_and_theme_hover_proof() {
     assert_eq!(r.total_d2d_end_draw_errors(), err_before);
     Theme::set_light_mode(prev_light);
     i18n::set_active_language(prev_lang);
-    drop(r);
-    destroy_offscreen_test_window(hwnd, com_init);
 }
 
 #[test]
@@ -23164,9 +23201,8 @@ fn settings_overlay_backdrop_blur_proof() {
         let _ = std::fs::create_dir_all(dir);
     }
 
-    let (hwnd, com_init, mut r) = create_offscreen_test_renderer(w!("AMLightSettingsBlurProof"));
-    r.resize(1280, 800, 1.0);
-    let mut ui = AppUi::new(hwnd.0 as usize);
+    let (_window, mut r, mut ui) =
+        create_offscreen_windowed_ui(w!("AMLightSettingsBlurProof"), 1280, 800);
     ui.settings.ui_surface_style = UiSurfaceStyle::LiquidGlass;
     ui.settings.liquid_glass_enabled = true;
     ui.settings.reduce_motion = true;
@@ -23238,8 +23274,6 @@ fn settings_overlay_backdrop_blur_proof() {
     assert_eq!(r.total_d2d_end_draw_errors(), err_before);
     Theme::set_light_mode(prev_light);
     i18n::set_active_language(prev_lang);
-    drop(r);
-    destroy_offscreen_test_window(hwnd, com_init);
 }
 
 #[test]
@@ -23304,10 +23338,8 @@ fn bili_video_seek_drag_pauses_until_loaded_and_respects_user_override() {
         let _ = std::fs::create_dir_all(dir);
     }
 
-    let (hwnd, com_init, mut r) = create_offscreen_test_renderer(w!("AMLightBiliSeekPauseProof"));
-    r.resize(1280, 800, 1.0);
-    let mut ui = AppUi::new(hwnd.0 as usize);
-    ui.wake_hwnd = 0; // Keep tests fully isolated from live audio backends
+    let (_window, mut r, mut ui) =
+        create_offscreen_test_ui(w!("AMLightBiliSeekPauseProof"), 1280, 800);
     ui.settings.playback_backend = PlaybackBackend::Bilibili;
     ui.settings.reduce_motion = true;
     ui.smtc.active = true;
@@ -23392,9 +23424,6 @@ fn bili_video_seek_drag_pauses_until_loaded_and_respects_user_override() {
         .test_configure_seek_state(true, playing_status, true, true);
     ui.sync_bili_video_stage_track_and_clock(false);
     assert_eq!(ui.smtc.status, "Paused");
-
-    drop(r);
-    destroy_offscreen_test_window(hwnd, com_init);
 }
 
 #[test]
@@ -23407,10 +23436,8 @@ fn icons_kugou_netease_embedded_png_proof() {
     let proof_dir = std::env::temp_dir().join("am-light-verify-proof/round-icons-discover-aa");
     let _ = std::fs::create_dir_all(&proof_dir);
 
-    let (hwnd, com_init, mut r) = create_offscreen_test_renderer(w!("AMLightIconsProof"));
-    r.resize(1100, 720, 1.0);
-    let mut ui = AppUi::new(hwnd.0 as usize);
-    ui.wake_hwnd = 0;
+    let (_window, mut r, mut ui) =
+        create_offscreen_test_ui(w!("AMLightIconsProof"), 1100, 720);
     ui.settings.sidebar_footer_show_user_profile = false;
     ui.sidebar_open_spring.snap(1.0);
     ui.route = PageRoute::Home;
@@ -23451,8 +23478,6 @@ fn icons_kugou_netease_embedded_png_proof() {
     assert_eq!(r.total_d2d_end_draw_errors(), err_before);
     Theme::set_light_mode(prev_light);
     i18n::set_active_language(prev_lang);
-    drop(r);
-    destroy_offscreen_test_window(hwnd, com_init);
 }
 
 #[test]
@@ -23465,10 +23490,8 @@ fn compact_tab_bar_drag_stays_in_roi_and_no_flicker_proof() {
     let proof_dir = std::env::temp_dir().join("am-light-verify-proof/round-icons-discover-aa");
     let _ = std::fs::create_dir_all(&proof_dir);
 
-    let (hwnd, com_init, mut r) = create_offscreen_test_renderer(w!("AMLightCompactDragProof"));
-    r.resize(520, 840, 1.0);
-    let mut ui = AppUi::new(hwnd.0 as usize);
-    ui.wake_hwnd = 0;
+    let (_window, mut r, mut ui) =
+        create_offscreen_test_ui(w!("AMLightCompactDragProof"), 520, 840);
     ui.settings.theme_mode = AppThemeMode::Dark;
     Theme::set_light_mode(false);
     ui.settings.sync_theme_globals();
@@ -23519,8 +23542,6 @@ fn compact_tab_bar_drag_stays_in_roi_and_no_flicker_proof() {
     assert_eq!(r.total_d2d_end_draw_errors(), err_before);
     Theme::set_light_mode(prev_light);
     i18n::set_active_language(prev_lang);
-    drop(r);
-    destroy_offscreen_test_window(hwnd, com_init);
 }
 
 #[test]
@@ -23531,10 +23552,8 @@ fn sidebar_footer_real_double_click_opens_settings_and_outside_closes() {
     let prev_lang = i18n::active_language();
     i18n::set_active_language(AppLanguage::ZhCn);
 
-    let (hwnd, com_init, mut r) = create_offscreen_test_renderer(w!("AMLightSidebarDblClickProof"));
-    r.resize(1200, 800, 1.0);
-    let mut ui = AppUi::new(hwnd.0 as usize);
-    ui.wake_hwnd = 0;
+    let (_window, mut r, mut ui) =
+        create_offscreen_test_ui(w!("AMLightSidebarDblClickProof"), 1200, 800);
     ui.settings.theme_mode = AppThemeMode::Dark;
     Theme::set_light_mode(false);
     ui.settings.sync_theme_globals();
@@ -23589,8 +23608,6 @@ fn sidebar_footer_real_double_click_opens_settings_and_outside_closes() {
     assert_eq!(r.total_d2d_end_draw_errors(), err_before);
     Theme::set_light_mode(prev_light);
     i18n::set_active_language(prev_lang);
-    drop(r);
-    destroy_offscreen_test_window(hwnd, com_init);
 }
 
 #[test]
@@ -23603,10 +23620,8 @@ fn sidebar_footer_user_profile_toggle_proof() {
     let proof_dir = std::env::temp_dir().join("am-light-verify-proof/round-icons-discover-aa");
     let _ = std::fs::create_dir_all(&proof_dir);
 
-    let (hwnd, com_init, mut r) = create_offscreen_test_renderer(w!("AMLightProfileToggleProof"));
-    r.resize(1200, 800, 1.0);
-    let mut ui = AppUi::new(hwnd.0 as usize);
-    ui.wake_hwnd = 0;
+    let (_window, mut r, mut ui) =
+        create_offscreen_test_ui(w!("AMLightProfileToggleProof"), 1200, 800);
     ui.settings.theme_mode = AppThemeMode::Dark;
     Theme::set_light_mode(false);
     ui.settings.sync_theme_globals();
@@ -23668,8 +23683,6 @@ fn sidebar_footer_user_profile_toggle_proof() {
 
     Theme::set_light_mode(prev_light);
     i18n::set_active_language(prev_lang);
-    drop(r);
-    destroy_offscreen_test_window(hwnd, com_init);
 }
 
 #[test]
@@ -23682,10 +23695,8 @@ fn lyrics_aa_toggle_and_tiers_ssaa_proof() {
     let proof_dir = std::env::temp_dir().join("am-light-verify-proof/round-icons-discover-aa");
     let _ = std::fs::create_dir_all(&proof_dir);
 
-    let (hwnd, com_init, mut r) = create_offscreen_test_renderer(w!("AMLightLyricsAAProof"));
-    r.resize(1280, 760, 1.0);
-    let mut ui = AppUi::new(hwnd.0 as usize);
-    ui.wake_hwnd = 0;
+    let (_window, mut r, mut ui) =
+        create_offscreen_test_ui(w!("AMLightLyricsAAProof"), 1280, 760);
     ui.settings.theme_mode = AppThemeMode::Dark;
     Theme::set_light_mode(false);
     ui.settings.sync_theme_globals();
@@ -23751,8 +23762,6 @@ fn lyrics_aa_toggle_and_tiers_ssaa_proof() {
     assert_eq!(r.total_d2d_end_draw_errors(), err_before);
     Theme::set_light_mode(prev_light);
     i18n::set_active_language(prev_lang);
-    drop(r);
-    destroy_offscreen_test_window(hwnd, com_init);
 }
 
 #[test]
@@ -23765,10 +23774,8 @@ fn am_discover_redesign_filters_and_highres_proof() {
     let proof_dir = std::env::temp_dir().join("am-light-verify-proof/round-icons-discover-aa");
     let _ = std::fs::create_dir_all(&proof_dir);
 
-    let (hwnd, com_init, mut r) = create_offscreen_test_renderer(w!("AMLightDiscoverProof"));
-    r.resize(1320, 860, 1.0);
-    let mut ui = AppUi::new(hwnd.0 as usize);
-    ui.wake_hwnd = 0;
+    let (_window, mut r, mut ui) =
+        create_offscreen_test_ui(w!("AMLightDiscoverProof"), 1320, 860);
     ui.settings.playback_backend = PlaybackBackend::AppleMusicNative;
     ui.sidebar_open_spring.snap(1.0);
     ui.route = PageRoute::Browse;
@@ -23926,8 +23933,6 @@ fn am_discover_redesign_filters_and_highres_proof() {
     assert_eq!(r.total_d2d_end_draw_errors(), err_before);
     Theme::set_light_mode(prev_light);
     i18n::set_active_language(prev_lang);
-    drop(r);
-    destroy_offscreen_test_window(hwnd, com_init);
 }
 
 #[test]
@@ -23945,9 +23950,8 @@ fn quality_pickers_vip_and_dev_version_proof() {
         let _ = std::fs::create_dir_all(dir);
     }
 
-    let (hwnd, com_init, mut r) = create_offscreen_test_renderer(w!("AMLightQualityVipProof"));
-    r.resize(1280, 820, 1.0);
-    let mut ui = AppUi::new(hwnd.0 as usize);
+    let (_window, mut r, mut ui) =
+        create_offscreen_windowed_ui(w!("AMLightQualityVipProof"), 1280, 820);
     ui.settings.reduce_motion = true;
     ui.settings.ui_surface_style = UiSurfaceStyle::Solid;
     ui.settings.liquid_glass_enabled = false;
@@ -24039,8 +24043,6 @@ fn quality_pickers_vip_and_dev_version_proof() {
     assert_eq!(r.total_d2d_end_draw_errors(), err_before);
     Theme::set_light_mode(prev_light);
     i18n::set_active_language(prev_lang);
-    drop(r);
-    destroy_offscreen_test_window(hwnd, com_init);
 }
 
 #[test]
@@ -24056,9 +24058,8 @@ fn whats_new_and_transfer_modals_redesign_proof() {
         std::env::temp_dir().join("am-light-verify-proof/round-modals-transfer-changelog");
     let _ = std::fs::create_dir_all(&proof_dir);
 
-    let (hwnd, com_init, mut r) = create_offscreen_test_renderer(w!("AMLightModalsRedesignProof"));
-    r.resize(1280, 820, 1.0);
-    let mut ui = AppUi::new(hwnd.0 as usize);
+    let (_window, mut r, mut ui) =
+        create_offscreen_windowed_ui(w!("AMLightModalsRedesignProof"), 1280, 820);
     ui.settings.reduce_motion = true;
     ui.settings.ui_surface_style = UiSurfaceStyle::LiquidGlass;
     ui.settings.liquid_glass_enabled = true;
@@ -24463,8 +24464,6 @@ fn whats_new_and_transfer_modals_redesign_proof() {
     assert_eq!(r.total_d2d_end_draw_errors(), err_before);
     Theme::set_light_mode(prev_light);
     i18n::set_active_language(prev_lang);
-    drop(r);
-    destroy_offscreen_test_window(hwnd, com_init);
 }
 
 /// Synthetic stereo -> shipping analyzer -> wire decoder -> product D2D page.

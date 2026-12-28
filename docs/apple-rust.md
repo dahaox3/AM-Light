@@ -12,11 +12,18 @@
 
 ## 歌词与主页
 
+- 使用 Apple Music 原生或网页后端时，搜索默认只查询 Apple Music。点搜索框右侧的「切换」可以加入网易云结果。选择会保存，各来源的缓存相互隔离。这个选项不改变歌词来源。
 - 原生后端单独保存歌词来源。默认使用 Apple Music，按可信的当前曲目 ID 请求。手动为本曲导入的歌词优先。无匹配时可手动改用其他来源。部分歌曲只提供逐行时间或无歌词。
-- 支持向 WebView2 歌词页传递曲目标识、来源、逐词状态、校准后的位置和实际帧率目标。暂停时冻结在播放器报告的位置，切歌和变速立即刷新。菜单打开时保留歌词画面。自定义 Folia 歌词页全屏时隐藏主窗口工具栏、播放条和插件控件，可用 Esc、F11 或双击退出。
-- Folia 插件独立分发，需安装 WebView2 Runtime。这个仓库没有附带插件或笔画模型。宿主本身仍可使用标准歌词页。
+- [Folia 0.5.3 源码与安装说明](https://github.com/dahaox3/AM-Light/tree/9fb611517a2320fb9ea7ad416cbf49eea370ca15)位于独立的 [feature/folia-lyrics 分支](https://github.com/dahaox3/AM-Light/tree/feature/folia-lyrics)，运行需要 WebView2 Runtime。插件保留自身的 AGPL-3.0 许可和第三方声明。个人笔画模型不随插件分发。未安装插件时仍可使用标准歌词页。
+- 普通歌词页沿用主页播放条，点击歌词按钮或小封面可收起页面。在右上角通过当前样式名称切换样式和背景。纯净全屏会隐藏工具栏、播放条和插件控件，可用 Esc、F11 或双击退出。
 - 合入 ShiomiMio 的 [emoji 修复](https://github.com/N20xDuli/AM-Light/pull/24) 和 [日语注音](https://github.com/N20xDuli/AM-Light/pull/25)。标准歌词页的日语读音依赖 Windows 日语基本输入功能，默认关闭。
 - 首页「为你精选」按实际显示尺寸选择较高分辨率封面，适配高 DPI 与分页。原图尺寸受 Apple 提供的资源限制。
+
+## ASIO 与歌词时间
+
+AM-Light 用当前曲目、最近一次跳转、解码起点和 ASIO 已提交的有效音频帧校准播放位置。暂停时释放独占设备，恢复后重新核对连续性。等待音频数据时输出的静音不计入歌曲进度。无缝播放时用曲目交界帧定位下一首。设备延迟只扣一次。
+
+Folia 使用原版外部时钟和歌词行选择逻辑。播放器不会自动改写全局或单曲偏移。快速拖动或切歌后，收到可靠的音频位置之前可能短暂使用临时进度。校时无法修正歌词文件本身的时间戳，也无法测量耳机或扬声器的实际发声时间。
 
 ## 构建与测试
 
@@ -34,7 +41,7 @@ cargo build --locked --release --target x86_64-pc-windows-msvc --bin AM-Light
 
 ```powershell
 $env:AM_LIGHT_TEST_SANDBOX = "1"
-cargo test --locked --lib -- --test-threads=1 am_exclusive:: exclusive_endpoint_ webview_overlay_ inspector_quality_ apple_lyrics_
+cargo test --locked --lib -- --test-threads=1 am_exclusive:: exclusive_endpoint_ webview_overlay_ inspector_quality_ apple_lyrics_ lyric_cursor_ am_agent::manual_seek:: am_agent::gapless::resume:: apple_search_ bridge_ws_folia_
 .\c_proxy\am_exclusive\rust_audio\tests\run_offline.ps1 -Repeat 15
 ```
 

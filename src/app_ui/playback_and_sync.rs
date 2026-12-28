@@ -1016,10 +1016,14 @@ impl AppUi {
                 self.playhead_anchor_sec = clamped;
                 self.playhead_anchor_inst = seek_now;
                 self.lyrics_webview_host.note_seek();
+                self.lyrics_view.output_clock = Default::default();
+                self.lyrics_view.gapless_delay_sec = None;
                 self.lyrics_view.animator.reset_word_clamps();
                 self.sync_smtc_publisher(true);
             }
         } else if is_next || is_prev {
+            self.lyrics_view.output_clock = Default::default();
+            self.lyrics_view.gapless_delay_sec = None;
             self.optimistic_pause_until = None;
             self.post_resume_sync_until = None;
             self.seek_antibounce_lock = None;

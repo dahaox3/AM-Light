@@ -28,7 +28,9 @@ fn strip_inline_test_module(full: &str) -> &str {
     while let Some(pos) = full[offset..].find("#[cfg(test)]") {
         let abs = offset + pos;
         let line_start = full[..abs].rfind('\n').map(|i| i + 1).unwrap_or(0);
-        if full[line_start..abs].trim().is_empty() {
+        // An indented test module (e.g. the fullscreen placement checks
+        // inside win_app) may be followed by more production functions.
+        if line_start == abs {
             let after = full[abs + "#[cfg(test)]".len()..].trim_start();
             if let Some(rest) = after.strip_prefix("mod ") {
                 let mod_name = rest
@@ -47,6 +49,13 @@ fn strip_inline_test_module(full: &str) -> &str {
         }
     }
     full
+}
+
+#[test]
+fn a_nested_test_does_not_truncate_the_rest_of_the_application() {
+    let prod = "mod app {\n    #[cfg(test)]\n    mod checks_tests {}\n    pub fn start() {}\n}\n";
+    let file = format!("{prod}#[cfg(test)]\nmod tests {{}}\n");
+    assert_eq!(strip_inline_test_module(&file), prod);
 }
 
 fn collect_module_prod_sources(module_stem: &str) -> Vec<(PathBuf, String)> {

@@ -2129,7 +2129,7 @@ pub fn control_with_seek_intent(
         seek_id,
         reply: r_tx,
     }).and_then(|()| {
-        r_rx.recv_timeout(Duration::from_secs(15))
+        r_rx.recv_timeout(super::manual_seek::CONTROL_TIMEOUT)
             .map_err(|_| "执行播放控制指令超时".to_string())?
     });
     // Includes dispatch failure, disconnection before the RPC, and timeouts.

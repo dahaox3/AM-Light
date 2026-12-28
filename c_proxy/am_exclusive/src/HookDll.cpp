@@ -27,6 +27,7 @@
 #include "audio_v2/AudioCoreGate.h"
 #include "audio_v2/AudioCoreRuntime.h"
 #include "audio_v2/NativeRenderGateProxy.h"
+#include "audio_v2/SharedRenderRecovery.h"
 
 extern "C" std::int32_t aml_viz_analyze(const std::int32_t*, std::uint32_t, std::uint32_t,
                                         std::uint8_t*, std::uint32_t);
@@ -2175,6 +2176,14 @@ void AudioCoreRuntimeEventCallback(void*, const ammod::audio_v2::AudioCoreRuntim
         break;
     }
     case ammod::audio_v2::AudioCoreRuntimeEvent::EndpointReleased: {
+        const auto& sink = snapshot.stats.sink;
+        Log(std::wstring(L"audio core v2 endpoint released backend=") +
+            (snapshot.asio ? L"ASIO" : L"WASAPI") +
+            L" media=" + std::to_wstring(snapshot.mediaGeneration) +
+            L" drainMs=" + std::to_wstring(sink.drainElapsedMs) +
+            (snapshot.asio ? L" stop=" + std::to_wstring(sink.asioStop) +
+                L" dispose=" + std::to_wstring(sink.asioDispose) +
+                L" refs=" + std::to_wstring(sink.asioReferences) : L""));
         SendAgentEvent(ammod::ipc::MessageType::StatusChanged,
                        ammod::ipc::RuntimeState::WaitingForStream, true, {}, nullptr, S_OK,
                        ammod::ipc::ErrorCategory::None, L"endpoint_released", {},
@@ -2202,7 +2211,9 @@ void AudioCoreRuntimeEventCallback(void*, const ammod::audio_v2::AudioCoreRuntim
             (snapshot.asio ? L" backend=ASIO interleaved=0" : L" backend=WASAPI interleaved=1") +
             L" periodFrames=" + std::to_wstring(snapshot.stats.sink.endpointPeriodFrames) +
             L" outputLatencyFrames=" + std::to_wstring(snapshot.stats.sink.outputLatencyFrames) + L"}");
-        Log(L"audio core v2 active qpc=" + std::to_wstring(CurrentQpc()));
+        Log(L"audio core v2 active qpc=" + std::to_wstring(CurrentQpc()) +
+            L" initialStatus=" + std::to_wstring(static_cast<unsigned>(snapshot.initialStatus)) +
+            L" initialFrames=" + std::to_wstring(snapshot.initialFrames));
         const auto& sourceFormat = snapshot.sourceFormat;
         const bool resampled = snapshot.resampled;
         const bool depthReduced = snapshot.reducingBitDepth;
@@ -2672,6 +2683,7 @@ AppleOSStatus __cdecl HookV2AudioConverterSetProperty(void* converter,
     const auto result = g_v2OriginalAudioConverterSetProperty
         ? g_v2OriginalAudioConverterSetProperty(converter, propertyId, dataSize, data) : -1;
     if (serializedCursorUpdate && result == 0) {
+        g_audioCoreRuntime.OnConverterCursorChanged(converter);
         g_nativeP0Puller.ResumeAfterCursorProperty(converter);
     }
     if (g_nativeTraceEnabled.load(std::memory_order_acquire) &&
@@ -2739,7 +2751,11 @@ AppleOSStatus __cdecl HookV2AudioConverterSetProperty(void* converter,
                                                        converter, _ReturnAddress());
                             g_audioCoreRuntime.OnConverterCreated(
                                 converter, sourceView, destinationView,
-                                g_threadGraphFormat.observationId, true);
+                                g_threadGraphFormat.observationId,
+                                sourceView.sampleRate == rate && sourceView.channelsPerFrame == channels &&
+                                    destinationView.sampleRate == rate && destinationView.channelsPerFrame == channels
+                                    ? ammod::audio_v2::ConverterDiscovery::AlacConfigured
+                                    : ammod::audio_v2::ConverterDiscovery::Description);
                             Log(L"v2 converter ASBD refreshed after ALAC cookie converter=" +
                                 std::to_wstring(reinterpret_cast<std::uintptr_t>(converter)) +
                                 L" sourceRate=" +
@@ -2809,7 +2825,7 @@ AppleOSStatus __cdecl HookV2AudioConverterGetProperty(void* converter,
                 ObserveDecodedSourceFormat(&source, format, converter, _ReturnAddress());
                 g_audioCoreRuntime.OnConverterCreated(
                     converter, sourceView, destinationView,
-                    g_threadGraphFormat.observationId, true);
+                    g_threadGraphFormat.observationId, ammod::audio_v2::ConverterDiscovery::Description);
                 Log(L"v2 streaming converter registered from output ASBD converter=" +
                     std::to_wstring(reinterpret_cast<std::uintptr_t>(converter)) +
                     L" registered=" + std::to_wstring(
@@ -3010,14 +3026,14 @@ AppleOSStatus __cdecl HookV2AudioConverterFillComplexBuffer(
     ammod::audio_v2::ApplePcmFormatView format{};
     if (!g_audioCoreRuntime.DestinationFormat(converter, format)) {
         g_audioCoreRuntime.RecordPcmReject(
-            ammod::audio_v2::AudioCorePcmRejectReason::NoDestinationFormat);
+            ammod::audio_v2::AudioCorePcmRejectReason::NoDestinationFormat, converter);
         return result;
     }
     const auto* list = static_cast<const AppleAudioBufferList*>(outputData);
     const auto count = list->mNumberBuffers;
     if (count == 0 || count > 8) {
         g_audioCoreRuntime.RecordPcmReject(
-            ammod::audio_v2::AudioCorePcmRejectReason::InvalidBufferList);
+            ammod::audio_v2::AudioCorePcmRejectReason::InvalidBufferList, converter);
         return result;
     }
     std::array<ammod::audio_v2::ApplePcmBufferView, 8> buffers{};
@@ -3540,15 +3556,20 @@ void V2OnNativeInitialize(void* context, void* client, const wchar_t* endpoint,
         L" result=" + HResultText(result) + L" qpc=" + std::to_wstring(CurrentQpc()) +
         L" endpoint=" + (endpoint ? std::wstring(endpoint) : std::wstring()) +
         L" format{" + FormatText(format) + L"}");
+    const bool stereoFloat = SUCCEEDED(result) && format && format->nChannels == 2 &&
+        format->wBitsPerSample == 32 && format->nBlockAlign == 8 &&
+        (format->wFormatTag == WAVE_FORMAT_IEEE_FLOAT ||
+         (format->wFormatTag == WAVE_FORMAT_EXTENSIBLE && format->cbSize >= 22 &&
+          reinterpret_cast<const WAVEFORMATEXTENSIBLE*>(format)->SubFormat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT));
     static_cast<ammod::audio_v2::AudioCoreRuntime*>(context)->OnNativeClientInitialized(
-        client, endpoint, shareMode, flags, format, result);
+        client, endpoint, shareMode, flags, format, result, stereoFloat ? format->nSamplesPerSec : 0);
 }
 
-void V2OnNativeStart(void* context, void* client, HRESULT result) noexcept {
+void V2OnNativeStart(void* context, void* client, HRESULT result, UINT32 initialPadding) noexcept {
     Log(L"v2 native client Start client=" +
         std::to_wstring(reinterpret_cast<std::uintptr_t>(client)) +
         L" result=" + HResultText(result) + L" qpc=" + std::to_wstring(CurrentQpc()));
-    static_cast<ammod::audio_v2::AudioCoreRuntime*>(context)->OnNativeClientStarted(client, result);
+    static_cast<ammod::audio_v2::AudioCoreRuntime*>(context)->OnNativeClientStarted(client, result, initialPadding);
 }
 
 bool V2BeforeNativeStop(void* context, void* client) noexcept {
@@ -3704,7 +3725,10 @@ ammod::audio_v2::NativeAudioCallbacks V2NativeCallbacks() noexcept {
     return {&g_audioCoreRuntime, &V2OnNativeInitialize, &V2OnNativeStart,
             &V2BeforeNativeStop, &V2OnNativeStop, &V2OnNativeReset, &V2ShouldSuppress,
             &V2OnNativeGetBuffer, &V2OnNativeReleaseBuffer, &V2OnNativeMethod,
-            &V2OnNativeService, &V2NativePumpPeriodMs};
+            &V2OnNativeService, &V2NativePumpPeriodMs,
+            [](void* context, void* client, const float* stereo, UINT32 frames) noexcept {
+                static_cast<ammod::audio_v2::AudioCoreRuntime*>(context)->OnSoftwareFrames(client, stereo, frames);
+            }};
 }
 
 void HookV2Device(IMMDevice* device);
@@ -3975,7 +3999,13 @@ DWORD WINAPI PipeClientLoop(void*) {
         bool routeRejected = false;
         VisualizerSession viz;
         std::uint64_t progressItem{}, progressRevision{};
-        ULONGLONG nextProgressAt{};
+        ULONGLONG nextProgressAt{}, fastProgressUntil{};
+        const auto restartProgress = [&]() noexcept {
+            // Only the pipe thread polls. Same-item Playing heartbeats
+            // update the revision without extending this short window.
+            nextProgressAt = 0;
+            fastProgressUntil = GetTickCount64() + 1500;
+        };
 
         Message incoming{};
         while (g_ipcConnected.load()) {
@@ -3985,16 +4015,40 @@ DWORD WINAPI PipeClientLoop(void*) {
             // or never repeat. Sample again without replaying a transport action.
             if (progressItem && g_ipcEnabled.load(std::memory_order_acquire) &&
                 GetTickCount64() >= nextProgressAt) {
-                nextProgressAt = GetTickCount64() + 250;
                 ammod::audio_v2::AudioCoreRuntime::PlaybackProgress p{};
-                if (g_audioCoreRuntime.ReadPlaybackProgress(progressRevision, progressItem, p)) {
+                const bool sampled = g_audioCoreRuntime.ReadPlaybackProgress(progressRevision, progressItem, p);
+                const auto sampledAt = GetTickCount64();
+                nextProgressAt = sampledAt + (sampledAt < fastProgressUntil ? 100 : 250);
+                if (sampled) {
                     const auto timing = L"lc1:" + std::to_wstring(p.qpc) + L":" +
                         std::to_wstring(p.media) + L":" + std::to_wstring(p.continuity) + L":" +
                         std::to_wstring(p.submitted) + L":" + std::to_wstring(p.boundary) + L":" +
                         std::to_wstring(p.latency) + L":" + std::to_wstring(p.seekEpoch);
-                    // Optional heartbeat, never a format report for the new song.
+                    // Optional numeric evidence on the control thread only. Older
+                    // clients ignore heartbeat.format and still read lc1 unchanged.
+                    const auto prefix = p.gapless.carried
+                        ? L"sq3:" + std::to_wstring(p.gapless.oldMedia) + L":" +
+                          std::to_wstring(p.gapless.usedTail) + L":" +
+                          std::to_wstring(p.gapless.carried)
+                        : p.lyric.trim
+                        ? L"sq4:" + std::to_wstring(p.lyric.prefix) + L":" +
+                          std::to_wstring(p.lyric.packet) + L":" + std::to_wstring(*p.lyric.trim) +
+                          L":" + std::to_wstring(p.lyric.carried)
+                        : p.seekTrim
+                        ? L"sq4:" + std::to_wstring(p.seekPrefixFrames) + L":" +
+                          std::to_wstring(p.seekPacketFrames) + L":" + std::to_wstring(*p.seekTrim)
+                        : p.lyric.packet
+                        ? L"sq2:" + std::to_wstring(p.lyric.prefix) + L":" +
+                          std::to_wstring(p.lyric.packet) + L":" +
+                          std::to_wstring(p.lyric.prefill) + L":" +
+                          std::to_wstring(p.lyric.carried)
+                        : (p.seekPrefixFrames || p.seekPrefillFrames)
+                        ? L"sq1:" + std::to_wstring(p.seekPrefixFrames) + L":" +
+                          std::to_wstring(p.seekPacketFrames) + L":" +
+                          std::to_wstring(p.seekPrefillFrames)
+                        : std::wstring{};
                     SendAgentEvent(MessageType::Heartbeat, RuntimeState::Active, true, {}, nullptr,
-                                   S_OK, ErrorCategory::None, timing, {}, 0, p.epoch, p.rate,
+                                   S_OK, ErrorCategory::None, timing, prefix, 0, p.epoch, p.rate,
                                    progressItem, progressRevision);
                 }
             }
@@ -4092,10 +4146,13 @@ DWORD WINAPI PipeClientLoop(void*) {
                     Log(L"transport intent playback_unavailable revision=" +
                         std::to_wstring(incoming.generation));
                 } else if (playback) {
+                    ammod::audio_v2::AudioCoreRuntime::ManualClockStatus clock{};
                     g_audioCoreRuntime.OnTransportPlaybackState(incoming.generation,
-                        playback->playing, playback->queueItem);
+                        playback->playing, playback->queueItem, &clock);
+                    if (clock != ammod::audio_v2::AudioCoreRuntime::ManualClockStatus::None)
+                        Log(L"v2 manual lyric Playing status=" + std::to_wstring(static_cast<unsigned>(clock)));
                     if (playback->playing && playback->queueItem) {
-                        if (progressItem != playback->queueItem) nextProgressAt = 0;
+                        if (progressItem != playback->queueItem) restartProgress();
                         progressItem = playback->queueItem;
                         progressRevision = incoming.generation;
                     } else {
@@ -4112,7 +4169,10 @@ DWORD WINAPI PipeClientLoop(void*) {
                     Log(L"transport intent skip_arm epoch=" +
                         std::to_wstring(incoming.generation));
                 } else if (wcscmp(incoming.detail, L"skip") == 0) {
-                    g_audioCoreRuntime.OnTransportSkip(incoming.generation);
+                    ammod::audio_v2::AudioCoreRuntime::ManualClockStatus clock{};
+                    g_audioCoreRuntime.OnTransportSkip(incoming.generation, &clock);
+                    if (clock != ammod::audio_v2::AudioCoreRuntime::ManualClockStatus::None)
+                        Log(L"v2 manual lyric skip status=" + std::to_wstring(static_cast<unsigned>(clock)));
                     Log(L"transport intent skip epoch=" +
                         std::to_wstring(incoming.generation));
                 } else if (wcscmp(incoming.detail, L"seek_begin") == 0) {
@@ -4121,6 +4181,7 @@ DWORD WINAPI PipeClientLoop(void*) {
                         std::to_wstring(incoming.generation));
                 } else if (wcscmp(incoming.detail, L"seek_commit") == 0) {
                     const auto queue = g_audioCoreRuntime.OnTransportSeekCommit(incoming.generation);
+                    if (progressItem) restartProgress();
                     Log(L"transport intent seek_commit epoch=" +
                         std::to_wstring(incoming.generation) +
                         L" paired=" + std::to_wstring(queue.paired) +
@@ -4129,7 +4190,10 @@ DWORD WINAPI PipeClientLoop(void*) {
                         L" sourceRate=" + std::to_wstring(queue.sampleRate) +
                         L" multipleGenerations=" + std::to_wstring(queue.multipleGenerations) +
                         L" newRegistration=" + std::to_wstring(queue.newRegistration) +
-                        L" sameRegistrationAfterCommit=" + std::to_wstring(queue.sameRegistrationAfterCommit));
+                        L" sameRegistrationAfterCommit=" + std::to_wstring(queue.sameRegistrationAfterCommit) +
+                        L" prefixMatched=" + std::to_wstring(queue.prefixMatched) +
+                        L" initialFrames=" + std::to_wstring(queue.initialFrames) +
+                        L" initialStatus=" + std::to_wstring(static_cast<unsigned>(queue.initialStatus)));
                 }
             } else if (incoming.type == MessageType::Goodbye) {
                 break;
@@ -4162,6 +4226,7 @@ DWORD WINAPI InitializeHooks(void*) {
     const auto directory = PathDirName(modulePath);
     g_iniPath = PathJoin(directory, L"am-exclusive.ini");
     g_logPath = PathJoin(directory, L"am-exclusive.log");
+    ammod::handoff::SetLogger(Log);
     LogEnvironmentSnapshot();
     g_nativeTraceEnabled.store(ReadBool(L"native_trace", false), std::memory_order_release);
     ammod::quality::SetEnabled(false);

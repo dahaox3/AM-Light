@@ -34,7 +34,11 @@ typedef struct AmlAsioStats {
     int32_t last_error;
     /* Native driver results. INT32_MIN means that operation was skipped. */
     int32_t stop_result, dispose_result;
-    uint32_t remaining_refs, reserved;
+    /* Reuses a reserved word. True only after media resumed and every
+       silent frame in this running endpoint was a zero-read source wait. */
+    uint32_t remaining_refs, wait_recovered;
+    /* QPC ticks at submission of submitted_frames. Zero if unavailable. */
+    uint64_t submitted_qpc;
 } AmlAsioStats;
 
 /* Serialize control calls. stats and set_blocked can run concurrently with
@@ -59,5 +63,5 @@ int32_t aml_asio_close(AmlAsio *sink, uint32_t drain);
 #ifdef __cplusplus
 }
 static_assert(sizeof(AmlAsioFormat) == 24);
-static_assert(sizeof(AmlAsioStats) == 104);
+static_assert(sizeof(AmlAsioStats) == 112);
 #endif

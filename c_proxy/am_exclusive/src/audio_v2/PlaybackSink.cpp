@@ -1,5 +1,6 @@
 #include "PlaybackSink.h"
 #include "OutputVisualizer.h"
+#include "SharedRenderRecovery.h"
 #include "../AudioErrors.h"
 
 #include <objbase.h>
@@ -92,6 +93,10 @@ HRESULT PlaybackSink::ResolveRoute(std::wstring_view id, GUID& driver) noexcept 
 HRESULT PlaybackSink::Open(const WasapiSinkConfig& config) noexcept {
     if (FAILED(ReleaseError())) return ReleaseError();
     if (State() != WasapiSinkState::Closed) return E_UNEXPECTED;
+    // Never race the shared clock probe with either output path. A probe
+    // already in a device call unwinds on cancellation. The runtime's normal
+    // busy retry keeps all queued media intact in the meantime.
+    if (!handoff::BeforeOpen()) return AUDCLNT_E_DEVICE_IN_USE;
     outputVisualizer.Break();
     if (!IsAsioDriver(config.asioDriver)) {
         useAsio_.store(false, std::memory_order_release);
@@ -111,6 +116,7 @@ HRESULT PlaybackSink::Open(const WasapiSinkConfig& config) noexcept {
                                                    : audio::kBitPerfectFormatUnavailable;
     if (hr == AUDCLNT_E_UNSUPPORTED_FORMAT) return unsupported;
     if (FAILED(hr)) return AsioResult(hr);
+    asioDriver_ = config.asioDriver;
     format_ = {negotiated.sample_rate, kSupportedChannels,
                static_cast<std::uint16_t>(negotiated.valid_bits),
                static_cast<std::uint16_t>(negotiated.container_bits),
@@ -139,14 +145,25 @@ HRESULT PlaybackSink::AsioResult(HRESULT result) noexcept {
     return result;
 }
 
+HRESULT PlaybackSink::CloseAsio(bool drain) noexcept {
+    const bool running = State() == WasapiSinkState::Running;
+    const auto hr = AsioResult(aml_asio_close(asio_, drain));
+    if (running && SUCCEEDED(hr)) {
+        const auto a = AsioStats();
+        if (a.state == AML_ASIO_CLOSED && !a.stop_result && !a.dispose_result && !a.remaining_refs)
+            handoff::Schedule(asioDriver_);
+    }
+    return hr;
+}
+
 HRESULT PlaybackSink::DrainAndClose() noexcept {
     outputVisualizer.Break();
-    return UsesAsio() ? AsioResult(aml_asio_close(asio_, 1)) : wasapi_.DrainAndClose();
+    return UsesAsio() ? CloseAsio(true) : wasapi_.DrainAndClose();
 }
 
 HRESULT PlaybackSink::Close() noexcept {
     outputVisualizer.Break();
-    if (UsesAsio()) return AsioResult(aml_asio_close(asio_, 0));
+    if (UsesAsio()) return CloseAsio(false);
     wasapi_.Close();
     return wasapi_.Stats().lastError;
 }
@@ -175,9 +192,11 @@ WasapiSinkStats PlaybackSink::Stats() const noexcept {
     const auto a = AsioStats();
     WasapiSinkStats s{};
     s.submittedFrames = a.submitted_frames;
+    s.submittedQpc = a.submitted_qpc;
     s.submittedBuffers = a.submitted_buffers;
     s.controlledSilenceFrames = a.silence_frames;
     s.sourceWaits = a.source_waits;
+    s.asioWaitRecovered = a.wait_recovered == 1 && !a.waiting && !a.reopen;
     s.clientStarts = a.client_starts;
     s.underruns = a.underruns;
     s.drainElapsedMs = a.drain_ms;
@@ -185,6 +204,9 @@ WasapiSinkStats PlaybackSink::Stats() const noexcept {
     s.endOfStreamComplete = a.complete != 0;
     s.endpointPeriodFrames = a.period_frames;
     s.outputLatencyFrames = a.output_latency_frames;
+    s.asioStop = a.stop_result;
+    s.asioDispose = a.dispose_result;
+    s.asioReferences = a.remaining_refs;
     s.lastError = a.last_error;
     return s;
 }

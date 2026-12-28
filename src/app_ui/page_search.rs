@@ -7,6 +7,8 @@ use super::*;
 pub(in crate::app_ui) const SEARCH_FILTER_LIBRARY: u8 = 5;
 
 const CHIP_H: f32 = 30.0;
+const APPLE_ONLY: &str = "仅 Apple Music";
+const APPLE_AND_NETEASE: &str = "Apple Music + 网易云";
 const TILE_H: f32 = 72.0;
 const TILE_GAP: f32 = 12.0;
 
@@ -152,7 +154,81 @@ struct Tile<'a> {
     play: Option<UiAction>,
 }
 
+// Keep the field centered where possible. Give the source control a new row
+// before it would squeeze the input below its normal minimum width.
+fn search_header(x0: f32, y: f32, w: f32, mut source: Option<RectF>) -> (RectF, Option<RectF>) {
+    let bar_w = (w * 0.62).clamp(240.0, 640.0).min(w);
+    let mut bar = RectF::new(x0 + (w - bar_w) * 0.5, y + 6.0, bar_w, 44.0);
+    if let Some(chip) = &mut source {
+        let room = chip.x - x0 - 16.0;
+        if room >= 240.0 {
+            bar.w = bar.w.min(room);
+            bar.x = bar.x.min(x0 + room - bar.w);
+            chip.y = bar.center_y() - chip.h * 0.5;
+        } else {
+            chip.y = bar.bottom() + 10.0;
+        }
+    }
+    (bar, source)
+}
+
 impl AppUi {
+    pub(super) fn apple_search_source_rect(
+        &self,
+        r: &mut D2DRenderer,
+        x0: f32,
+        y: f32,
+        w: f32,
+    ) -> Option<RectF> {
+        if !self.settings.playback_backend.is_apple_music() {
+            return None;
+        }
+        // Reserve both translations so toggling never moves the input or the pointer target.
+        let label = Self::fitted_w(r, APPLE_ONLY, 12.8, 500, 24.0, 0.0)
+            .max(Self::fitted_w(r, APPLE_AND_NETEASE, 12.8, 500, 24.0, 0.0));
+        let hint = Self::fitted_w(r, "切换", 12.0, 600, 24.0, 48.0);
+        let width = (label + hint).min(w);
+        Some(RectF::new(x0 + w - width, y, width, CHIP_H))
+    }
+
+    pub(super) fn draw_apple_search_source(&mut self, r: &mut D2DRenderer, chip: RectF) {
+        let label = if self.settings.apple_search_include_netease {
+            APPLE_AND_NETEASE
+        } else {
+            APPLE_ONLY
+        };
+        let hover = self.search_pointer_in(chip);
+        let t = self.eval_hover_alpha(fnv1a_hover_key("srch_pill", "apple_source"), hover);
+        let hint = Self::fitted_w(r, "切换", 12.0, 600, 24.0, 48.0).min(chip.w * 0.45);
+        let split = chip.right() - hint;
+        r.fill_rounded_rect(chip, chip.h * 0.5, Theme::ink(0.065 + 0.055 * t));
+        if !Theme::is_light() {
+            r.stroke_rounded_rect_inset(chip, chip.h * 0.5, Theme::ink(0.08 + 0.08 * t), 0.9);
+        }
+        r.draw_text(
+            label,
+            RectF::new(chip.x + 8.0, chip.y, (chip.w - hint - 16.0).max(0.0), chip.h),
+            12.8,
+            500,
+            Theme::text_primary(),
+            TextAlign::Center,
+            true,
+            false,
+        );
+        r.draw_line(split, chip.y + 8.0, split, chip.bottom() - 8.0, Theme::ink(0.15), 1.0);
+        r.draw_text(
+            "切换",
+            RectF::new(split, chip.y, hint, chip.h),
+            12.0,
+            600,
+            Theme::accent().lerp(Theme::text_primary(), t),
+            TextAlign::Center,
+            true,
+            false,
+        );
+        self.hit_regions.push(HitRegion { rect: chip, action: UiAction::ToggleAppleSearchNetEase });
+    }
+
     pub(in crate::app_ui) fn draw_search_page(
         &mut self,
         r: &mut D2DRenderer,
@@ -160,10 +236,14 @@ impl AppUi {
         mut y: f32,
         w: f32,
     ) -> f32 {
-        let bar_w = (w * 0.62).clamp(240.0, 640.0).min(w);
-        let bar = RectF::new(x0 + (w - bar_w) * 0.5, y + 6.0, bar_w, 44.0);
+        let source = self.apple_search_source_rect(r, x0, y, w);
+        let (bar, source) = search_header(x0, y, w, source);
         self.draw_music_search_box(r, bar);
         y = bar.bottom() + 22.0;
+        if let Some(chip) = source {
+            self.draw_apple_search_source(r, chip);
+            y = y.max(chip.bottom() + 14.0);
+        }
         let query = self.search_query.trim().to_string();
         if query.is_empty() {
             return self.draw_search_landing(r, x0, y, w);
@@ -1002,6 +1082,27 @@ mod tests {
         );
         assert_eq!(pick_top_hits("nobody", &artists, &songs, &albums, &[], 2)[0], TopHit::Artist(1));
         assert!(pick_top_hits("x", &[], &[], &[], &[], 6).is_empty());
+    }
+
+    #[test]
+    fn apple_search_source_keeps_the_field_clear_at_wrap_and_wide_widths() {
+        let left = 20.0;
+        for w in [300.0f32, 455.0, 456.0, 540.0, 860.0, 1500.0] {
+            let (plain, none) = search_header(left, 0.0, w, None);
+            assert!(none.is_none());
+            assert!((plain.center_x() - (left + w * 0.5)).abs() < 0.01);
+            let source = RectF::new(left + w - 200.0, 0.0, 200.0, CHIP_H);
+            let (bar, source) = search_header(left, 0.0, w, Some(source));
+            let chip = source.unwrap();
+            assert!(bar.x >= left && bar.w >= 240.0 && bar.right() <= left + w);
+            assert_eq!(chip.right(), left + w);
+            if w < 456.0 {
+                assert!(chip.y >= bar.bottom() + 10.0);
+            } else {
+                assert!(bar.right() + 16.0 <= chip.x + 0.01);
+                assert_eq!(bar.center_y(), chip.center_y());
+            }
+        }
     }
 
     #[test]

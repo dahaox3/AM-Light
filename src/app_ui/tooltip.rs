@@ -487,7 +487,10 @@ impl AppUi {
     pub(in crate::app_ui) fn draw_tooltip(&mut self, r: &mut D2DRenderer, win: RectF) {
         let avoid_webview = self.show_lyrics_overlay && self.lyrics_webview_host.is_mounted()
             && !self.is_window_fullscreen && !r.composes_above_children;
-        let _ = self.draw_tooltip_surface(r, win, avoid_webview);
+        let folia = self.webview_last_plugin_id == crate::plugins::lyrics_webview::FOLIA_WEBVIEW_PLUGIN_ID;
+        if let Some(bubble) = self.draw_tooltip_surface(r, win, avoid_webview && !folia) {
+            self.record_folia_surface(r, crate::plugins::lyrics_webview::StageSurface::Tooltip, bubble, 8.0);
+        }
     }
 
     fn draw_tooltip_surface(&self, r: &mut D2DRenderer, win: RectF, avoid_webview: bool) -> Option<RectF> {
@@ -648,7 +651,7 @@ mod tests {
         }
     }
 
-    fn assert_folia_label(
+    fn assert_legacy_label(
         win: RectF,
         dpi: f32,
         zones: &[crate::lyrics_view::LyricsHitZone],
@@ -664,6 +667,18 @@ mod tests {
                 || bubble.y * dpi >= (stage.y + stage.height) as f32 + 0.5,
             "stage crossed at {dpi}: {bubble:?}"
         );
+        assert_folia_label(win, dpi, zones, anchor, bubble);
+    }
+
+    fn assert_folia_label(
+        win: RectF,
+        dpi: f32,
+        zones: &[crate::lyrics_view::LyricsHitZone],
+        anchor: RectF,
+        bubble: RectF,
+    ) {
+        assert!(bubble.x >= win.x && bubble.right() <= win.right() + 0.001);
+        assert!(bubble.y >= win.y && bubble.bottom() <= win.bottom() + 0.001);
         for x in [anchor.x, anchor.center_x(), anchor.right()] {
             for y in [anchor.y, anchor.center_y(), anchor.bottom()] {
                 assert!(!bubble.contains(x, y), "pointer at {x},{y} under {bubble:?}");
@@ -713,7 +728,7 @@ mod tests {
                         let text_h = lines * 16.0;
                         let b = place_in_band(z.rect, (w, text_h + 10.0), band);
                         assert!(b.h >= text_h && b.w >= w);
-                        assert_folia_label(win, dpi, &zones, z.rect, b);
+                        assert_legacy_label(win, dpi, &zones, z.rect, b);
                     }
                 }
             }
@@ -750,13 +765,8 @@ mod tests {
             i18n::set_active_language(lang);
             r.resize(w, h, dpi);
             let win = RectF::new(0.0, 0.0, r.logical_width(), r.logical_height());
-            let stage = crate::app_ui::render_loop::webview_stage_bounds(win, dpi, (w, h), false);
-            let child = RectF::new(
-                stage.x as f32 / dpi, stage.y as f32 / dpi,
-                stage.width as f32 / dpi, stage.height as f32 / dpi,
-            );
             let draw_chrome = |ui: &mut AppUi, r: &mut D2DRenderer| {
-                r.begin_draw(Color::rgb(19, 19, 22));
+                r.begin_draw(Color::rgb(54, 48, 67));
                 ui.lyrics_view.clear_custom_stage_chrome_hits();
                 ui.lyrics_view.draw_custom_stage_chrome(
                     r, win, &ui.smtc, None, false, 0.0, false, false, ui.mouse_pos,
@@ -772,7 +782,7 @@ mod tests {
                 if ui.tip_for_lyrics(&z.action).is_none() {
                     continue;
                 }
-                let y = if z.rect.y < child.y { z.rect.bottom() - 0.1 } else { z.rect.y + 0.1 };
+                let y = if z.rect.center_y() < win.center_y() { z.rect.bottom() - 0.1 } else { z.rect.y + 0.1 };
                 ui.mouse_pos = (z.rect.center_x(), y);
                 ui.tooltip = Tooltip::default();
                 let at = ui.tooltip_spot().expect("real lyrics button");
@@ -783,15 +793,12 @@ mod tests {
                 }
                 assert_eq!(ui.tooltip.alpha, 1.0);
                 draw_chrome(&mut ui, &mut r);
-                let b = ui.draw_tooltip_surface(&mut r, win, true).unwrap();
+                let b = ui.draw_tooltip_surface(&mut r, win, false).unwrap();
                 assert_folia_label(win, dpi, &zones, z.rect, b);
-                // Paint the simulated child last so any spill would be hidden
-                // exactly at its physical bounds. No browser or player session.
-                r.fill_rect(child, Color::rgb(54, 48, 67));
                 r.end_draw_and_present(false);
                 assert_eq!(r.total_d2d_end_draw_errors(), 0);
                 let name = match z.action {
-                    LyricsHitAction::CloseLyrics if z.rect.y < child.y => "collapse",
+                    LyricsHitAction::CloseLyrics if z.rect.center_y() < win.center_y() => "collapse",
                     LyricsHitAction::CloseLyrics if z.rect.w >= 40.0 => "cover",
                     LyricsHitAction::OpenTranslationMenu(_) => "translation",
                     LyricsHitAction::TogglePlayPause => "play",

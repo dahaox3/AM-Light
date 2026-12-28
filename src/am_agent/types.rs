@@ -1607,7 +1607,8 @@ pub(in crate::am_agent) fn resolve_manual_next_route(
 }
 
 /// Routes manual `"prev"` commands:
-/// - When `prev_pos_sec > 3.0`, always uses `NativeSkip` to restart the current track at 0:00.
+/// - When `prev_pos_sec > 3.0`, normally use `NativeSkip`. At the start of a
+///   restored COM feed, the previous track may only exist in our local queue.
 /// - When `prev_pos_sec <= 3.0` under `RepeatMode::One`, bypasses bare `SkipPrevious (5006)`
 ///   (whose `GetPreviousTrack` returns `currentTrack`) and explicitly retreats to
 ///   `if cur_idx == 0 { len - 1 } else { cur_idx - 1 }` via `start_or_queue_tracks_window`.
@@ -1619,6 +1620,7 @@ pub(in crate::am_agent) fn resolve_manual_next_route(
 pub(in crate::am_agent) fn resolve_manual_prev_route(
     repeat_mode: RepeatMode,
     prev_pos_sec: f64,
+    settled_playing: bool,
     started_via_library_params: bool,
     loaded_queue_prefix_offset: usize,
     loaded_queue_initial_end_offset: usize,
@@ -1634,7 +1636,27 @@ pub(in crate::am_agent) fn resolve_manual_prev_route(
     cloud_lib_cache: &HashMap<String, String>,
 ) -> ManualSkipRoute {
     if prev_pos_sec > 3.0 {
-        return ManualSkipRoute::NativeSkip;
+        // StartOrQueuePlayback is sent with index zero, even when the
+        // restored item is well into the local window. SkipPrevious at
+        // that boundary can stop playback without starting a decoder.
+        // A title or a stale index hint alone is not evidence of the item.
+        let at_restored_prefix = settled_playing
+            && repeat_mode == RepeatMode::Off
+            && last_queue_pos > 0
+            && last_queue_pos == loaded_queue_prefix_offset
+            && last_queue.get(last_queue_pos).is_some_and(|current| {
+                track_matches_current_identity(
+                    current,
+                    cur_aid,
+                    cur_cloud_id,
+                    cur_req_id,
+                    cur_lib_id,
+                    cloud_lib_cache,
+                )
+            });
+        if !at_restored_prefix {
+            return ManualSkipRoute::NativeSkip;
+        }
     }
 
     if repeat_mode == RepeatMode::One {

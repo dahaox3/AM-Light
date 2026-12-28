@@ -719,6 +719,22 @@ pub struct FullscreenRestorePlan {
     pub show_maximized: bool,
 }
 
+/// Keep the same pixel grid in a maximized player and in fullscreen.
+/// Windows clips the taskbar strip. Leave restored or tiled windows alone.
+#[cfg(feature = "full-app")]
+pub(crate) fn player_surface_height(
+    client: (u32, u32), monitor: (u32, u32), dpi: f32, maximized: bool,
+) -> u32 {
+    let extra = monitor.1.saturating_sub(client.1);
+    if maximized && client.0 > 0 && client.1 > 0 && monitor.0 == client.0
+        && extra <= (76.0 * dpi.max(1.0)) as u32 && extra <= client.1 / 6
+    {
+        client.1.max(monitor.1)
+    } else {
+        client.1
+    }
+}
+
 /// Strips sizing frame & maximize box flags (`WS_THICKFRAME | WS_MAXIMIZEBOX | WS_MAXIMIZE`)
 /// so DWM recognizes our `WS_POPUP` monitor-sized window as borderless fullscreen and auto-hides
 /// the Windows taskbar without requiring `HWND_TOPMOST`.
@@ -878,6 +894,74 @@ mod win_app {
     const WM_POWERBROADCAST: u32 = 0x0218;
     const WM_WTSSESSION_CHANGE: u32 = 0x02B1;
 
+    // SetWindowPlacement can report a restored size on its way to maximized.
+    // Keep the previous frame until the caller can query the settled client.
+    #[derive(Default)]
+    struct FullscreenPlacement {
+        active: bool,
+        first_size: Option<(u32, u32)>,
+        size_messages: u32,
+    }
+
+    impl FullscreenPlacement {
+        fn begin(&mut self) {
+            *self = Self { active: true, ..Self::default() };
+        }
+
+        fn defer_size(&mut self, size: (u32, u32)) -> bool {
+            if !self.active {
+                return false;
+            }
+            self.first_size.get_or_insert(size);
+            self.size_messages += 1;
+            true
+        }
+
+        fn finish(&mut self) -> Self {
+            std::mem::take(self)
+        }
+    }
+
+    #[cfg(test)]
+    mod fullscreen_placement_tests {
+        use super::FullscreenPlacement;
+
+        #[test]
+        fn fullscreen_placement_defers_restore_before_maximize() {
+            let monitor = (3840, 2160);
+            let maximized = (3840, 2052);
+            let restored = (2280, 1340);
+            let mut placement = FullscreenPlacement::default();
+
+            placement.begin();
+            assert!(placement.defer_size(restored));
+            assert!(placement.defer_size(maximized));
+            let observed = placement.finish();
+            assert_eq!(observed.first_size, Some(restored));
+            assert_eq!(observed.size_messages, 2);
+            assert!(!placement.active);
+            assert_eq!(crate::player_surface_height(maximized, monitor, 2.25, true), monitor.1);
+
+            // The next transition starts with a fresh message history.
+            placement.begin();
+            assert!(placement.defer_size(monitor));
+            let observed = placement.finish();
+            assert_eq!(observed.first_size, Some(monitor));
+            assert_eq!(observed.size_messages, 1);
+        }
+
+        #[test]
+        fn fullscreen_placement_without_size_messages_releases_ordinary_resizes() {
+            let mut placement = FullscreenPlacement::default();
+            assert!(!placement.defer_size((960, 720)));
+            placement.begin();
+            let observed = placement.finish();
+            assert_eq!(observed.first_size, None);
+            assert_eq!(observed.size_messages, 0);
+            assert!(!placement.defer_size((1120, 840)));
+        }
+    }
+
     struct WindowContext {
         renderer: D2DRenderer,
         ui: AppUi,
@@ -907,6 +991,7 @@ mod win_app {
         saved_normal_window: Option<(i32, i32, i32, i32, bool)>,
         /// Saved pre-fullscreen window style & desktop placement before entering borderless fullscreen.
         saved_fullscreen_window: Option<(crate::SavedFullscreenWindow, Option<WINDOWPLACEMENT>)>,
+        fullscreen_placement: FullscreenPlacement,
         /// Last settled visible window rect in DIPs (anchors DirectComposition Maximize/Unmaximize transforms).
         last_window_rect_dip: Option<crate::window_transition::WindowRectDip>,
         /// Internal re-entry bypass flag so deferred `ShowWindow(SW_MINIMIZE)` never loops.
@@ -2090,7 +2175,9 @@ mod win_app {
         ctx: &mut WindowContext,
         suppress_max_anim: bool,
     ) -> bool {
-        if IsIconic(hwnd).as_bool() {
+        // DefWindowProc(WM_WINDOWPOSCHANGED), DPI changes and WM_PAINT can
+        // all re-enter here before the outer placement operation returns.
+        if ctx.fullscreen_placement.active || IsIconic(hwnd).as_bool() {
             return false;
         }
         let mut rc = RECT::default();
@@ -2127,7 +2214,10 @@ mod win_app {
                     cur_rect_dip,
                 );
             }
-            ctx.renderer.resize(w_px, h_px, scale);
+            let reserve = crate::player_surface_height(
+                (w_px, h_px), ctx.monitor_phys_size, scale, maximized,
+            );
+            ctx.renderer.resize_player(w_px, h_px, scale, reserve);
             ctx.ui.lyrics_view.on_viewport_changed();
             ctx.dirty = true;
         }
@@ -2137,6 +2227,20 @@ mod win_app {
             }
         }
         changed
+    }
+
+    unsafe fn render_resized_frame(ctx: &mut WindowContext, msg: u32) {
+        let dt = ctx.last_modal_render.elapsed().as_secs_f32().clamp(0.001, 0.033);
+        ctx.last_modal_render = Instant::now();
+        {
+            let _busy = watchdog::begin_ui_busy(UiStage::Drain, msg);
+            if ctx.ui.drain_messages(&mut ctx.renderer) { settings::refresh(); }
+        }
+        {
+            let _busy = watchdog::begin_ui_busy(UiStage::Render, msg);
+            ctx.ui.step_and_render_ex(&mut ctx.renderer, dt, true);
+        }
+        ctx.dirty = false;
     }
 
     unsafe extern "system" fn wnd_proc(
@@ -2337,7 +2441,7 @@ mod win_app {
                             } else {
                                 ctx.nc_mouse_leave_tracked = false;
                             }
-                            if !still_inside && ctx.ui.on_mouse_leave() {
+                            if !still_inside && !ctx.renderer.stage_owns_cursor() && ctx.ui.on_mouse_leave() {
                                 ctx.dirty = true;
                             }
                         }
@@ -2555,7 +2659,7 @@ mod win_app {
                     WIN_CTX.with(|cell| {
                         if let Ok(mut borrow) = cell.try_borrow_mut() {
                             if let Some(ctx) = borrow.as_mut() {
-                                if ctx.in_sizemove {
+                                if ctx.in_sizemove && !ctx.fullscreen_placement.active {
                                     let _ = sync_window_geometry_if_needed(hwnd, ctx, false);
                                     {
                                         let _busy = watchdog::begin_ui_busy(UiStage::Drain, msg);
@@ -2708,6 +2812,9 @@ mod win_app {
                     WIN_CTX.with(|cell| {
                         if let Ok(mut borrow) = cell.try_borrow_mut() {
                             if let Some(ctx) = borrow.as_mut() {
+                                if ctx.fullscreen_placement.defer_size((w_px, h_px)) {
+                                    return;
+                                }
                                 let was_min = was_minimized(ctx);
                                 ctx.ui.resume_from_minimize();
                                 if was_min
@@ -2718,22 +2825,7 @@ mod win_app {
                                     arm_restore_from_minimize_in_ctx(ctx);
                                 }
                                 let _ = sync_window_geometry_if_needed(hwnd, ctx, was_min);
-                                // Real-time live layout + non-blocking D2D/DComp present during resize/restore!
-                                let dt = ctx
-                                    .last_modal_render
-                                    .elapsed()
-                                    .as_secs_f32()
-                                    .clamp(0.001, 0.033);
-                                ctx.last_modal_render = Instant::now();
-                                {
-                                    let _busy = watchdog::begin_ui_busy(UiStage::Drain, msg);
-                                    if ctx.ui.drain_messages(&mut ctx.renderer) { settings::refresh(); }
-                                }
-                                {
-                                    let _busy = watchdog::begin_ui_busy(UiStage::Render, msg);
-                                    ctx.ui.step_and_render_ex(&mut ctx.renderer, dt, true);
-                                }
-                                ctx.dirty = false;
+                                render_resized_frame(ctx, msg);
                             }
                         }
                     });
@@ -2901,24 +2993,13 @@ mod win_app {
                     WIN_CTX.with(|cell| {
                         if let Ok(mut borrow) = cell.try_borrow_mut() {
                             if let Some(ctx) = borrow.as_mut() {
+                                if ctx.fullscreen_placement.active {
+                                    return;
+                                }
                                 let _ = sync_window_geometry_if_needed(hwnd, ctx, false);
                                 // WM_SIZE has already drawn the new size, and the timer keeps animations going.
                                 if ctx.in_sizemove && ctx.dirty {
-                                    let dt = ctx
-                                        .last_modal_render
-                                        .elapsed()
-                                        .as_secs_f32()
-                                        .clamp(0.001, 0.033);
-                                    ctx.last_modal_render = Instant::now();
-                                    {
-                                        let _busy = watchdog::begin_ui_busy(UiStage::Drain, msg);
-                                        if ctx.ui.drain_messages(&mut ctx.renderer) { settings::refresh(); }
-                                    }
-                                    {
-                                        let _busy = watchdog::begin_ui_busy(UiStage::Render, msg);
-                                        ctx.ui.step_and_render_ex(&mut ctx.renderer, dt, true);
-                                    }
-                                    ctx.dirty = false;
+                                    render_resized_frame(ctx, msg);
                                 } else if !ctx.in_sizemove {
                                     ctx.dirty = true;
                                 }
@@ -2939,7 +3020,7 @@ mod win_app {
                 WIN_CTX.with(|cell| {
                     if let Ok(mut borrow) = cell.try_borrow_mut() {
                         if let Some(ctx) = borrow.as_mut() {
-                            if !ctx.mouse_leave_tracked {
+                            if !ctx.mouse_leave_tracked && !ctx.renderer.stage_owns_cursor() {
                                 ctx.mouse_leave_tracked = true;
                                 arm_leave = true;
                             }
@@ -3530,6 +3611,7 @@ mod win_app {
                 }
 
                 let mut action: Option<FsSyncAction> = None;
+                let mut resizes_before = 0;
                 WIN_CTX.with(|cell| {
                     if let Ok(mut borrow) = cell.try_borrow_mut() {
                         if let Some(ctx) = borrow.as_mut() {
@@ -3541,8 +3623,8 @@ mod win_app {
                                 ctx.renderer.clear_window_transition_dcomp();
                             }
                             ctx.suppress_maximize_transition = true;
-                            // The next synchronous WM_SIZE already carries the final bounds.
-                            ctx.ui.fullscreen_geometry_pending = None;
+                            ctx.fullscreen_placement.begin();
+                            resizes_before = ctx.renderer.buffer_resizes;
                             if ctx.ui.is_window_fullscreen {
                                 action = Some(FsSyncAction::Enter {
                                     already_saved: ctx.saved_fullscreen_window.is_some(),
@@ -3677,14 +3759,29 @@ mod win_app {
                             if let Some(ctx) = borrow.as_mut() {
                                 ctx.force_mon_refresh = true;
                                 refresh_window_monitor_metrics(hwnd, ctx, true);
+                                // Keep WM_NCCALCSIZE and WINDOWPLACEMENT fully native. Only
+                                // this final client size reaches the swap chain and WebView.
+                                let placement = ctx.fullscreen_placement.finish();
+                                ctx.ui.fullscreen_geometry_pending = None;
                                 let _ = sync_window_geometry_if_needed(hwnd, ctx, true);
                                 ctx.suppress_maximize_transition = false;
                                 let scale_after = dpi_scale_for_hwnd(hwnd);
                                 if let Some(r_dip) = query_window_rect_dip(hwnd, scale_after) {
                                     ctx.last_window_rect_dip = Some(r_dip);
                                 }
-                                ctx.ui.lyrics_view.on_viewport_changed();
-                                ctx.dirty = true;
+                                if !IsIconic(hwnd).as_bool() && IsWindowVisible(hwnd).as_bool() {
+                                    render_resized_frame(ctx, msg);
+                                } else {
+                                    ctx.dirty = true;
+                                }
+                                let r = &ctx.renderer;
+                                if let Ok(desc) = r.swap_chain.GetDesc1() {
+                                    crate::logger::info("lyrics-window", &format!(
+                                        "fullscreen={} client={}x{} surface={}x{} resize_calls={} foreground={} size_messages={} first_size={:?}",
+                                        ctx.ui.is_window_fullscreen, r.width_px, r.height_px,
+                                        desc.Width, desc.Height, r.buffer_resizes.saturating_sub(resizes_before),
+                                        r.composes_above_children, placement.size_messages, placement.first_size));
+                                }
                             }
                         }
                     });
@@ -4373,7 +4470,7 @@ mod win_app {
             let h_px = (rc.bottom - rc.top).max(64) as u32;
             let scale = dpi_scale_for_hwnd(hwnd);
 
-            let renderer = match D2DRenderer::new_for_player(hwnd, w_px, h_px, scale) {
+            let mut renderer = match D2DRenderer::new_for_player(hwnd, w_px, h_px, scale) {
                 Ok(r) => r,
                 Err(e) => {
                     let _modal = watchdog::enter_modal_pause();
@@ -4443,6 +4540,10 @@ mod win_app {
             );
             ui.current_monitor_hz = init_mon_hz;
             ui.current_monitor_phys_size = init_mon_phys;
+            if IsZoomed(hwnd).as_bool() {
+                let height = crate::player_surface_height((w_px, h_px), init_mon_phys, scale, true);
+                renderer.resize_player(w_px, h_px, scale, height);
+            }
             ui.is_window_focused = GetForegroundWindow() == hwnd;
             ui.is_window_minimized = IsIconic(hwnd).as_bool();
             ui.start_startup_tasks();
@@ -4500,6 +4601,7 @@ mod win_app {
                     cursor_ibeam,
                     saved_normal_window: None,
                     saved_fullscreen_window: None,
+                    fullscreen_placement: FullscreenPlacement::default(),
                     last_window_rect_dip: query_window_rect_dip(hwnd, scale),
                     bypass_minimize_intercept: false,
                     suppress_maximize_transition: false,

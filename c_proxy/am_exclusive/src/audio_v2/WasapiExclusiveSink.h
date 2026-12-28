@@ -79,6 +79,10 @@ struct WasapiSinkStats final {
     bool endOfStreamComplete{};
     std::uint32_t endpointPeriodFrames{};
     std::uint32_t outputLatencyFrames{};
+    std::int32_t asioStop{}, asioDispose{};
+    std::uint32_t asioReferences{};
+    std::uint64_t submittedQpc{}; // ASIO media submission only. Zero if unavailable.
+    bool asioWaitRecovered{};
 };
 
 enum class WasapiSinkState : std::uint8_t {

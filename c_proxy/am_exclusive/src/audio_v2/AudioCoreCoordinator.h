@@ -71,6 +71,10 @@ public:
     HRESULT PauseEndpoint(bool drain = true) noexcept;
     bool EndpointReleased() const noexcept { return endpointReleased_; }
     HRESULT ResumeEndpoint() noexcept;
+    // Control thread only, after producer quiescence and immediately before
+    // Disable. Save DeliveredSourceFrames() first. On success the caller
+    // owns the whole front block, including its already delivered prefix.
+    std::unique_ptr<PcmQueue> TakePausedQueue() noexcept;
 
     bool ShouldSuppressNative() const noexcept;
     bool IsEnabled() const noexcept { return gate_.UiEnabled(); }
@@ -145,11 +149,14 @@ private:
     BitPerfectVerifier verifier_{};
     PlaybackSink sink_{};
     bool endpointReleased_{};
+    bool pausedAfterDrain_{};
+    std::uint64_t endpointDeliveryBase_{};
     PcmFormat resumeFormat_{};
     HANDLE sourceReadyEvent_{};
     std::uint64_t nextSequence_{};
     std::atomic<std::uint64_t> capturedFrames_{};
     std::atomic<std::uint64_t> droppedFrames_{};
+    std::atomic<bool> terminalBlockQueued_{};
     std::atomic<HRESULT> producerError_{S_OK};
 };
 

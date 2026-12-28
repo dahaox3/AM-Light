@@ -48,7 +48,7 @@ try {
     }
 
     Invoke-AmLightOfflineAudioCommand 'cl.exe' ($flags + @("$PSScriptRoot/wasapi_pause.cpp",
-        '/link', 'ole32.lib', 'avrt.lib', 'uuid.lib'))
+        '/link', 'ole32.lib', 'avrt.lib', 'uuid.lib', 'ksuser.lib'))
     Invoke-AmLightOfflineAudioCommand "$cpp/wasapi_pause.exe"
     Write-Output "Offline audio tests passed. Runtime and queue runs = $Repeat. Artifacts in $target"
 } finally {

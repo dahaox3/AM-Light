@@ -34,7 +34,7 @@ $flags = @('/nologo', '/std:c++20', '/EHsc', '/utf-8', '/MT', '/O2', '/W4', '/WX
            '/I../src', '/I../third_party/rigtorp-SPSCQueue/include')
 cl.exe @flags tests/playback_sink.cpp ../src/audio_v2/AudioCoreCoordinator.cpp ../src/audio_v2/ResampledPcmSource.cpp ../src/audio_v2/AudioCoreRuntime.cpp /link ole32.lib
 .\playback_sink.exe
-cl.exe @flags tests/wasapi_pause.cpp /link ole32.lib avrt.lib uuid.lib
+cl.exe @flags tests/wasapi_pause.cpp /link ole32.lib avrt.lib uuid.lib ksuser.lib
 .\wasapi_pause.exe
 ```
 
@@ -43,6 +43,8 @@ cl.exe @flags tests/wasapi_pause.cpp /link ole32.lib avrt.lib uuid.lib
 Version 2.4 retains the 1,680-byte message. Both peers advertise `AMLIGHT_AUDIO_24` in their handshake. A broker status with empty `endpointId` selects native WASAPI exclusive. A value of `asio:{CLSID}` selects an ASIO driver registered in the 64-bit machine-wide ASIO key. Choose the route with exclusive output disabled. Reopening rechecks registration. Unsupported layouts and missing devices produce explicit errors. Only an explicitly enabled conversion allows a substitute sample rate or narrower output.
 
 Pausing drains submitted periods before the client is released. Resume preserves the current queue and any staged conversion history. The worker retries a busy endpoint after 150, 400 and 900 ms when no source frames were consumed. A vendor call already in progress has its own duration. Control operations wait for in-flight callbacks before releasing their context.
+
+After a successful ASIO close, the helper waits 700 ms for a new stream. If playback stays idle and one active Windows render interface matches the registered driver, a background worker checks the shared clock and buffer consumption with silence. Two independent frozen streams at the same mix rate allow one 150 ms silent exclusive stream on that same endpoint. A fresh shared stream checks the result. Reopening either output cancels pending work. A busy or ambiguous device receives no recovery attempt. No default route, volume or persistent format setting changes. The log records the closure, clock observations and result. The check runs in the Apple agent process and cannot survive termination of that process.
 
 ## Host integration
 

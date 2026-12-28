@@ -1274,6 +1274,9 @@ pub struct AppSettings {
     /// Render the search bar as a recessed ("凹") carved-out well instead of a raised/flat pill.
     #[serde(default)]
     pub search_bar_recessed: bool,
+    /// Opt in to supplementing the Apple Music catalog with NetEase songs.
+    #[serde(default)]
+    pub apple_search_include_netease: bool,
     /// User-configured track download directory (empty = default `%USERPROFILE%\Music\AM-Light Downloads`).
     #[serde(default)]
     pub download_dir: String,
@@ -1586,6 +1589,7 @@ impl Default for AppSettings {
             sidebar_footer_capsule_button: false,
             search_bar_glass_enabled: false,
             search_bar_recessed: false,
+            apple_search_include_netease: false,
             download_dir: String::new(),
             custom_source_quality: crate::custom_sources::CustomSourceQuality::K320,
             active_theme_pack_id: None,

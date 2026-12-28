@@ -5,10 +5,11 @@
 //!   the Windows registry and dynamically loads `WebView2Loader.dll` or `EmbeddedBrowserWebView.dll`
 //!   through `LoadLibraryW` / `LoadLibraryExW` and raw `#[repr(C)]` COM vtables (zero extra Cargo
 //!   dependencies, `x86_64-pc-windows-gnu` compatible).
-//! - **Strict zero-idle lifecycle**: [`LyricsWebViewHost::new`] allocates no sockets, no threads,
+//! - **On-demand lifecycle**: [`LyricsWebViewHost::new`] allocates no sockets, no threads,
 //!   no DLL handles, and no temporary user-data directories (`0` processes, `0 MB` RAM). Switching
 //!   away or dropping the host invalidates commands and requests closure on the controller's
-//!   own STA. Folia uses a dedicated message pump while open. It releases COM interfaces in
+//!   own STA. The selected local Folia may hold one suspended page until the UI
+//!   expires it. Its dedicated message pump releases COM interfaces in
 //!   reverse dependency order (`ICoreWebView2` -> `ICoreWebView2Controller` ->
 //!   `ICoreWebView2Environment`), unloads the DLL once the last COM reference drops, stops the
 //!   local bridge server, waits briefly for the browser process to exit, and removes the
@@ -21,6 +22,8 @@
 //!   256-byte binary audio frames (`AMLK`), and bidirectional playback control commands.
 
 use crate::audio_viz::AudioVizFrame;
+#[cfg(target_os = "windows")]
+use crate::d2d_renderer::StageGlassMaterial;
 use crate::lyrics::{LyricSyllable, ParsedLyrics};
 use crate::plugins::discovery::is_reparse_point;
 use crate::theme::{Color, Theme};
@@ -47,6 +50,7 @@ mod stage_runner;
 #[cfg(all(test, target_os = "windows"))]
 mod stage_roundtrip;
 mod folia_display;
+mod folia_warm;
 mod folia_zh;
 pub use folia_display::FoliaDisplay;
 
@@ -129,6 +133,26 @@ pub enum WebViewAvailability {
         download_url: &'static str,
     },
 }
+
+/// The windowed Folia surface extends behind the native controls. Only these
+/// silhouettes are excluded from its HWND, never a whole title or footer strip.
+#[derive(Clone, Copy)]
+#[repr(usize)]
+pub(crate) enum StageSurface {
+    Menu,
+    Submenu,
+    Back,
+    WindowControls,
+    Minimize,
+    Maximize,
+    Close,
+    Player,
+    Tooltip,
+    Banner,
+    Video,
+}
+#[cfg(target_os = "windows")]
+const SURFACE_COUNT: usize = StageSurface::Video as usize + 1;
 
 /// Client-area rectangle in physical pixels for positioning the embedded `WebView2` controller.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -243,6 +267,10 @@ pub struct WebViewClockState {
     pub display_fps: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub folia_handwriting: Option<bool>,
+    /// The JSON snapshot and AMT1 frame may arrive in either order. Use the
+    /// same transport serial to tell Folia when a backward seek is intentional.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seek_serial: Option<u32>,
 }
 
 impl Default for WebViewClockState {
@@ -257,6 +285,7 @@ impl Default for WebViewClockState {
             playback_rate: 1.0,
             display_fps: None,
             folia_handwriting: None,
+            seek_serial: None,
         }
     }
 }
@@ -730,12 +759,18 @@ pub(crate) fn unix_now_ms() -> f64 {
 struct TypedEnvelope<'a, T: Serialize> {
     #[serde(rename = "type")]
     kind: &'static str,
+    #[serde(rename = "foliaWake", skip_serializing_if = "Option::is_none")]
+    wake: Option<u32>,
     #[serde(flatten)]
     payload: &'a T,
 }
 
 fn serialize_envelope<T: Serialize>(kind: &'static str, payload: &T) -> Arc<String> {
-    let s = serde_json::to_string(&TypedEnvelope { kind, payload })
+    stage_envelope(kind, payload, None)
+}
+
+fn stage_envelope<T: Serialize>(kind: &'static str, payload: &T, wake: Option<u32>) -> Arc<String> {
+    let s = serde_json::to_string(&TypedEnvelope { kind, payload, wake })
         .unwrap_or_else(|_| format!("{{\"type\":\"{kind}\"}}"));
     Arc::new(s)
 }
@@ -977,6 +1012,7 @@ struct StageSignals {
     native_enter_requested: AtomicBool,
     page_ready: AtomicBool,
     folia: std::sync::OnceLock<folia_display::Presentation>,
+    cycle: std::sync::OnceLock<folia_warm::Cycle>,
     #[cfg(test)]
     backdrop_verified: AtomicBool,
     entry_failed: AtomicBool,
@@ -984,11 +1020,17 @@ struct StageSignals {
 
 impl StageSignals {
     fn presented(&self, folia: bool) -> bool {
+        if self.cycle.get().is_some_and(|c| c.generation() != 0) {
+            return false;
+        }
         let wait_for_folia = self.folia.get().is_some_and(|state| state.enabled());
         folia == wait_for_folia && !self.page_ready.swap(true, Ordering::AcqRel)
     }
 
     fn receive_display(&self, raw: &str) -> bool {
+        if !self.accepts_controls() {
+            return false;
+        }
         let Some(state) = self.folia.get() else { return false };
         raw.len() <= 64 * 1024 && raw.contains("folia_preferences")
             && serde_json::from_str::<JsonValue>(raw).is_ok_and(|msg| state.receive(&msg))
@@ -1001,6 +1043,9 @@ impl StageSignals {
         tx: &SyncSender<WebViewLyricsCommand>,
         command: WebViewLyricsCommand,
     ) -> bool {
+        if !self.accepts_controls() {
+            return false;
+        }
         match command {
             WebViewLyricsCommand::FoliaHandwriting(enabled) => self
                 .folia
@@ -1023,6 +1068,9 @@ impl StageSignals {
     // WebView2 sends ordinary and system key-down events as kinds 0 and 2.
     // Leave windowed Escape, plain Enter and modified input to the focused control.
     fn fullscreen_key(&self, key: StageKey) -> Option<StageFullscreenKey> {
+        if !self.accepts_controls() {
+            return None;
+        }
         let active = self.active.load(Ordering::Acquire);
         let folia = self.folia.get().is_some();
         if !matches!(key.kind, 0 | 2) || key.win || (!active && !folia) {
@@ -1057,7 +1105,8 @@ impl StageSignals {
     }
 
     fn request_exit(&self) -> bool {
-        self.active.load(Ordering::Acquire) && !self.exit_requested.swap(true, Ordering::AcqRel)
+        self.accepts_controls() && self.active.load(Ordering::Acquire)
+            && !self.exit_requested.swap(true, Ordering::AcqRel)
     }
 
     fn take_exit(&self) -> bool {
@@ -1083,10 +1132,12 @@ struct BridgeShared {
     source: BridgeSource,
     cmd_tx: SyncSender<WebViewLyricsCommand>,
     ws_clients: AtomicUsize,
-    clock_tx: watch::Sender<Arc<String>>,
-    track_tx: watch::Sender<Arc<String>>,
+    // None evicts a parked Folia snapshot without publishing an empty song
+    // to the WebSocket that is still waiting for the STA's park message.
+    clock_tx: watch::Sender<Option<Arc<String>>>,
+    track_tx: watch::Sender<Option<Arc<String>>>,
     theme_tx: watch::Sender<Arc<String>>,
-    lyrics_tx: watch::Sender<Arc<String>>,
+    lyrics_tx: watch::Sender<Option<Arc<String>>>,
     audio_tx: watch::Sender<AudioFrameSlot>,
     audio_seq: AtomicU64,
     track_state: Mutex<WebViewTrackState>,
@@ -1114,8 +1165,8 @@ impl BridgeShared {
         } else {
             track.cover_url.clear();
         }
-        let encoded = serialize_envelope("track", track);
-        let _ = self.track_tx.send_replace(encoded);
+        let encoded = stage_envelope("track", track, self.fullscreen.resume_id());
+        let _ = self.track_tx.send_replace(Some(encoded));
     }
 }
 
@@ -1164,6 +1215,14 @@ impl WebViewBridgeServer {
     pub fn start_with_command_sender(
         spec: WebViewPluginSpec,
         cmd_tx: SyncSender<WebViewLyricsCommand>,
+    ) -> Result<Self, String> {
+        Self::start_with_signals(spec, cmd_tx, Arc::new(StageSignals::default()))
+    }
+
+    fn start_with_signals(
+        spec: WebViewPluginSpec,
+        cmd_tx: SyncSender<WebViewLyricsCommand>,
+        fullscreen: Arc<StageSignals>,
     ) -> Result<Self, String> {
         let token = generate_session_token()?;
         let entry = spec.entry_file().to_string();
@@ -1216,16 +1275,16 @@ impl WebViewBridgeServer {
         let default_theme = WebViewThemeState::from_current_theme();
         let default_lyrics = WebViewLyricsPayload::default();
 
-        let (clock_tx, _) = watch::channel(serialize_envelope("clock", &default_clock));
-        let (track_tx, _) = watch::channel(serialize_envelope("track", &default_track));
+        let (clock_tx, _) = watch::channel(Some(serialize_envelope("clock", &default_clock)));
+        let (track_tx, _) = watch::channel(Some(serialize_envelope("track", &default_track)));
         let (theme_tx, _) = watch::channel(serialize_envelope("theme", &default_theme));
         let (lyrics_tx, _) =
-            watch::channel(serialize_envelope("lyrics", &default_lyrics));
+            watch::channel(Some(serialize_envelope("lyrics", &default_lyrics)));
         let (audio_tx, _) = watch::channel(AudioFrameSlot::default());
 
         let shared = Arc::new(BridgeShared {
             port,
-            fullscreen: Arc::new(StageSignals::default()),
+            fullscreen,
             token,
             csp,
             source,
@@ -1354,7 +1413,7 @@ impl WebViewBridgeServer {
         let _ = self
             .shared
             .clock_tx
-            .send_replace(serialize_envelope("clock", &clean));
+            .send_replace(Some(stage_envelope("clock", &clean, self.shared.fullscreen.resume_id())));
     }
 
     /// Pushes updated track metadata, automatically attaching the authenticated `/cover` URL
@@ -1386,7 +1445,7 @@ impl WebViewBridgeServer {
         let _ = self
             .shared
             .lyrics_tx
-            .send_replace(serialize_envelope("lyrics", payload));
+            .send_replace(Some(stage_envelope("lyrics", payload, self.shared.fullscreen.resume_id())));
     }
 
     /// Converts and pushes AM-Light's [`ParsedLyrics`] to connected WebSocket clients.
@@ -1791,7 +1850,8 @@ async fn handle_connection(
             .await;
         }
         "/cover" => {
-            let cover = shared.cover_state.lock().ok().and_then(|g| g.clone());
+            let cover = shared.cover_state.lock().ok().and_then(|g| g.clone())
+                .filter(|_| !shared.fullscreen.parked());
             match cover {
                 Some(asset) => {
                     write_http_response(
@@ -1926,6 +1986,17 @@ async fn serve_entry_html(stream: &mut TcpStream, shared: &BridgeShared) {
                 Ok(bytes) => {
                     let html = String::from_utf8_lossy(&bytes);
                     let body = shared.inject_bridge(&html);
+                    // Never run an unrecognised document in the background,
+                    // even when the directory uses the expected plugin ID.
+                    if shared.fullscreen.cycle.get().is_some_and(|c| c.generation() != 0)
+                        && !shared.fullscreen.folia.get().is_some_and(|s| s.enabled())
+                    {
+                        shared.fullscreen.entry_failed.store(true, Ordering::Release);
+                        write_http_response(stream, 403, "Forbidden", "text/plain; charset=utf-8",
+                            &shared.csp, b"Not a supported Folia page").await;
+                        return;
+                    }
+                    shared.fullscreen.step("html");
                     write_http_response(
                         stream,
                         200,
@@ -1999,6 +2070,7 @@ async fn serve_static_asset(stream: &mut TcpStream, shared: &BridgeShared, rel: 
             };
             let decoded_str = decoded.as_ref();
             if decoded_str.is_empty()
+                || !shared.fullscreen.permits_asset(decoded_str)
                 || decoded_str.contains('\\')
                 || decoded_str.contains('\0')
                 || decoded_str.contains("..")
@@ -2284,6 +2356,7 @@ async fn handle_ws_upgrade(
     }
 
     let _client_guard = WsClientGuard::enter(Arc::clone(&shared));
+    shared.fullscreen.step("socket");
     let mut clock_rx = shared.clock_tx.subscribe();
     let mut track_rx = shared.track_tx.subscribe();
     let mut theme_rx = shared.theme_tx.subscribe();
@@ -2295,12 +2368,13 @@ async fn handle_ws_upgrade(
 
     // Emit initial snapshot envelopes immediately upon connection.
     let initial = [
-        Arc::clone(&*clock_rx.borrow_and_update()),
-        Arc::clone(&*track_rx.borrow_and_update()),
-        Arc::clone(&*theme_rx.borrow_and_update()),
-        Arc::clone(&*lyrics_rx.borrow_and_update()),
+        clock_rx.borrow_and_update().as_ref().cloned(),
+        track_rx.borrow_and_update().as_ref().cloned(),
+        Some(Arc::clone(&*theme_rx.borrow_and_update())),
+        lyrics_rx.borrow_and_update().as_ref().cloned(),
     ];
-    for msg in &initial {
+    for msg in initial.into_iter().flatten() {
+        if !shared.fullscreen.can_stream_snapshot() { break; }
         if write_ws_frame(&mut writer, 0x1, msg.as_bytes()).await.is_err() {
             return;
         }
@@ -2320,12 +2394,14 @@ async fn handle_ws_upgrade(
             }
             res = clock_rx.changed() => {
                 if res.is_err() { break; }
-                let msg = Arc::clone(&*clock_rx.borrow_and_update());
+                let Some(msg) = clock_rx.borrow_and_update().as_ref().cloned() else { continue };
+                if !shared.fullscreen.can_stream_snapshot() { continue; }
                 if write_ws_frame(&mut writer, 0x1, msg.as_bytes()).await.is_err() { break; }
             }
             res = track_rx.changed() => {
                 if res.is_err() { break; }
-                let msg = Arc::clone(&*track_rx.borrow_and_update());
+                let Some(msg) = track_rx.borrow_and_update().as_ref().cloned() else { continue };
+                if !shared.fullscreen.can_stream_snapshot() { continue; }
                 if write_ws_frame(&mut writer, 0x1, msg.as_bytes()).await.is_err() { break; }
             }
             res = theme_rx.changed() => {
@@ -2335,20 +2411,21 @@ async fn handle_ws_upgrade(
             }
             res = lyrics_rx.changed() => {
                 if res.is_err() { break; }
-                let msg = Arc::clone(&*lyrics_rx.borrow_and_update());
+                let Some(msg) = lyrics_rx.borrow_and_update().as_ref().cloned() else { continue };
+                if !shared.fullscreen.can_stream_snapshot() { continue; }
                 if write_ws_frame(&mut writer, 0x1, msg.as_bytes()).await.is_err() { break; }
             }
             res = audio_rx.changed() => {
                 if res.is_err() { break; }
                 let slot = *audio_rx.borrow_and_update();
-                if slot.seq != 0 && writer.write_all(&slot.frame).await.is_err() {
+                if slot.seq != 0 && !shared.fullscreen.parked() && writer.write_all(&slot.frame).await.is_err() {
                     break;
                 }
             }
             incoming = read_ws_client_frame(&mut reader, &mut frag_buf, &mut frag_is_text) => {
                 match incoming {
                     Ok(WsClientFrame::Text(text)) => {
-                        if let Some(cmd) = parse_command_json(&text) {
+                        if let Some(cmd) = parse_command_json(&text).filter(|_| shared.fullscreen.accepts_controls()) {
                             let _ = shared.cmd_tx.try_send(cmd);
                         }
                     }
@@ -3458,6 +3535,7 @@ mod win32_com {
         com_add_ref(created_env);
         slot.env = created_env as usize;
         slot.phase = ComPhase::CreatingController;
+        slot.fullscreen.step("environment");
         // Keep posting UI wakes to the main window, even though WebView2 now
         // lives under a dedicated child for input and legacy clipping.
         let hwnd = HWND(slot.stage_hwnd as *mut c_void);
@@ -3601,6 +3679,7 @@ mod win32_com {
         };
 
         let ctrl_vt = vtbl_of::<ICoreWebView2ControllerVtbl>(created_ctrl);
+        fullscreen.step("controller");
         configure_folia_backdrop(created_ctrl, &fullscreen);
         let _ = (ctrl_vt.put_bounds)(created_ctrl, bounds_to_rect(bounds));
         let _ = (ctrl_vt.put_zoom_factor)(created_ctrl, 1.0);
@@ -3727,6 +3806,7 @@ mod win32_com {
                 slot.phase = ComPhase::Failed("无法加载网页歌词，已使用内置歌词".to_string());
             } else if nav_hr == S_OK {
                 slot.phase = ComPhase::WaitingForPage;
+                slot.fullscreen.step("navigate");
                 crate::logger::info(
                     "webview",
                     &format!(
@@ -4040,7 +4120,46 @@ mod win32_com {
                 if raw == r#""am-exit-fullscreen""# {
                     me.request_exit();
                 } else if raw == r#""am-fullscreen-ready""# {
+                    if let Some(c) = me.fullscreen.cycle.get() {
+                        c.dom.store(true, Ordering::Release);
+                        c.log("dom");
+                    }
                     post_fullscreen(sender, me.fullscreen.active.load(Ordering::Acquire));
+                } else if raw.len() <= 192 && raw.contains("\"amFolia\"") {
+                    #[derive(Deserialize)]
+                    struct Ack {
+                        #[serde(rename = "amFolia")]
+                        kind: String,
+                        generation: u32,
+                        full: Option<bool>,
+                    }
+                    if let Ok(ack) = serde_json::from_str::<Ack>(&raw) {
+                        let signals = &me.fullscreen;
+                        let id = ack.generation;
+                        match ack.kind.as_str() {
+                            "primed" if id == 1 => {
+                                if let Some(c) = signals.cycle.get().filter(|c| c.generation() == id) {
+                                    c.primed.store(true, Ordering::Release);
+                                    c.log("layout");
+                                }
+                            }
+                            "hidden" => signals.hidden_ack(id),
+                            "discard" => {
+                                if let Some(c) = signals.cycle.get().filter(|c| c.parked() && c.generation() == id) {
+                                    c.failed.store(true, Ordering::Release);
+                                }
+                            }
+                            "frame" if signals.resume_id() == Some(id) => {
+                                let full = signals.active.load(Ordering::Acquire);
+                                if ack.full != Some(full) && !signals.visible_frame() {
+                                    post_fullscreen_state(sender, full, true);
+                                } else if signals.resume_ack(id) {
+                                    crate::app_ui::AppUi::post_ui_wake(me.wake_hwnd);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                 } else if matches!(raw.as_str(), r#""am-stage-ready""#
                     | r#""am-folia-presentation-ready""# | r#""am-folia-presentation-ready-full""#)
                 {
@@ -4054,6 +4173,7 @@ mod win32_com {
                     {
                         post_fullscreen_state(sender, active, true);
                     } else if me.fullscreen.presented(folia) {
+                        me.fullscreen.step("frame");
                         crate::app_ui::AppUi::post_ui_wake(me.wake_hwnd);
                     }
                 } else if me.fullscreen.receive_display(&raw) {
@@ -4090,6 +4210,8 @@ mod win32_com {
         com_init_thread: Option<std::thread::ThreadId>,
         pub(super) stage: super::stage_window::StageWindow,
     }
+
+    include!("lyrics_webview/folia_suspend.rs");
 
     impl LiveWebViewCom {
         #[allow(clippy::too_many_arguments)]
@@ -4135,9 +4257,9 @@ mod win32_com {
                 phase: ComPhase::CreatingEnv,
                 parent_hwnd,
                 stage_hwnd: stage.hwnd(),
+                visible: !fullscreen.parked(),
                 fullscreen,
                 bounds: stage.local_bounds(),
-                visible: true,
                 entry_url,
                 allowed_prefix,
                 cmd_tx,
@@ -4208,6 +4330,12 @@ mod win32_com {
         }
 
         pub(super) fn sync_visibility(&mut self, requested: Option<bool>) {
+            self.sync_stage_visibility(requested, true);
+        }
+
+        // A priming controller needs animation frames before its HWND can be
+        // exposed. Never use IsVisible(false) for that first-paint gate.
+        pub(super) fn sync_stage_visibility(&mut self, requested: Option<bool>, expose: bool) {
             let Ok(mut slot) = self.slot.lock() else {
                 return;
             };
@@ -4225,7 +4353,7 @@ mod win32_com {
                     );
                 }
             }
-            self.stage.show(ready && visible);
+            self.stage.show(ready && visible && expose);
         }
 
         pub(super) fn post_fullscreen(&self, active: bool) {
@@ -4233,6 +4361,27 @@ mod win32_com {
                 let webview = slot.webview as *mut c_void;
                 drop(slot);
                 unsafe { post_fullscreen(webview, active) };
+            }
+        }
+
+        pub(super) fn post_folia_glass(
+            &self,
+            generation: u32,
+            rects: &[[f32; 5]],
+            material: StageGlassMaterial,
+        ) -> bool {
+            let Ok(slot) = self.slot.lock() else { return false };
+            let webview = slot.webview as *mut c_void;
+            drop(slot);
+            if webview.is_null() { return false; }
+            let json = to_wide_nul(&serde_json::json!({
+                "type": "am-folia-glass", "generation": generation, "rects": rects,
+                "optics": material.optics(),
+            }).to_string());
+            unsafe {
+                (vtbl_of::<ICoreWebView2Vtbl>(webview).post_web_message_as_json)(
+                    webview, json.as_ptr(),
+                ) == S_OK
             }
         }
 
@@ -4361,6 +4510,9 @@ impl LyricsWebViewHost {
         self.session.as_ref().is_some_and(|active| {
             active.parent_hwnd == parent_hwnd && active.plugin_id == spec.plugin_id()
                 && active.bridge.shared.source.matches_spec(spec)
+                && !active.bridge.shared.fullscreen.cycle.get()
+                    .is_some_and(|c| c.failed.load(Ordering::Acquire))
+                && (!self.is_parked() || active.bridge.shared.fullscreen.can_sleep())
         })
     }
 
@@ -4398,6 +4550,20 @@ impl LyricsWebViewHost {
         display: &FoliaDisplay,
         fullscreen: bool,
     ) -> WebViewMountState {
+        self.begin_mount(parent_hwnd, bounds, spec, safe_mode, display, fullscreen, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn begin_mount(
+        &mut self,
+        parent_hwnd: isize,
+        bounds: WebViewBounds,
+        spec: WebViewPluginSpec,
+        safe_mode: bool,
+        display: &FoliaDisplay,
+        fullscreen: bool,
+        parked: bool,
+    ) -> WebViewMountState {
         if safe_mode {
             self.unmount();
             self.last_state = WebViewMountState::BypassedSafeMode;
@@ -4405,6 +4571,7 @@ impl LyricsWebViewHost {
         }
 
         if self.can_reuse(parent_hwnd, &spec) {
+            self.activate_folia();
             if let Some(session) = &mut self.session {
                 let changed = session.bridge.shared.fullscreen.set(fullscreen);
                 #[cfg(target_os = "windows")]
@@ -4412,7 +4579,9 @@ impl LyricsWebViewHost {
                 #[cfg(not(target_os = "windows"))]
                 let _ = changed;
             }
-            return self.poll_state();
+            if self.has_session() {
+                return self.poll_state();
+            }
         }
         let target_id = spec.plugin_id().to_string();
         if self.session.is_some() {
@@ -4461,7 +4630,9 @@ impl LyricsWebViewHost {
         }
 
         let (cmd_tx, cmd_rx) = mpsc::sync_channel(COMMAND_QUEUE_CAPACITY);
-        let mut bridge = match WebViewBridgeServer::start_with_command_sender(spec, cmd_tx.clone()) {
+        let signals = Arc::new(StageSignals::default());
+        signals.init_cycle(&spec, parked);
+        let mut bridge = match WebViewBridgeServer::start_with_signals(spec, cmd_tx.clone(), signals) {
             Ok(b) => b,
             Err(reason) => {
                 let _ = std::fs::remove_dir_all(&user_data_dir);
@@ -4474,7 +4645,11 @@ impl LyricsWebViewHost {
         if target_id == FOLIA_WEBVIEW_PLUGIN_ID {
             let _ = bridge.shared.fullscreen.folia.set(folia_display::Presentation::new(display));
             // Seed before the controller can subscribe to its initial snapshot.
-            bridge.push_lyrics(&WebViewLyricsPayload { loading: true, ..Default::default() });
+            if parked {
+                bridge.prime_layout();
+            } else {
+                bridge.push_lyrics(&WebViewLyricsPayload { loading: true, ..Default::default() });
+            }
         }
 
         #[cfg(target_os = "windows")]
@@ -4498,6 +4673,7 @@ impl LyricsWebViewHost {
                 allowed_prefix,
                 cmd_tx,
                 Arc::clone(&bridge.shared.fullscreen),
+                bridge.shutdown_tx.as_ref().expect("new bridge has a shutdown sender").clone(),
             ) {
                 Ok(c) => c,
                 Err(reason) => {
@@ -4560,6 +4736,9 @@ impl LyricsWebViewHost {
     /// Polls asynchronous `WebView2` initialization status, tearing down cleanly and returning
     /// [`WebViewMountState::FallbackNative`] if creation failed in a COM callback.
     pub fn poll_state(&mut self) -> WebViewMountState {
+        if self.is_parked() {
+            return WebViewMountState::Unmounted;
+        }
         #[cfg(target_os = "windows")]
         {
             if self.session.as_ref().is_some_and(|s| {
@@ -4573,8 +4752,14 @@ impl LyricsWebViewHost {
                 return self.last_state.clone();
             }
             let outcome = self.session.as_ref().map(|s| {
+                // COM stays Ready for the lifetime of a reused page. The new
+                // activation still needs its own bounded presentation wait.
+                let (mut phase, pid) = s.com.phase_and_pid();
+                if phase == win32_com::ComPhase::Ready && !s.bridge.shared.fullscreen.visible_frame() {
+                    phase = win32_com::ComPhase::WaitingForPage;
+                }
                 (
-                    s.com.phase_and_pid(),
+                    (phase, pid),
                     s.plugin_id.clone(),
                     s.runtime_version.clone(),
                     s.entry_url.clone(),
@@ -4647,7 +4832,7 @@ impl LyricsWebViewHost {
 
     #[inline]
     pub fn is_mounted(&self) -> bool {
-        self.session.is_some()
+        self.has_session() && !self.is_parked()
     }
 
     #[inline]
@@ -4693,6 +4878,7 @@ impl LyricsWebViewHost {
 
     /// Shows or hides the live `WebView2` controller.
     pub fn set_visible(&mut self, visible: bool) {
+        if self.is_parked() { return }
         #[cfg(target_os = "windows")]
         if let Some(ref mut active) = self.session {
             active.com.sync_visibility(Some(visible));
@@ -4712,6 +4898,7 @@ impl LyricsWebViewHost {
     }
 
     pub(crate) fn take_fullscreen_request(&self) -> Option<bool> {
+        if self.is_parked() { return None }
         self.session.as_ref()?.bridge.shared.fullscreen.take_fullscreen_request()
     }
 
@@ -4732,12 +4919,39 @@ impl LyricsWebViewHost {
         radius: f32,
         scale: f32,
     ) {
+        self.record_surface(if submenu { StageSurface::Submenu } else { StageSurface::Menu }, rect, radius, scale);
+    }
+
+    pub(crate) fn record_surface(
+        &mut self,
+        surface: StageSurface,
+        rect: crate::theme::RectF,
+        radius: f32,
+        scale: f32,
+    ) {
         #[cfg(target_os = "windows")]
         if let Some(active) = &mut self.session {
-            active.com.record_menu(submenu, rect, radius, scale);
+            active.com.record_surface(surface as usize, rect, radius, scale);
         }
         #[cfg(not(target_os = "windows"))]
-        let _ = (submenu, rect, radius, scale);
+        let _ = (surface, rect, radius, scale);
+    }
+
+    /// Rounded reveal in parent-client DIPs. Publish it with this frame's
+    /// native cutouts in finish_legacy_menus, before exposing the child.
+    pub(crate) fn set_legacy_sheet(
+        &mut self,
+        card: Option<(crate::theme::RectF, f32)>,
+        dpi: f32,
+    ) {
+        #[cfg(target_os = "windows")]
+        if let Some(active) = &mut self.session {
+            if active.plugin_id == FOLIA_WEBVIEW_PLUGIN_ID && !active.bridge.shared.fullscreen.parked() {
+                active.com.set_legacy_sheet(card, dpi);
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        let _ = (card, dpi);
     }
 
     pub(crate) fn finish_legacy_menus(&mut self) {
@@ -4747,8 +4961,30 @@ impl LyricsWebViewHost {
         }
     }
 
+    #[cfg(all(test, target_os = "windows"))]
+    pub(crate) fn set_folia_glass(&mut self, rects: &[(crate::theme::RectF, f32)], scale: f32) {
+        self.set_folia_glass_with_material(rects, scale, StageGlassMaterial::default());
+    }
+
+    /// Parent-client DIPs matching the transparent native controls. An empty
+    /// slice removes the filters. All WebView traffic stays on Folia's STA.
+    #[cfg(target_os = "windows")]
+    pub(crate) fn set_folia_glass_with_material(
+        &mut self,
+        rects: &[(crate::theme::RectF, f32)],
+        scale: f32,
+        material: StageGlassMaterial,
+    ) {
+        if let Some(active) = &mut self.session {
+            if active.plugin_id == FOLIA_WEBVIEW_PLUGIN_ID && !active.bridge.shared.fullscreen.parked() {
+                active.com.set_folia_glass(rects, scale, material);
+            }
+        }
+    }
+
     /// Drains transport commands in FIFO order, followed by any pending Folia preference.
     pub fn drain_commands(&mut self) -> Vec<WebViewLyricsCommand> {
+        if self.is_parked() { return Vec::new() }
         let Some(ref rx) = self.cmd_rx else {
             return Vec::new();
         };
@@ -4774,8 +5010,12 @@ impl LyricsWebViewHost {
     /// Projecting an older packet here would discard a small paused seek, or
     /// advance by all the wall time spent in a minimized window.
     pub fn push_clock(&mut self, clock: WebViewClockState) {
+        if self.is_parked() { return }
         if let Some(ref active) = self.session {
-            let clean = clock.sanitized();
+            let mut clean = clock.sanitized();
+            if active.plugin_id == FOLIA_WEBVIEW_PLUGIN_ID {
+                clean.seek_serial = Some(self.seek_serial);
+            }
             if active.plugin_id == FOLIA_WEBVIEW_PLUGIN_ID && self.last_clock.as_ref().is_none_or(|old|
                 old.playing != clean.playing ||
                 (old.evaluate_ms(clean.anchor_unix_ms) - clean.anchor_pos_ms).abs() > 250.0)
@@ -4790,6 +5030,7 @@ impl LyricsWebViewHost {
     }
 
     pub fn push_track(&mut self, track: WebViewTrackState) {
+        if self.is_parked() { return }
         self.last_clock = None;
         if let Some(ref active) = self.session {
             active.bridge.push_track(track);
@@ -4797,12 +5038,14 @@ impl LyricsWebViewHost {
     }
 
     pub fn push_theme(&mut self, theme: WebViewThemeState) {
+        if self.is_parked() { return }
         if let Some(ref active) = self.session {
             active.bridge.push_theme(theme);
         }
     }
 
     pub fn push_current_theme(&mut self) {
+        if self.is_parked() { return }
         if let Some(ref active) = self.session {
             active.bridge.push_theme(WebViewThemeState::from_current_theme());
         }
@@ -4813,6 +5056,7 @@ impl LyricsWebViewHost {
     }
 
     pub(crate) fn push_lyrics_for_display(&mut self, parsed: &ParsedLyrics, prefer_simplified: bool) {
+        if self.is_parked() { return }
         if let Some(ref active) = self.session {
             if active.plugin_id == FOLIA_WEBVIEW_PLUGIN_ID {
                 let source = public_lyrics_source(&parsed.source_name);
@@ -4827,18 +5071,21 @@ impl LyricsWebViewHost {
     }
 
     pub fn push_lyrics_payload(&mut self, payload: &WebViewLyricsPayload) {
+        if self.is_parked() { return }
         if let Some(ref active) = self.session {
             active.bridge.push_lyrics(payload);
         }
     }
 
     pub fn set_cover(&mut self, bytes: Vec<u8>, mime: &str) {
+        if self.is_parked() { return }
         if let Some(ref active) = self.session {
             active.bridge.set_cover(bytes, mime);
         }
     }
 
     pub fn clear_cover(&mut self) {
+        if self.is_parked() { return }
         if let Some(ref active) = self.session {
             active.bridge.clear_cover();
         }
@@ -4848,7 +5095,7 @@ impl LyricsWebViewHost {
     pub fn push_audio_frame(&self, input: &WebViewAudioFrameInput) -> bool {
         self.session
             .as_ref()
-            .is_some_and(|active| active.bridge.push_audio_frame(input))
+            .is_some_and(|active| !active.bridge.shared.fullscreen.parked() && active.bridge.push_audio_frame(input))
     }
 
     /// Convenience adapter pushing an [`AudioVizFrame`] directly without allocating while idle.
@@ -4881,7 +5128,7 @@ impl LyricsWebViewHost {
         let Some(ref active) = self.session else {
             return false;
         };
-        if active.bridge.ws_client_count() == 0 {
+        if active.bridge.shared.fullscreen.parked() || active.bridge.ws_client_count() == 0 {
             return false;
         }
         let input = WebViewAudioFrameInput::from_viz_frame(
@@ -5112,8 +5359,33 @@ pub const AM_LYRICS_BRIDGE_JS: &str = r####"(function () {
     return audioFrameObj;
   }
 
+  var foliaGeneration = 0;
+  // Chromium may sever a socket on TrySuspend. A deliberate park has its
+  // own wake signal and should never pay a network-failure backoff.
+  if (nativeView && typeof nativeView.addEventListener === "function" && window === window.top) {
+    nativeView.addEventListener("message", function (event) {
+      var m = event.data;
+      if (!m || (m.type !== "am-folia-park" && m.type !== "am-folia-wake") ||
+          !Number.isSafeInteger(m.generation) || m.generation <= foliaGeneration) return;
+      foliaGeneration = m.generation;
+      window.clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+      reconnectDelay = 250;
+      if (m.type === "am-folia-park") {
+        var old = ws;
+        ws = null;
+        if (old) {
+          old.onopen = old.onmessage = old.onerror = old.onclose = null;
+          try { old.close(); } catch (_) {}
+        }
+      } else {
+        connect();
+      }
+    });
+  }
+
   function scheduleReconnect() {
-    if (closedByPage || !token || reconnectTimer !== null) return;
+    if (closedByPage || foliaGeneration % 2 || !token || reconnectTimer !== null) return;
     reconnectTimer = window.setTimeout(function () {
       reconnectTimer = null;
       connect();
@@ -5122,7 +5394,7 @@ pub const AM_LYRICS_BRIDGE_JS: &str = r####"(function () {
   }
 
   function connect() {
-    if (closedByPage || !token || !window.location.host) return;
+    if (closedByPage || foliaGeneration % 2 || !token || !window.location.host) return;
     if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING)) {
       return;
     }
@@ -6159,7 +6431,7 @@ mod tests {
         (code, header_str, raw[split + 4..].to_vec())
     }
 
-    fn ws_connect_blocking(addr: SocketAddr, token: &str) -> StdTcpStream {
+    pub(super) fn ws_connect_blocking(addr: SocketAddr, token: &str) -> StdTcpStream {
         let mut stream = StdTcpStream::connect_timeout(&addr, Duration::from_secs(2))
             .expect("connect ws");
         stream
@@ -6199,7 +6471,7 @@ mod tests {
         stream
     }
 
-    fn ws_read_server_frame(stream: &mut StdTcpStream) -> std::io::Result<(u8, Vec<u8>)> {
+    pub(super) fn ws_read_server_frame(stream: &mut StdTcpStream) -> std::io::Result<(u8, Vec<u8>)> {
         let mut hdr = [0u8; 2];
         stream.read_exact(&mut hdr)?;
         let opcode = hdr[0] & 0x0F;
@@ -6598,6 +6870,7 @@ mod tests {
             playback_rate: 1.0,
             display_fps: Some(120),
             folia_handwriting: Some(false),
+            seek_serial: Some(42),
         });
         server.push_track(WebViewTrackState {
             title: "Starlight".to_string(),
@@ -6632,6 +6905,7 @@ mod tests {
         assert_eq!(seen["clock"]["acousticLatencyMs"], 35.0);
         assert_eq!(seen["clock"]["displayFps"], 120);
         assert_eq!(seen["clock"]["foliaHandwriting"], false);
+        assert_eq!(seen["clock"]["seekSerial"], 42);
         assert_eq!(seen["track"]["catalogId"], "10001234");
         assert_eq!(seen["lyrics"]["sourceName"], "ttml");
         assert_eq!(seen["track"]["title"], "Starlight");

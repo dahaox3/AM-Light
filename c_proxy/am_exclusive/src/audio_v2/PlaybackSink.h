@@ -71,7 +71,9 @@ public:
 private:
     AmlAsioStats AsioStats() const noexcept;
     HRESULT AsioResult(HRESULT result) noexcept;
+    HRESULT CloseAsio(bool drain) noexcept;
     HRESULT asioReleaseError_{S_OK};
+    GUID asioDriver_{};
     WasapiExclusiveSink wasapi_{};
     PcmFormat format_{};
     AmlAsio* asio_{};

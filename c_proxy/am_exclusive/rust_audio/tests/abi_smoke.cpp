@@ -8,6 +8,8 @@
 static_assert(offsetof(AmlAsioStats, state) == 56);
 static_assert(offsetof(AmlAsioStats, last_error) == 84);
 static_assert(offsetof(AmlAsioStats, remaining_refs) == 96);
+static_assert(offsetof(AmlAsioStats, wait_recovered) == 100);
+static_assert(offsetof(AmlAsioStats, submitted_qpc) == 104);
 
 // Normally provided by the DLL. Opening an invalid ID must not render.
 extern "C" uint64_t aml_viz_asio_ticket() noexcept { assert(false); return 0; }
@@ -23,8 +25,10 @@ int main() {
     assert(aml_asio_start(s, nullptr, nullptr) < 0);
     aml_asio_set_blocked(s, 1);
     AmlAsioStats info{};
+    info.submitted_qpc = UINT64_MAX;
     aml_asio_stats(s, &info);
     assert(info.state == AML_ASIO_CLOSED && info.last_error == 0);
+    assert(info.submitted_frames == 0 && info.submitted_qpc == 0);
     assert(aml_asio_stop(s, 0) == 0);
     assert(aml_asio_close(s, 0) == 0);
     aml_asio_destroy(s);

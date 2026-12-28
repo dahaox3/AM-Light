@@ -363,6 +363,12 @@ fn is_cjk_lyrics_glyph(c: char) -> bool {
 mod arc_ring;
 mod aurora_and_media;
 mod core;
+#[cfg(feature = "full-app")]
+mod stage_glass;
+#[cfg(feature = "full-app")]
+pub(crate) use stage_glass::StageGlassMaterial;
+#[cfg(feature = "full-app")]
+mod stage_input;
 mod glass;
 mod icon_art;
 pub mod lyrics_glyphs;
@@ -418,9 +424,12 @@ pub struct D2DRenderer {
     dcomp_window_opacity_attached: bool,
     pub premultiplied_swapchain: bool,
     pub(crate) composes_above_children: bool,
+    #[cfg(feature = "full-app")]
+    stage_layers: stage_glass::StageLayers,
     pub needs_dcomp_commit: bool,
     pub swap_buffer_count: u32,
     pub target_bitmap: Option<ID2D1Bitmap1>,
+    pub(crate) buffer_resizes: u64,
     crossfade_bmp: Option<ID2D1Bitmap1>,
     has_presented_frame: bool,
     modal_blur_cap_bmp: Option<ID2D1Bitmap1>,

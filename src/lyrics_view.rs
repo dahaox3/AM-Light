@@ -1712,6 +1712,8 @@ pub struct LyricsViewState {
     paused_frozen_acoustic_lat: Option<f64>,
     // Available only with a verified submitted-frame anchor.
     pub(crate) gapless_delay_sec: Option<f64>,
+    #[cfg(target_os = "windows")]
+    pub(crate) output_clock: crate::am_agent::LyricOutputClock,
     last_playing_acoustic_lat: Option<f64>,
     seen_clamp_reset_seq: u64,
     was_showing_queue: bool,
@@ -1872,6 +1874,8 @@ impl Default for LyricsViewState {
             was_playing: false,
             paused_frozen_acoustic_lat: None,
             gapless_delay_sec: None,
+            #[cfg(target_os = "windows")]
+            output_clock: Default::default(),
             last_playing_acoustic_lat: None,
             seen_clamp_reset_seq: 0,
             was_showing_queue: false,
@@ -2822,6 +2826,12 @@ impl LyricsViewState {
                 .unwrap_or_else(|| self.live_acoustic_latency_sec(raw_playhead_sec))
         } else {
             0.0
+        };
+        #[cfg(target_os = "windows")]
+        let raw_playhead_sec = if raw_playhead_sec > 0.0 {
+            raw_playhead_sec + self.output_clock.advance
+        } else {
+            raw_playhead_sec
         };
         (raw_playhead_sec - acoustic_lat + self.sync_offset_sec).max(0.0)
     }
@@ -4219,6 +4229,26 @@ impl LyricsViewState {
         synced
     }
 
+    // Match the home caption row's 8 DIP gaps and 14 DIP separation from
+    // the fullscreen action. The spaces in between belong to the stage.
+    fn windowed_stage_buttons(&self, win: RectF) -> [RectF; 5] {
+        let h = Theme::TOP_BAR_H;
+        let y = win.y + self.top_bar_inset;
+        let close = win.right() - self.top_bar_inset - h;
+        let max = close - 8.0 - h;
+        let min = max - 8.0 - h;
+        [win.x + self.top_bar_inset, min - h - 14.0, min, max, close]
+            .map(|x| RectF::new(x, y, h, h))
+    }
+
+    pub(crate) fn folia_window_controls(&self, win: RectF) -> [Option<RectF>; 5] {
+        let buttons = self.windowed_stage_buttons(win);
+        std::array::from_fn(|i| {
+            let alpha = self.immersive_corner_alphas[usize::from(i != 0)];
+            (!self.is_fullscreen && alpha > 0.02).then_some(buttons[i])
+        })
+    }
+
     /// Draw native window buttons and transport controls after the custom lyrics stage.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_custom_stage_chrome(
@@ -4245,8 +4275,9 @@ impl LyricsViewState {
         let btn_r = Theme::TOP_BAR_RADIUS;
         let [a_tl, a_tr, _a_bl, _a_br] = self.immersive_corner_alphas;
 
-        let close_btn = RectF::new(win_rect.x + 20.0, top_y, btn_h, btn_h);
-        let close_x = win_rect.right() - self.top_bar_inset - btn_h;
+        let [back, full, minimize, maximize, close] = self.windowed_stage_buttons(win_rect);
+        let close_btn = if folia { back } else { RectF::new(win_rect.x + 20.0, top_y, btn_h, btn_h) };
+        let close_x = close.x;
         let (max_x, min_x, fs_btn) = if self.is_fullscreen {
             let min_x = close_x - 8.0 - btn_h;
             let exit_lbl = crate::i18n::translate_ui_text("退出全屏");
@@ -4255,14 +4286,11 @@ impl LyricsViewState {
             let fs_btn = RectF::new(min_x - 14.0 - fs_pill_w, top_y, fs_pill_w, btn_h);
             (min_x, min_x, fs_btn)
         } else {
-            let max_x = close_x - 8.0 - btn_h;
-            let min_x = max_x - 8.0 - btn_h;
-            let fs_btn = RectF::new(min_x - 14.0 - btn_h, top_y, btn_h, btn_h);
-            (max_x, min_x, fs_btn)
+            (maximize.x, minimize.x, full)
         };
         let bar = custom_bottom_bar_rect(win_rect);
-
-        let use_glass_batch = !glass_off && !r.is_in_lyrics_transition_sheet() && !detached_bar;
+        let use_glass_batch = !glass_off && !r.live_stage_glass()
+            && !r.is_in_lyrics_transition_sheet() && !detached_bar;
         if use_glass_batch {
             // Only the hovered top control needs a lens. Idle frames still capture just the bar.
             let top_lens = if a_tl > 0.02 && close_btn.contains(hovered_pt.0, hovered_pt.1) {
@@ -4295,19 +4323,23 @@ impl LyricsViewState {
 
         // Top-bar floating glass buttons
         let prev_glass_sh_scale = r.glass_shadow_scale();
-        r.set_glass_shadow_scale(0.26);
-        let draw_hover = |r: &mut D2DRenderer, btn: RectF| {
-            r.draw_liquid_glass_button_alpha(
-                btn, btn_r, GlassBtnVariant::Subtle, true, mouse_down, hovered_pt, glass_off, 0.72,
-            );
+        if !folia { r.set_glass_shadow_scale(0.26); }
+        let draw_button = |r: &mut D2DRenderer, btn: RectF, hovered: bool| {
+            if folia {
+                r.draw_liquid_glass_floating_button(
+                    btn, btn_r, GlassBtnVariant::Regular, hovered, mouse_down, hovered_pt, glass_off,
+                );
+            } else if hovered {
+                r.draw_liquid_glass_button_alpha(
+                    btn, btn_r, GlassBtnVariant::Subtle, true, mouse_down, hovered_pt, glass_off, 0.72,
+                );
+            }
         };
         let mut top_hits: Vec<LyricsHitZone> = Vec::with_capacity(6);
         if a_tl > 0.02 {
             let pushed = a_tl < 0.995 && r.push_opacity_layer(close_btn.inset(-12.0, -12.0), a_tl);
             let hov = close_btn.contains(hovered_pt.0, hovered_pt.1);
-            if hov {
-                draw_hover(r, close_btn);
-            }
+            draw_button(r, close_btn, hov);
             r.draw_icon(
                 SfIcon::ChevronDown,
                 close_btn.inset(8.5, 8.5),
@@ -4333,9 +4365,7 @@ impl LyricsViewState {
             );
             let pushed = a_tr < 0.995 && r.push_opacity_layer(tr_bounds, a_tr);
             let fs_hov = fs_btn.contains(hovered_pt.0, hovered_pt.1);
-            if fs_hov {
-                draw_hover(r, fs_btn);
-            }
+            draw_button(r, fs_btn, fs_hov);
             let fs_fg = if fs_hov {
                 Theme::TEXT_PRIMARY
             } else {
@@ -4389,13 +4419,12 @@ impl LyricsViewState {
                 }
                 let wb = RectF::new(wx, top_y, btn_h, btn_h);
                 let whov = wb.contains(hovered_pt.0, hovered_pt.1);
-                if whov {
-                    if is_cls {
-                        let fill = Color::rgba(232, 17, 35, if mouse_down { 0.92 } else { 0.80 });
-                        r.fill_rounded_rect(wb, btn_r, fill);
-                    } else {
-                        draw_hover(r, wb);
-                    }
+                draw_button(r, wb, whov && !is_cls);
+                if is_cls && whov {
+                    r.draw_liquid_glass_button_alpha(
+                        wb, btn_r, GlassBtnVariant::Tinted(Theme::CLOSE_HOVER), true,
+                        mouse_down, hovered_pt, glass_off, 1.0,
+                    );
                 }
                 r.draw_icon(
                     wic,
@@ -8131,6 +8160,19 @@ mod custom_stage_tests {
         assert!((view.calibrated_playhead(2.0) - 2.099).abs() < 1e-9);
         view.sync_offset_sec = 0.0;
         assert_eq!(view.calibrated_playhead(0.0), 0.0);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn lyric_cursor_keeps_user_offset_and_applies_asio_latency_only_once() {
+        let mut view = LyricsViewState::default();
+        view.output_clock.advance = 0.942;
+        view.gapless_delay_sec = Some(0.0125);
+        view.sync_offset_sec = -0.1;
+        assert!((view.calibrated_playhead(10.0) - 10.8295).abs() < 1e-9);
+        assert_eq!(view.calibrated_playhead(0.0), 0.0);
+        assert_eq!(view.output_clock.update(&sample(), false, -0.1), None);
+        assert_eq!(view.output_clock.advance, 0.0);
     }
 
     #[test]

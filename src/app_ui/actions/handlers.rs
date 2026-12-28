@@ -2937,8 +2937,14 @@ impl AppUi {
 
         let is_buffering = self.playback_loading
             || (!self.smtc_anchor_calibrated && self.playhead_anchor_sec <= 0.02);
-        let playing = self.smtc.status == "Playing" && !is_buffering;
-        let (anchor_sec, anchor_at) = if playing {
+        let playing = self.smtc.status == "Playing" && !is_buffering
+            && !self.lyrics_view.output_clock.holding();
+        // Share the visual correction, never write it back to the transport.
+        let (anchor_sec, anchor_at) = if let Some(delay) = self.lyrics_view.gapless_delay_sec {
+            let t = self.smtc.position_sec + self.lyrics_view.output_clock.advance
+                - delay + self.lyrics_view.sync_offset_sec;
+            (t.max(0.), Instant::now())
+        } else if playing {
             (self.playhead_anchor_sec, self.playhead_anchor_inst)
         } else {
             (self.smtc.position_sec.max(0.0), self.playhead_anchor_inst)

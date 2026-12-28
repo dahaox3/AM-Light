@@ -1,6 +1,7 @@
 #include "AudioCoreCoordinator.h"
 
 #include <new>
+#include <utility>
 
 namespace ammod::audio_v2 {
 
@@ -58,6 +59,7 @@ HRESULT AudioCoreCoordinator::Enable(const AudioCoreCoordinatorConfig& config) n
                     verifier, config_.mappingPolicy);
     capturedFrames_.store(0, std::memory_order_release);
     droppedFrames_.store(0, std::memory_order_release);
+    terminalBlockQueued_.store(false, std::memory_order_release);
     producerError_.store(S_OK, std::memory_order_release);
     return S_OK;
 }
@@ -76,6 +78,8 @@ HRESULT AudioCoreCoordinator::Disable() noexcept {
     if (sourceReadyEvent_) SetEvent(sourceReadyEvent_);
     sink_.Close();
     endpointReleased_ = false;
+    pausedAfterDrain_ = false;
+    endpointDeliveryBase_ = 0;
     resumeFormat_ = {};
     resampledSource_.Reset();
     source_.reset();
@@ -121,6 +125,7 @@ bool AudioCoreCoordinator::PushP0Interleaved(std::uint64_t firstFrame,
     const bool pushed = queue_->TryPush(sourceFormat_, config_.mediaGeneration,
                                         nextSequence_, firstFrame, interleaved, frames,
                                         discontinuity, endOfStream);
+    if (endOfStream && pushed) terminalBlockQueued_.store(true, std::memory_order_release);
     return PushResult(pushed, frames);
 }
 
@@ -137,6 +142,7 @@ bool AudioCoreCoordinator::PushP0Planar(std::uint64_t firstFrame,
     const bool pushed = queue_->TryPushPlanar(sourceFormat_, config_.mediaGeneration,
                                               nextSequence_, firstFrame, left, right, frames,
                                               discontinuity, endOfStream);
+    if (endOfStream && pushed) terminalBlockQueued_.store(true, std::memory_order_release);
     return PushResult(pushed, frames);
 }
 
@@ -171,6 +177,9 @@ HRESULT AudioCoreCoordinator::StartUnlessCancelled() noexcept {
         return config_.cancelOutput && config_.cancelOutput->load(std::memory_order_acquire);
     };
     if (cancelled()) return HRESULT_FROM_WIN32(ERROR_CANCELLED);
+    // A reopened endpoint starts its submission counter at zero while the
+    // same queue retains its absolute delivery cursor across short pauses.
+    endpointDeliveryBase_ = DeliveredSourceFrames();
     const HRESULT hr = sink_.Start(ActiveSource());
     return cancelled() ? HRESULT_FROM_WIN32(ERROR_CANCELLED) : hr;
 }
@@ -206,13 +215,54 @@ HRESULT AudioCoreCoordinator::PauseEndpoint(bool drain) noexcept {
     resumeFormat_ = sink_.Format();
     const auto hr = drain ? sink_.DrainAndClose() : sink_.Close();
     endpointReleased_ = SUCCEEDED(hr);
+    pausedAfterDrain_ = drain && hr == S_OK;
     return hr;
+}
+
+std::unique_ptr<PcmQueue> AudioCoreCoordinator::TakePausedQueue() noexcept {
+    if (!pausedAfterDrain_ || !endpointReleased_ || !queue_ || !source_ ||
+        gate_.Phase() != AudioCoreGatePhase::Active || !sink_.UsesAsio() ||
+        sink_.State() != WasapiSinkState::Closed || sink_.ReconfigurationRequested() ||
+        (config_.cancelOutput && config_.cancelOutput->load(std::memory_order_acquire)) ||
+        FAILED(ReleaseError()) || FAILED(ProducerError()) || queue_->EndOfStreamSealed() ||
+        terminalBlockQueued_.load(std::memory_order_acquire)) return {};
+
+    // IsConverting() describes an open endpoint. Only the saved negotiated
+    // format can exclude converter history and staged output after Close.
+    if (!IsSourceMappingExact() || RequiresPcmConversion(sourceFormat_, resumeFormat_) ||
+        resumeFormat_.channels != sourceFormat_.channels || !resumeFormat_.interleaved ||
+        EffectiveSourceValidBits(resumeFormat_) != EffectiveSourceValidBits(sourceFormat_)) return {};
+
+    const auto sink = sink_.Stats();
+    const auto source = Stats();
+    const auto delivered = source_->DeliveredFrames();
+    const auto retired = queue_->RetiredFrames();
+    // The ASIO drain appends silent periods. Its submittedFrames counts
+    // only media and must agree exactly with this endpoint's source reads.
+    if (sink.clientStarts != 1 || !sink.submittedFrames || sink.asioStop || sink.asioDispose ||
+        sink.asioReferences || FAILED(sink.lastError) || sink.sourceWaits || sink.underruns ||
+        sink.endOfStreamSubmitted || sink.endOfStreamComplete ||
+        delivered < endpointDeliveryBase_ || delivered - endpointDeliveryBase_ != sink.submittedFrames ||
+        source.droppedFrames || source.source.mappingFailures ||
+        source.capturedFrames != queue_->PublishedFrames() ||
+        retired > delivered || delivered >= source.capturedFrames ||
+        source_->AvailableFrames() != source.capturedFrames - delivered ||
+        source_->PendingSourceFrames() != source.capturedFrames - delivered) return {};
+
+    const auto* front = queue_->Front();
+    if (!front || front->mediaGeneration != config_.mediaGeneration || front->format != sourceFormat_ ||
+        front->endOfStream || front->frames > kMaxBlockFrames || delivered - retired >= front->frames ||
+        front->sequence >= nextSequence_ || nextSequence_ - front->sequence != queue_->Size()) return {};
+
+    source_.reset();
+    return std::move(queue_);
 }
 
 HRESULT AudioCoreCoordinator::ResumeEndpoint() noexcept {
     if (!source_ || gate_.Phase() != AudioCoreGatePhase::Active) return E_UNEXPECTED;
     if (sink_.State() == WasapiSinkState::Running) return S_OK;
     if (!endpointReleased_ || sink_.State() != WasapiSinkState::Closed) return E_UNEXPECTED;
+    pausedAfterDrain_ = false;
     config_.sink.primeWithSilence = false;
     HRESULT hr = sink_.Open(config_.sink);
     if (FAILED(hr)) {

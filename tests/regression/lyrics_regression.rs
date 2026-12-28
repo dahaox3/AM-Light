@@ -822,6 +822,9 @@ fn test_lyrics_sync_fixes_end_offset_line_lrc_strict_match_yrc_ttml_and_cache() 
     );
 
     let mut paste_ui = AppUi::new(0);
+    // source_pref belongs to non-Apple backends. Native Apple uses its
+    // own preference, covered by apple_edition_source_choices_do_not_cross_backends.
+    paste_ui.playing_backend = Some(am_light_lib::backends::PlaybackBackend::Local);
     paste_ui.show_lyrics_overlay = true;
     assert!(paste_ui.on_paste_text("[00:01.00]Pasted Line A\n[00:05.00]Pasted Line B\n"));
     assert_eq!(
@@ -830,11 +833,10 @@ fn test_lyrics_sync_fixes_end_offset_line_lrc_strict_match_yrc_ttml_and_cache() 
     );
     paste_ui.smtc.title = "晴天".to_string();
     paste_ui.smtc.artist = "周杰伦".to_string();
+    let previous = paste_ui.lyrics_view.source_pref;
+    assert_eq!(previous, am_light_lib::lyrics::LyricsSourcePref::Auto);
     paste_ui.handle_lyrics_action(LyricsHitAction::CycleLyricsSource);
-    assert_ne!(
-        paste_ui.lyrics_view.source_pref,
-        am_light_lib::lyrics::LyricsSourcePref::Auto
-    );
+    assert_eq!(paste_ui.lyrics_view.source_pref, previous.next());
 }
 
 #[test]

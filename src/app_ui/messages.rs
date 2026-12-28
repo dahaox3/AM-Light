@@ -630,8 +630,10 @@ impl AppUi {
                     res,
                 } => match res {
                     Ok(payload) => {
-                        self.put_search_cache(cache_key, payload.clone());
                         if seq == self.search_req_seq && backend == self.settings.playback_backend {
+                            if let Some(key) = cache_key {
+                                self.put_search_cache(key, payload.clone());
+                            }
                             self.search_loading = false;
                             self.search_error = None;
                             self.search_task_abort = None;
@@ -2137,6 +2139,9 @@ impl AppUi {
                     if self.lyrics_webview_host.is_mounted()
                         && self.webview_last_cover_url == url
                     {
+                        if self.webview_last_plugin_id == crate::plugins::lyrics_webview::FOLIA_WEBVIEW_PLUGIN_ID {
+                            self.folia_session.cache_cover(url, &bytes);
+                        }
                         self.lyrics_webview_host.set_cover(bytes, "image/jpeg");
                     }
                 }

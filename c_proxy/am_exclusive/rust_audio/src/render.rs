@@ -63,9 +63,7 @@ impl Render {
                 None => UNEXPECTED,
             };
             match hr {
-                OK if written <= n && (written == n || end != 0) => {
-                    s.waiting.store(false, Release);
-                }
+                OK if written <= n && (written == n || end != 0) => {}
                 1 => {
                     s.waiting.store(false, Release);
                     written = 0;
@@ -73,6 +71,11 @@ impl Render {
                 }
                 WOULD_BLOCK => {
                     if !s.waiting.swap(true, AcqRel) { s.waits.fetch_add(1, Relaxed); }
+                    // Check the source response *before* zero-filling. A
+                    // partial read followed by starvation has consumed PCM.
+                    if written == 0 && end == 0 {
+                        s.wait_frames.fetch_add(u64::from(n), Relaxed);
+                    }
                     written = 0;
                     end = 0;
                 }
@@ -88,10 +91,15 @@ impl Render {
         }
         if self.ready { ((**self.driver).ready)(self.driver); }
         if written > 0 {
-            s.submitted.fetch_add(written as u64, Release);
+            let mut tick = 0i64;
+            let qpc = if QueryPerformanceCounter(&mut tick) != 0 && tick > 0 { tick as u64 } else { 0 };
+            let frames = s.submitted.frames.load(Relaxed).wrapping_add(u64::from(written));
+            s.submitted.publish(frames, qpc);
             s.packets.fetch_add(1, Release);
+            s.waiting.store(false, Release);
             self.quiet = 0;
         } else {
+            if end != 0 { s.waiting.store(false, Release); }
             self.quiet = self.quiet.saturating_add(1);
         }
         s.silence.fetch_add((n - written) as u64, Release);

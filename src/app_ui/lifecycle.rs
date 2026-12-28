@@ -900,6 +900,7 @@ impl AppUi {
             ui_layout: crate::plugins::ui_layout::UiLayoutManager::new_in_memory(),
             lyrics_canvas_host: crate::plugins::lyrics_canvas::LyricsCanvasHost::new(),
             lyrics_webview_host: crate::plugins::lyrics_webview::LyricsWebViewHost::new(),
+            folia_session: Default::default(),
             webview_last_plugin_id: String::new(),
             webview_last_track_key: String::new(),
             webview_last_lyrics_key: String::new(),
@@ -2125,7 +2126,7 @@ impl AppUi {
                 let left = self.banner_duration_ms.max(1500) as u128;
                 left.saturating_sub(shown_at.elapsed().as_millis()) as u32 + 1
             });
-        [self.marquee_next_wake_ms(), self.tooltip.wake_ms(), banner_ends]
+        [self.marquee_next_wake_ms(), self.tooltip.wake_ms(), banner_ends, self.folia_session.wake_ms()]
             .into_iter()
             .flatten()
             .min()
@@ -5565,6 +5566,7 @@ impl AppUi {
         }
         let want_lyr = if self.show_lyrics_overlay { 1.0f32 } else { 0.0f32 };
         if (self.lyrics_open_spring.value - want_lyr).abs() > 0.004
+            || self.folia_session.revealing()
             || self.lyrics_open_spring.velocity.abs() > 0.02
         {
             return true;
@@ -5890,6 +5892,7 @@ impl AppUi {
         }
         let want_lyr = if self.show_lyrics_overlay { 1.0f32 } else { 0.0f32 };
         if (self.lyrics_open_spring.value - want_lyr).abs() > 0.004
+            || self.folia_session.revealing()
             || self.lyrics_open_spring.velocity.abs() > 0.02
         {
             return true;

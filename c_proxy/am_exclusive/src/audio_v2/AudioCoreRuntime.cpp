@@ -1,5 +1,6 @@
 #include "AudioCoreRuntime.h"
 #include "OutputVisualizer.h"
+#include "SharedRenderRecovery.h"
 #include "../AudioErrors.h"
 #include "../AudioFormatPolicy.h"
 
@@ -50,6 +51,7 @@ bool AudioCoreRuntime::Start(const AudioCoreRuntimeCallbacks& callbacks) noexcep
     ControlScope lock(*this);
     if (running_.load(std::memory_order_acquire)) return true;
     callbacks_ = callbacks;
+    tailStatus_ = tailReset_ = ManualClockStatus::None;
     acknowledgedOffContext_ = 0;
     AdvanceEventEpochLocked();
     rawFillCalls_.store(0, std::memory_order_release);
@@ -85,6 +87,10 @@ bool AudioCoreRuntime::Start(const AudioCoreRuntimeCallbacks& callbacks) noexcep
     playbackStateAvailable_ = false;
     observedPlaybackPlaying_ = false;
     observedPlaybackItem_ = pausedPlaybackItem_ = pausedPlaybackGeneration_ = 0;
+    startupItem_ = 0;
+    initialDepth_ = {};
+    startupStatus_ = InitialDepthStatus::Ready;
+    startupSeek_ = {};
     seekFence_ = false;
     seekRebuild_ = {};
     seekQueueBaseline_ = {};
@@ -144,6 +150,7 @@ void AudioCoreRuntime::Stop() noexcept {
         uiEnabled_.store(false, std::memory_order_release);
         AdvanceEventEpochLocked();
         RetireCaptureLocked(false);
+        handoff::SetWindow(handoff::Window::Released);
         registry_.RetireAll();
         nativeClient_.store(nullptr, std::memory_order_release);
         nativeHandoffPending_.store(false, std::memory_order_release);
@@ -167,9 +174,14 @@ void AudioCoreRuntime::ResetTransportSession() noexcept {
     AdvanceEventEpochLocked();
     acknowledgedOffContext_ = 0;
     latestPlaybackStateRevision_ = 0;
+    startupItem_ = 0;
+    initialDepth_ = {};
+    startupStatus_ = InitialDepthStatus::Ready;
+    startupSeek_ = {};
     playbackStateAvailable_ = observedPlaybackPlaying_ = false;
     observedPlaybackItem_ = pausedPlaybackItem_ = pausedPlaybackGeneration_ = 0;
     boundPlaybackItem_ = retiredPlaybackItem_ = retiredOutputGeneration_ = 0;
+    retiredSourceRate_ = 0;
     playbackItemConflict_ = activeItemReported_ = false;
     userPauseIntent_ = nativeStartedAfterUserPause_ = false;
     resumePrebufferPending_ = resumeProducerPending_ = false;
@@ -200,6 +212,7 @@ void AudioCoreRuntime::SetUiEnabled(bool enabled, bool notifyOff, bool acknowled
         return;
     }
     const bool wasEnabled = uiEnabled_.exchange(enabled, std::memory_order_acq_rel);
+    if (!enabled) handoff::SetWindow(handoff::Window::Released);
     if (enabled) {
         cancelOutput_.store(false, std::memory_order_release);
         if (!wasEnabled) {
@@ -265,6 +278,9 @@ void AudioCoreRuntime::SetUiEnabled(bool enabled, bool notifyOff, bool acknowled
     pendingLocalSuccessor_ = nullptr;
     pendingLocalRebindConverter_.store(nullptr, std::memory_order_release);
     seekQueueBaseline_ = {};
+    initialDepth_ = {};
+    startupSeek_ = {};
+    if (startupStatus_ != InitialDepthStatus::Ready) startupStatus_ = InitialDepthStatus::Invalidated;
     latestSeekEpoch_ = 0;
     seekFenceReleaseTick_ = 0;
     nativeInitialized_ = false;
@@ -309,6 +325,11 @@ void AudioCoreRuntime::SetOutputOverrides(audio::OutputOverrides overrides) noex
 void AudioCoreRuntime::OnTransportPlayPause(std::uint64_t revision) noexcept {
     if (!UiEnabled()) return;
     ControlScope lock(*this);
+    // An intervening click before the successor is observed makes an
+    // otherwise natural Reset ambiguous. Never change playback ownership.
+    earlyTail_ = {};
+    if (gaplessTail_.token && (!gaplessTail_.successor ||
+        (gaplessTail_.early && !gaplessTail_.resetBridged))) gaplessTail_ = {};
     // A delayed legacy click must not toggle a newer declarative snapshot.
     if (playbackStateAvailable_) return;
     if (latestPlaybackStateRevision_ != 0 &&
@@ -321,12 +342,14 @@ void AudioCoreRuntime::OnTransportPlayPause(std::uint64_t revision) noexcept {
         resumeProducerPending_ = false;
         nativeStartedAfterUserPause_ = false;
         endpointRetry_ = {};
+        UpdateHandoffWindowLocked();
         Wake();
         return;
     }
 
     userPauseIntent_ = false;
     nativeStartedAfterUserPause_ = false;
+    UpdateHandoffWindowLocked();
     TryResumePausedSinkLocked(true);
     Wake();
 }
@@ -336,18 +359,110 @@ void AudioCoreRuntime::OnTransportPlaybackUnavailable(std::uint64_t revision) no
     ControlScope lock(*this);
     if (revision <= latestPlaybackStateRevision_) return;
     latestPlaybackStateRevision_ = revision;
+    seekQueueBaseline_.item = 0;
+    EndAlignmentLocked();
+    seekOrigin_ = {};
+    CancelPauseCaptureLocked();
+    lyricResume_ = {};
+    gaplessTail_ = {};
+    earlyTail_ = {};
+    skippedOutput_ = {};
+    lateDepth_ = {};
+    retiredSourceRate_ = 0;
+    initialDepth_ = {};
+    if (startupStatus_ != InitialDepthStatus::Ready) startupStatus_ = InitialDepthStatus::Invalidated;
     playbackStateAvailable_ = false;
     activeItemReported_ = false;
+    handoff::SetWindow(handoff::Window::Released);
 }
 
 void AudioCoreRuntime::OnTransportPlaybackState(std::uint64_t revision, bool playing,
-                                               std::uint64_t queueItem) noexcept {
+                                               std::uint64_t queueItem, ManualClockStatus* diagnostic) noexcept {
     if (revision == 0) return;
     ControlScope lock(*this);
     if (revision <= latestPlaybackStateRevision_) return;
+    // Sample before replacing the Playing revision or clearing seekOrigin_.
+    if (earlyTail_.token) {
+        if (!playing || queueItem != earlyTail_.successor) earlyTail_ = {};
+    } else if (playing && queueItem && queueItem != observedPlaybackItem_ && !gaplessTail_.token) {
+        StageEarlyTailLocked(queueItem);
+    }
+    if (gaplessTail_.token) {
+        auto& tail = gaplessTail_;
+        const bool selection = (tail.resetBridged || tail.early) &&
+            (directSelectionArmGeneration_.load(std::memory_order_acquire) == tail.generation ||
+             transportSkipArmGeneration_.load(std::memory_order_acquire) == tail.generation);
+        if (selection || !queueItem || (tail.successor && queueItem != tail.successor) ||
+            (!tail.successor && !playing)) {
+            tail = {};
+        } else if (playing && queueItem != tail.predecessor) {
+            tail.successor = queueItem;
+        }
+    }
+    if (queueItem != lyricResume_.item) {
+        CancelPauseCaptureLocked();
+        lyricResume_ = {};
+    }
+    if (!playing && observedPlaybackPlaying_) RememberLyricPauseLocked(queueItem);
+    if (tailStatus_ != ManualClockStatus::None || tailReset_ != ManualClockStatus::None) {
+        if (diagnostic) *diagnostic = tailReset_ != ManualClockStatus::None ? tailReset_ : tailStatus_;
+        tailStatus_ = tailReset_ = ManualClockStatus::None;
+    }
     latestPlaybackStateRevision_ = revision;
-    if (!playing || !observedPlaybackPlaying_ || queueItem != observedPlaybackItem_)
+    if (queueItem && queueItem != startupItem_) {
+        // seekEpoch is process-wide and can still refer to the previous
+        // item. Only an observed new queue item can earn another first open.
+        if (startupItem_) {
+            // This affects measurement only. TryActivateLocked still waits
+            // for the full quiet window, including all later extensions.
+            const bool blocked = startupSeek_.active &&
+                (startupSeek_.item ? queueItem == startupSeek_.item : seekFence_);
+            startupStatus_ = blocked ? InitialDepthStatus::Seek : InitialDepthStatus::Ready;
+        }
+        startupItem_ = queueItem;
+        if (initialDepth_.item != queueItem) {
+            // A fresh endpoint can open before Apple announces the next
+            // item. Only the same still-bound initial queue can be claimed.
+            if (playing && !initialDepth_.item && initialDepth_.frames && !seekFence_ && !playbackItemConflict_ &&
+                graphBound_ && initialDepth_.generation == coordinator_.MediaGeneration()) {
+                initialDepth_.item = queueItem;
+                startupStatus_ = initialDepth_.packet > 1
+                    ? InitialDepthStatus::Measured : InitialDepthStatus::MissingPacket;
+            } else {
+                initialDepth_ = {};
+            }
+        }
+    }
+    if (lateDepth_.sample.frames) ResolveLateDepthLocked(playing, queueItem, diagnostic);
+    if (!playing || queueItem != skippedOutput_.item) skippedOutput_ = {};
+    if (!playing) retiredSourceRate_ = 0;
+    if (!playing && (graphBound_ || initialDepth_.frames)) {
+        // Resume restarts the device clock. Only keep a previously measured
+        // queue size for a later, independently proven seek of this item.
+        ConverterRegistrationSnapshot decoder{};
+        std::uint32_t packet{};
+        const bool retain = queueItem && initialDepth_.item == queueItem && initialDepth_.frames &&
+            initialDepth_.packet > 1 && playbackStateAvailable_ && observedPlaybackItem_ == queueItem &&
+            graphBound_ && boundPlaybackItem_ == queueItem && !playbackItemConflict_ && !seekFence_ &&
+            !streamingTailFrame_ && !streamingProducerDrainPending_ && !endOfStreamDrainPending_ &&
+            coordinator_.Phase() == AudioCoreGatePhase::Active &&
+            coordinator_.SourceFormat().sampleRate == initialDepth_.rate &&
+            registry_.Snapshot(BoundConverter(), decoder) && registry_.SameRateDecoder(decoder, &packet) &&
+            packet == initialDepth_.packet;
+        if (!retain) initialDepth_ = {};
+        startupStatus_ = retain ? InitialDepthStatus::RetainedOnPause : InitialDepthStatus::Paused;
+    }
+    if (!playing || !observedPlaybackPlaying_ || queueItem != observedPlaybackItem_) {
+        seekQueueBaseline_.item = 0;
+        EndAlignmentLocked();
+        // A first Playing may arrive just after Start. It still has to earn
+        // normal bound-item attribution when the endpoint actually submits.
+        if (playing && queueItem && !boundPlaybackItem_ && seekOrigin_.initial && !seekOrigin_.item)
+            seekOrigin_.item = queueItem;
+        else
+            seekOrigin_ = {};
         outputVisualizer.Break();
+    }
     playbackStateAvailable_ = true;
     observedPlaybackPlaying_ = playing;
     observedPlaybackItem_ = queueItem;
@@ -374,6 +489,9 @@ void AudioCoreRuntime::OnTransportPlaybackState(std::uint64_t revision, bool pla
         resumePrebufferPending_ = false;
         resumeProducerPending_ = false;
         endpointRetry_ = {};
+        // Seek may already have closed the only running endpoint. There
+        // will be no second Close to arrange recovery in that case.
+        UpdateHandoffWindowLocked();
         Wake();
         return;
     }
@@ -403,7 +521,9 @@ void AudioCoreRuntime::OnTransportPlaybackState(std::uint64_t revision, bool pla
         if (!nativeStarted_ && !graphControlPending_ && !graphPaused_)
             (void)RetireDirectSelectionLocked();
     }
+    const bool wasPaused = userPauseIntent_;
     userPauseIntent_ = false;
+    if (wasPaused) UpdateHandoffWindowLocked();
     // A short same-item pause retains Apple's running native graph and emits
     // no new Start on Play. Request its resume here. Other item transitions
     // still need the owning native Start; TryResume checks graph/client state
@@ -438,9 +558,8 @@ void AudioCoreRuntime::OnTransportSkipArm(std::uint64_t epoch) noexcept {
     transportSkipArmEpoch_.store(epoch, std::memory_order_release);
 }
 
-void AudioCoreRuntime::OnTransportSkip(std::uint64_t epoch) noexcept {
+void AudioCoreRuntime::OnTransportSkip(std::uint64_t epoch, ManualClockStatus* diagnostic) noexcept {
     if (!UiEnabled()) return;
-    streamingEofCandidateConverter_.store(nullptr, std::memory_order_release);
     const bool directSelection =
         epoch != 0 && directSelectionArmEpoch_.load(std::memory_order_acquire) == epoch;
     const bool transportSkip =
@@ -449,7 +568,6 @@ void AudioCoreRuntime::OnTransportSkip(std::uint64_t epoch) noexcept {
         directSelectionSkipEpoch_.store(epoch, std::memory_order_release);
     }
     ControlScope lock(*this);
-    seekRebuild_ = {};
     if (transportSkip) {
         const auto armedGeneration =
             transportSkipArmGeneration_.load(std::memory_order_acquire);
@@ -458,31 +576,49 @@ void AudioCoreRuntime::OnTransportSkip(std::uint64_t epoch) noexcept {
         transportSkipMeterDeadlineTick_.store(0, std::memory_order_release);
         const auto currentGeneration = boundMediaGeneration_.load(std::memory_order_acquire);
         if (armedGeneration == 0 || currentGeneration != armedGeneration) {
+            // The successor can have opened before this acknowledgement.
+            // Correlate only the observed, adjacent handoff. Its decoder
+            // and complete queue must still pass the next Playing check.
+            if (diagnostic) *diagnostic = ManualClockStatus::NoCandidate;
+            if (armedGeneration && currentGeneration == armedGeneration + 1 &&
+                lateDepth_.manualEpoch == epoch && lateDepth_.sample.generation == currentGeneration) {
+                lateDepth_.confirmed = true;
+                if (diagnostic) *diagnostic = ManualClockStatus::Confirmed;
+            }
             Wake();
             return;
         }
     }
     if (directSelection) {
-        // A double-click selects and starts the target item even when the old
-        // item was paused. Pause intent is generation-scoped; carrying the old
-        // true value into the new graph leaves the target permanently Bound
-        // while Apple's own timeline is already advancing.
-        // With a canonical Player observer, a row gesture is not authority to
-        // override an actual Paused snapshot. Keep legacy behavior otherwise.
+        // The legacy double-click gesture starts its target even when the
+        // old item was paused. A declarative pause still takes precedence.
         if (!playbackStateAvailable_) {
             userPauseIntent_ = false;
             nativeStartedAfterUserPause_ = false;
         }
-        // A target graph can bind before the confirming double-click crosses
-        // UI -> Broker -> Agent. The skip belongs to the generation that was
-        // active on the first press, never to a newly bound target generation.
-        const auto armedGeneration =
-            directSelectionArmGeneration_.load(std::memory_order_acquire);
-        const auto currentGeneration = boundMediaGeneration_.load(std::memory_order_acquire);
-        if (armedGeneration == 0 || currentGeneration != armedGeneration) {
+        // A new graph can bind before the confirmation crosses IPC.
+        const auto armed = directSelectionArmGeneration_.load(std::memory_order_acquire);
+        if (!armed || armed != boundMediaGeneration_.load(std::memory_order_acquire)) {
             Wake();
             return;
         }
+    }
+    // Do not invalidate a successor's timing or EOF candidate for a stale
+    // confirmation targeting a generation that has already retired.
+    CancelPauseCaptureLocked();
+    lyricResume_ = {};
+    gaplessTail_ = {};
+    skippedOutput_ = {};
+    streamingEofCandidateConverter_.store(nullptr, std::memory_order_release);
+    seekQueueBaseline_.item = 0;
+    EndAlignmentLocked();
+    seekOrigin_ = {};
+    lateDepth_ = {};
+    retiredSourceRate_ = 0;
+    initialDepth_ = {};
+    if (startupStatus_ != InitialDepthStatus::Ready) startupStatus_ = InitialDepthStatus::Invalidated;
+    seekRebuild_ = {};
+    if (directSelection) {
         // The row pointer gesture is only an intent. Apple can reject it or
         // leave the old item selected, so keep that item's output until an
         // owning native Stop/Dispose or a replacement graph actually arrives.
@@ -495,11 +631,23 @@ void AudioCoreRuntime::OnTransportSkip(std::uint64_t epoch) noexcept {
         Wake();
         return;
     }
-    // Previous/Next retains its explicit cancellation contract.
+    // Previous/Next cancels the armed generation. Native Stop can leave
+    // that owner awaiting EOF while the replacement graph has already
+    // started and staged its first PCM. No second Start is guaranteed.
     AdvanceEventEpochLocked();
-    RetireCaptureLocked(true);
+    if (transportSkip && pendingGraphBind_.converter &&
+        (streamingProducerDrainPending_ || endOfStreamDrainPending_)) {
+        // Only the worker may take the producer lease and promote the
+        // selected registration. Never poll the old graph or guess by rate.
+        RetireCompletedCaptureLocked(BoundConverter());
+        retiredSourceRate_ = 0;
+    } else {
+        RetireCaptureLocked(true);
+    }
+    startupSeek_ = {};
     seekFence_ = true;
     seekFenceReleaseTick_ = GetTickCount64() + 500;
+    UpdateHandoffWindowLocked();
     Wake();
 }
 
@@ -520,8 +668,10 @@ bool AudioCoreRuntime::RetireDirectSelectionLocked() noexcept {
     // Preserve only an already selected, identity-checked successor. Never
     // poll/rebind the retained old graph after retiring it.
     RetireCompletedCaptureLocked(converter);
+    startupSeek_ = {};
     seekFence_ = true;
     seekFenceReleaseTick_ = GetTickCount64() + 500;
+    UpdateHandoffWindowLocked();
     return true;
 }
 
@@ -530,12 +680,41 @@ void AudioCoreRuntime::OnTransportSeekBegin(std::uint64_t epoch) noexcept {
     streamingEofCandidateConverter_.store(nullptr, std::memory_order_release);
     ControlScope lock(*this);
     if (epoch < latestSeekEpoch_) return;
+    // The automatic restore seek can precede even the first periodic
+    // heartbeat. Take exactly the same validated measurement under this
+    // lock, before retiring the old generation, without delaying playback.
+    PlaybackProgress outgoingClock{};
+    if (seekOrigin_.frames && epoch > latestSeekEpoch_)
+        ReadPlaybackProgressLocked(latestPlaybackStateRevision_, observedPlaybackItem_, outgoingClock);
     AdvanceEventEpochLocked();
+    const auto initialStatus = startupStatus_;
+    startupStatus_ = InitialDepthStatus::Seek;
+    startupSeek_ = {true};
+    retiredSourceRate_ = 0;
     // A repeated begin leaves the original interval ambiguous. Preserve the
     // existing transport behavior but invalidate its diagnostic pairing.
     seekQueueBaseline_ = epoch > latestSeekEpoch_
         ? SeekQueueBaseline{epoch, nextMediaGeneration_, registry_.LatestRegistrationId()}
         : SeekQueueBaseline{};
+    seekQueueBaseline_.initialStatus = initialStatus;
+    EndAlignmentLocked();
+    if (seekQueueBaseline_.epoch && playbackStateAvailable_ && observedPlaybackPlaying_ &&
+        !userPauseIntent_ && IsAsioDriver(asioDriver_)) {
+        seekQueueBaseline_.item = observedPlaybackItem_;
+        if (observedPlaybackItem_) alignment_.Begin(epoch, seekQueueBaseline_.registration);
+        seekQueueBaseline_.prefill = outgoingClock.seekPrefillFrames;
+        seekQueueBaseline_.rate = outgoingClock.rate;
+        seekQueueBaseline_.packet = outgoingClock.seekPacketFrames;
+        if (!seekQueueBaseline_.prefill && initialDepth_.item &&
+            initialDepth_.item == observedPlaybackItem_ && initialDepth_.packet > 1) {
+            seekQueueBaseline_.prefill = initialDepth_.frames;
+            seekQueueBaseline_.rate = initialDepth_.rate;
+            seekQueueBaseline_.packet = initialDepth_.packet;
+        }
+    }
+    // A late item's provisional depth has one opportunity to be paired.
+    // Only a validated prefix can propagate it beyond this seek.
+    if (initialStatus == InitialDepthStatus::LateItemDepth) initialDepth_ = {};
     latestSeekEpoch_ = epoch;
     seekFence_ = true;
     seekFenceReleaseTick_ = 0;
@@ -550,6 +729,7 @@ void AudioCoreRuntime::OnTransportSeekBegin(std::uint64_t epoch) noexcept {
     // moves; those graphs may capture P0, but they are not allowed to own the
     // endpoint until the matching commit settles.
     RetireCaptureLocked(true);
+    UpdateHandoffWindowLocked();
     Wake();
 }
 
@@ -561,7 +741,15 @@ AudioCoreRuntime::SeekQueueStats AudioCoreRuntime::OnTransportSeekCommit(std::ui
     const auto baseline = seekQueueBaseline_;
     seekQueueBaseline_ = {};
     SeekQueueStats stats{};
+    stats.initialFrames = baseline.prefill;
+    stats.initialStatus = baseline.initialStatus;
     stats.paired = baseline.epoch == epoch && seekFence_ && !seekFenceReleaseTick_;
+    if (startupSeek_.active) {
+        // Unknown, duplicated or interrupted seeks cannot grant an early
+        // item transition. Do not treat the commit's own rebind as fresh.
+        startupSeek_.item = stats.paired ? baseline.item : 0;
+        startupSeek_.registration = registry_.LatestRegistrationId();
+    }
     const auto generation = boundMediaGeneration_.load(std::memory_order_acquire);
     stats.multipleGenerations = stats.paired && nextMediaGeneration_ > baseline.generation &&
         nextMediaGeneration_ - baseline.generation > 1;
@@ -572,6 +760,17 @@ AudioCoreRuntime::SeekQueueStats AudioCoreRuntime::OnTransportSeekCommit(std::ui
         registry_.Snapshot(graphConverter_, before) && before.bound &&
         before.registration.mediaGeneration == generation;
     stats.newRegistration = candidate && before.registrationId > baseline.registration;
+    // Earlier transient converters do not matter. The final decoder must be
+    // on its very first capture since creation, with one known playing item.
+    const auto codec = before.registration.encodedFormat;
+    const bool prefixCandidate = stats.newRegistration && baseline.item &&
+        (codec == kAlac || codec == kQlac) && generation == nextMediaGeneration_ &&
+        playbackStateAvailable_ && observedPlaybackPlaying_ && !userPauseIntent_ &&
+        boundPlaybackItem_ == baseline.item && observedPlaybackItem_ == baseline.item &&
+        !playbackItemConflict_ && !pendingLocalSuccessor_ && !streamingTailFrame_ &&
+        !streamingProducerDrainPending_ && !endOfStreamDrainPending_ &&
+        !graphPaused_ && !graphControlPending_ && !before.discontinuity && before.nextFrame &&
+        registry_.SeekPrefixIntact(before, generation);
     // Drop any transient generation accumulated during the drag, then require
     // a genuinely quiet control-plane window before endpoint activation. Any
     // subsequent Apple graph/client mutation extends this deadline, and a new
@@ -580,11 +779,33 @@ AudioCoreRuntime::SeekQueueStats AudioCoreRuntime::OnTransportSeekCommit(std::ui
     TryBindGraphLocked();
     seekFence_ = true;
     seekFenceReleaseTick_ = GetTickCount64() + 500;
+    UpdateHandoffWindowLocked();
     Wake();
     ConverterRegistrationSnapshot after{};
     stats.sameRegistrationAfterCommit = candidate && graphBound_ &&
         registry_.Snapshot(BoundConverter(), after) && after.bound &&
         after.registrationId == before.registrationId;
+    std::uint32_t packet{};
+    if (prefixCandidate && stats.measured && stats.sameRegistrationAfterCommit &&
+        stats.discardedFrames == before.nextFrame &&
+        after.registration.mediaGeneration == generation + 1 &&
+        after.registration.mediaGeneration == coordinator_.MediaGeneration() &&
+        registry_.SeekPrefixIntact(after, generation, &packet)) {
+        stats.prefixMatched = true;
+        seekOrigin_ = {epoch, after.registration.mediaGeneration, after.registrationId,
+                       baseline.item, stats.discardedFrames, stats.sampleRate};
+        if (baseline.rate == stats.sampleRate && packet > 1 && baseline.packet == packet)
+            seekOrigin_.priorPrefill = baseline.prefill;
+    }
+    // A decoder may be staged but not bound at commit. Only a *first*
+    // binding of a fresh registration can prove a zero discarded prefix.
+    const bool unbound = !candidate && !generation && !stats.multipleGenerations;
+    if (stats.paired && baseline.item && (stats.prefixMatched || unbound)) {
+        const auto expected = stats.prefixMatched ? seekOrigin_.generation : baseline.generation + 1;
+        pendingAlignment_ = {epoch, baseline.item, expected, baseline.registration, stats.prefixMatched};
+    } else {
+        EndAlignmentLocked();
+    }
     return stats;
 }
 
@@ -592,7 +813,7 @@ void AudioCoreRuntime::OnConverterCreated(void* converter,
                                            const ApplePcmFormatView& source,
                                            const ApplePcmFormatView& destination,
                                            std::uint64_t observationId,
-                                           bool descriptorRefresh) noexcept {
+                                           ConverterDiscovery discovery) noexcept {
     if (!UiEnabled() || !converter || destination.formatId != kAppleLinearPcm ||
         (destination.formatFlags & kAppleFormatFlagIsFloat) == 0 ||
         destination.bitsPerChannel != 32 || destination.channelsPerFrame != 2 ||
@@ -655,7 +876,15 @@ void AudioCoreRuntime::OnConverterCreated(void* converter,
     // Serialize registration/refresh with pending handoff validation. Dispose
     // invalidates the request before a reused address can be registered again.
     ControlScope lock(*this);
-    if (!UiEnabled() || !registry_.Register(registration, descriptorRefresh)) return;
+    if (!UiEnabled() || !registry_.Register(registration, discovery,
+                                            source.sampleRate, source.framesPerPacket)) return;
+    if (pendingCaptureOwner_ && pendingCaptureOwner_->paused &&
+        pendingCaptureOwner_->converter == converter) {
+        ConverterRegistrationSnapshot current{};
+        if (!registry_.Snapshot(converter, current) ||
+            current.registrationId != pendingCaptureOwner_->registrationId)
+            CancelPauseCaptureLocked();
+    }
     if (pendingGraphBind_.converter == converter) {
         pendingGraphBind_.observationId = observationId;
         ConverterRegistrationSnapshot refreshed{};
@@ -728,11 +957,83 @@ void AudioCoreRuntime::OnConverterSourcePrecision(void* converter,
     Wake();
 }
 
+bool AudioCoreRuntime::BridgeTailResetLocked(void* converter,
+                                             AudioCoreConverterRegistry::TailReset previous,
+                                             std::uint64_t nonce) noexcept {
+    auto& tail = gaplessTail_;
+    // The new item is eligible only when it was independently observed and
+    // verified *before* the EOF. A switch during the Reset is ambiguous.
+    const bool identity = tail.early
+        ? tail.successor && tail.successor == observedPlaybackItem_ && playbackItemConflict_
+        : !tail.successor && tail.predecessor == observedPlaybackItem_ && !playbackItemConflict_;
+    if (!nonce || !previous.prior || previous.prior != tail.token || tail.resetBridged ||
+        !tail.frame || previous.frames != tail.frame || streamingTailFrame_ != tail.frame ||
+        !tail.predecessor || !identity ||
+        !UiEnabled() || !playbackStateAvailable_ || !observedPlaybackPlaying_ ||
+        !graphBound_ || graphConverter_ != converter || graphPaused_ || graphControlPending_ ||
+        tail.generation != boundMediaGeneration_.load(std::memory_order_acquire) ||
+        tail.generation != coordinator_.MediaGeneration() ||
+        boundPlaybackItem_ != tail.predecessor ||
+        directSelectionArmGeneration_.load(std::memory_order_acquire) == tail.generation ||
+        transportSkipArmGeneration_.load(std::memory_order_acquire) == tail.generation ||
+        userPauseIntent_ || seekFence_ || resumePrebufferPending_ || resumeProducerPending_ ||
+        endOfStreamDrainPending_ || streamingProducerDrainPending_ || pendingGraphBind_.converter ||
+        pendingLocalSuccessor_ || coordinator_.Phase() != AudioCoreGatePhase::Active ||
+        coordinator_.SinkState() != WasapiSinkState::Running || !coordinator_.Sink().UsesAsio() ||
+        coordinator_.IsResampling() || !coordinator_.IsSourceMappingExact() ||
+        FAILED(coordinator_.ProducerError()) || FAILED(coordinator_.ReleaseError())) return false;
+    const auto source = coordinator_.Stats();
+    ConverterRegistrationSnapshot current{};
+    std::uint32_t packet{};
+    if (source.capturedFrames != tail.frame || source.droppedFrames || source.source.mappingFailures ||
+        !registry_.Snapshot(converter, current) || !current.discontinuity || current.nextFrame ||
+        current.registration.mediaGeneration != tail.generation ||
+        (current.registration.encodedFormat != kAlac && current.registration.encodedFormat != kQlac) ||
+        !registry_.TailIntact(current, nonce, &packet) || packet <= 1 ||
+        callbackDepth_.load(std::memory_order_acquire) ||
+        streamingEofCandidateConverter_.load(std::memory_order_acquire) != converter) return false;
+    // Only this runtime's matching tail witness changes. No source data,
+    // prefix, ownership or playback state is restored by the Reset itself.
+    tail.token = nonce;
+    tail.resetBridged = true;
+    return true;
+}
+
+void AudioCoreRuntime::OnConverterCursorChanged(void* converter) noexcept {
+    // A successful cursor change can occur without Reset. The decoder
+    // address alone no longer proves that the paused audio is adjacent.
+    if (!converter || pendingDeferredConverter_.load(std::memory_order_acquire) != converter) return;
+    ControlScope lock(*this);
+    if (pendingCaptureOwner_ && pendingCaptureOwner_->converter == converter)
+        CancelPauseCaptureLocked();
+}
+
 void AudioCoreRuntime::OnConverterReset(void* converter, bool forceTimelineRetire) noexcept {
     if (!UiEnabled()) return;
-    registry_.Reset(converter);
+    const bool atEof = converter && streamingEofCandidateConverter_.load(std::memory_order_acquire) == converter;
+    AudioCoreConverterRegistry::TailReset previous{};
+    std::uint64_t nonce{};
+    if (atEof && !forceTimelineRetire && !callbackDepth_.load(std::memory_order_acquire)) {
+        nonce = ++nextTailToken_;
+        previous = registry_.ResetAtEof(converter, nonce);
+    } else {
+        registry_.Reset(converter);
+    }
     ControlScope lock(*this);
     const bool bound = boundConverter_.load(std::memory_order_acquire) == converter;
+    if (nonce && bound && BridgeTailResetLocked(converter, previous, nonce)) {
+        tailReset_ = gaplessTail_.early ? ManualClockStatus::TailEarlyResetBridged :
+                                         ManualClockStatus::TailResetBridged;
+    } else if (!forceTimelineRetire && (gaplessTail_.token || lyricResume_.tailToken)) {
+        ConverterRegistrationSnapshot d{};
+        if (bound || (lyricResume_.awaitingBind && registry_.Snapshot(converter, d) &&
+                      d.registrationId == lyricResume_.registration)) {
+            tailReset_ = userPauseIntent_ ? ManualClockStatus::TailResetDuringPause :
+                atEof ? ManualClockStatus::TailResetAtEof : ManualClockStatus::TailResetAfterEof;
+        }
+    }
+    if (pendingCaptureOwner_ && pendingCaptureOwner_->converter == converter)
+        CancelPauseCaptureLocked();
     if (forceTimelineRetire) {
         // Ordinary local-file seeking has a version-locked Reset fingerprint.
         // Unlike the streaming natural-repeat Reset, its eager-decoded staging
@@ -860,6 +1161,8 @@ void AudioCoreRuntime::OnConverterDisposed(void* converter) noexcept {
     }
     // A prefetched successor can itself be disposed before becoming bound.
     // Cancel it even in that case, before this address can be reused.
+    if (pendingCaptureOwner_ && pendingCaptureOwner_->converter == converter)
+        CancelPauseCaptureLocked();
     if (pendingGraphBind_.converter == converter) {
         pendingGraphBind_ = {};
         ClearPendingCaptureLocked();
@@ -904,7 +1207,14 @@ void AudioCoreRuntime::ClearPendingCaptureLocked() noexcept {
     pendingCaptureAllocationFailed_ = false;
 }
 
-void AudioCoreRuntime::ArmPendingCaptureLocked(const ConverterRegistrationSnapshot& snapshot) noexcept {
+void AudioCoreRuntime::CancelPauseCaptureLocked() noexcept {
+    if (!pendingCaptureOwner_ || !pendingCaptureOwner_->paused) return;
+    ClearPendingCaptureLocked();
+    lyricResume_ = {};
+}
+
+void AudioCoreRuntime::ArmPendingCaptureLocked(const ConverterRegistrationSnapshot& snapshot,
+                                             bool pause) noexcept {
     // Local/pre-SRC PCM already has its own source-side staging reservoir.
     // Only the exact graph-selected compressed decoder is admitted here.
     if (snapshot.registration.encodedFormat == kAppleLinearPcm) return;
@@ -917,6 +1227,8 @@ void AudioCoreRuntime::ArmPendingCaptureLocked(const ConverterRegistrationSnapsh
         capture->converter = snapshot.registration.converter;
         capture->registrationId = snapshot.registrationId;
         capture->format = snapshot.registration.outputFormat;
+        capture->paused = pause;
+        if (pause) capture->reservedBlocks = coordinator_.BufferedBlocks();
         pendingCaptureOwner_ = std::move(capture);
         pendingCapture_.store(pendingCaptureOwner_.get(), std::memory_order_release);
     } catch (...) {
@@ -929,7 +1241,9 @@ bool AudioCoreRuntime::ShouldDeferPcmPull(void* converter, std::uint32_t request
     bool defer{};
     if (UiEnabled() && pendingDeferredConverter_.load(std::memory_order_acquire) == converter) {
         const auto* capture = pendingCapture_.load(std::memory_order_acquire);
+        const auto blocks = 1u + (std::max(1u, requestedFrames) - 1u) / kMaxBlockFrames;
         defer = !capture || capture->failed.load(std::memory_order_acquire) ||
+            capture->reservedBlocks + capture->queue.Size() + blocks > kProductionQueueCapacity ||
             !capture->queue.CanAccept(std::max(1u, requestedFrames));
     }
     callbackDepth_.fetch_sub(1, std::memory_order_acq_rel);
@@ -978,13 +1292,53 @@ bool AudioCoreRuntime::PromotePendingPcmLocked(void* converter) noexcept {
     bool good = !pendingCaptureAllocationFailed_ && capture &&
         registry_.Snapshot(converter, snapshot) && capture->registrationId == snapshot.registrationId &&
         !capture->failed.load(std::memory_order_acquire);
+    std::uint64_t restored{};
+    if (capture && capture->paused) {
+        // BindLyricSourceLocked checked decoder lifetime, track, generation,
+        // seek epoch and reset history. A failed proof forbids replay, even
+        // when the converter address happens to be identical.
+        if (!good || !lyricResume_.source.packet || lyricResume_.awaitingBind ||
+            !LyricDecoderMatchesLocked(snapshot) || capture->format != snapshot.registration.outputFormat) {
+            CancelPauseCaptureLocked();
+            return true;
+        }
+        if (auto* old = capture->unread.get()) {
+            const auto remaining = old->QueuedFrames() - capture->firstOffset;
+            if (remaining > lyricResume_.source.carried ||
+                old->Size() + capture->queue.Size() > kProductionQueueCapacity) {
+                CancelPauseCaptureLocked();
+                return true;
+            }
+            // The first block may have already been partly sent to the DAC.
+            // Restore the rest before any Fill that beat AudioUnitInitialize.
+            // These frames have already passed the tap exactly once.
+            auto skip = capture->firstOffset;
+            while (auto* block = old->Front()) {
+                std::uint64_t first{};
+                bool discontinuity{};
+                const auto count = block->frames - skip;
+                if (block->format != coordinator_.SourceFormat() || skip >= block->frames ||
+                    !registry_.ClaimFrames(converter, count, first, discontinuity) ||
+                    first != restored || !coordinator_.PushP0Interleaved(first,
+                        block->samples.data() + skip * kSupportedChannels, count, discontinuity, false)) {
+                    good = false;
+                    break;
+                }
+                restored += count;
+                skip = 0;
+                old->Pop();
+            }
+            good = good && restored == remaining;
+            if (good) lyricResume_.source.carried -= restored;
+        }
+    }
     while (good) {
         auto* block = capture->queue.Front();
         if (!block) break;
         std::uint64_t firstFrame{};
         bool discontinuity{};
         good = registry_.ClaimFrames(converter, block->frames, firstFrame, discontinuity) &&
-            firstFrame == block->firstFrame &&
+            firstFrame == restored + block->firstFrame &&
             tap_.OnInterleaved(converter, firstFrame, block->samples.data(), block->frames,
                                discontinuity, false);
         if (good) capture->queue.Pop();
@@ -1070,7 +1424,8 @@ void AudioCoreRuntime::OnAudioUnitInitialized(void* unit, void* candidateConvert
     // A formatless, candidate-less init while a bind is live or pending belongs
     // to the current graph: leave the graph identity alone.
     if (!candidateConverter && sampleRate == 0 && channels == 0 &&
-        (graphBound_ || pendingGraphBind_.converter)) {
+        (graphBound_ || pendingGraphBind_.converter ||
+         (pendingCaptureOwner_ && pendingCaptureOwner_->paused))) {
         return;
     }
     const bool graphIdentityChanged =
@@ -1081,7 +1436,8 @@ void AudioCoreRuntime::OnAudioUnitInitialized(void* unit, void* candidateConvert
         pendingDeferredConverter_.load(std::memory_order_acquire) != candidateConverter) {
         // An unknown or different selected graph cancels the previous
         // successor's reservoir, even while the old endpoint still drains.
-        ClearPendingCaptureLocked();
+        if (pendingCaptureOwner_ && pendingCaptureOwner_->paused) CancelPauseCaptureLocked();
+        else ClearPendingCaptureLocked();
     }
     if (graphIdentityChanged && !endOfStreamDrainPending_ &&
         !streamingProducerDrainPending_) {
@@ -1192,11 +1548,19 @@ void AudioCoreRuntime::OnAudioUnitUninitialized(void* unit, std::uint64_t lastOb
         seekRebuild_.lastRegistration = registry_.LatestRegistrationId();
     }
     pendingGraphBind_ = {};
+    if (pendingCaptureOwner_ && pendingCaptureOwner_->paused) lyricResume_ = {};
     ClearPendingCaptureLocked();
     graphPaused_ = false;
     graphControlPending_ = false;
     if (!endOfStreamDrainPending_ && !streamingProducerDrainPending_) {
-        RetireCaptureLocked(false);
+        // A long pause destroys Apple's graph even though the decoder may
+        // continue in the next one. Publish staging BEFORE unbinding it.
+        ConverterRegistrationSnapshot retiring{};
+        if (userPauseIntent_ && !seekFence_ && !DirectSelectionPending() &&
+            lyricResume_.source.packet && coordinator_.EndpointReleased() &&
+            registry_.Snapshot(BoundConverter(), retiring) && LyricDecoderMatchesLocked(retiring))
+            ArmPendingCaptureLocked(retiring, true);
+        RetireCaptureLocked(false, pendingCaptureOwner_ && pendingCaptureOwner_->paused);
     }
     graphUnit_ = nullptr;
     graphOutputUnit_ = nullptr;
@@ -1211,9 +1575,11 @@ void AudioCoreRuntime::OnAudioUnitUninitialized(void* unit, std::uint64_t lastOb
 
 void AudioCoreRuntime::OnNativeClientInitialized(void* client, const wchar_t* endpoint,
                                                   AUDCLNT_SHAREMODE, DWORD,
-                                                  const WAVEFORMATEX*, HRESULT result) noexcept {
+                                                  const WAVEFORMATEX*, HRESULT result,
+                                                  std::uint32_t stereoFloatRate) noexcept {
     if (!UiEnabled() || FAILED(result) || !client) return;
     ControlScope lock(*this);
+    alignment_.Initialize(client, stereoFloatRate);
     ExtendSeekQuietPeriodLocked();
     nativeClient_.store(client, std::memory_order_release);
     nativeInitialized_ = true;
@@ -1222,9 +1588,11 @@ void AudioCoreRuntime::OnNativeClientInitialized(void* client, const wchar_t* en
     Wake();
 }
 
-void AudioCoreRuntime::OnNativeClientStarted(void* client, HRESULT result) noexcept {
+void AudioCoreRuntime::OnNativeClientStarted(void* client, HRESULT result,
+                                             std::optional<std::uint32_t> initialPadding) noexcept {
     if (!UiEnabled() || FAILED(result) || !client) return;
     ControlScope lock(*this);
+    alignment_.Start(client, initialPadding);
     ExtendSeekQuietPeriodLocked();
     nativeClient_.store(client, std::memory_order_release);
     nativeInitialized_ = true;
@@ -1349,9 +1717,54 @@ void* AudioCoreRuntime::OnNativeClientStopped(void* client, HRESULT result) noex
     return nullptr;
 }
 
+void AudioCoreRuntime::StageEarlyTailLocked(std::uint64_t successor) noexcept {
+    // This is a control-plane observation, never a change to the graph's
+    // owner. A missing sample simply leaves the late-Playing path unchanged.
+    if (!observedPlaybackItem_ || streamingTailFrame_ || lyricResume_.tailToken ||
+        !CanAttributePlaybackLocked() || !coordinator_.Sink().UsesAsio()) return;
+    PlaybackProgress p{};
+    if (!ReadPlaybackProgressLocked(latestPlaybackStateRevision_, observedPlaybackItem_, p) ||
+        p.continuity != 1 || !p.submitted || coordinator_.DeliveredSourceFrames() < p.submitted) return;
+    const auto source = coordinator_.Stats();
+    ConverterRegistrationSnapshot decoder{};
+    std::uint32_t packet{};
+    if (source.capturedFrames < p.submitted || !registry_.Snapshot(BoundConverter(), decoder) ||
+        decoder.discontinuity || decoder.registration.mediaGeneration != p.media ||
+        decoder.nextFrame != source.capturedFrames ||
+        (decoder.registration.encodedFormat != kAlac && decoder.registration.encodedFormat != kQlac) ||
+        !registry_.SameRateDecoder(decoder, &packet) || packet <= 1) return;
+    const auto token = ++nextTailToken_;
+    if (!registry_.ArmEarlyTail(decoder, token)) return;
+    earlyTail_ = {token, p.media, decoder.registrationId, p.seekEpoch, source.capturedFrames,
+                  observedPlaybackItem_, successor, p.rate, packet, GetTickCount64()};
+}
+
+bool AudioCoreRuntime::MatchEarlyTailLocked(void* converter, std::uint64_t previousToken,
+                                           std::uint64_t currentToken) const noexcept {
+    const auto& hint = earlyTail_;
+    // Within a single normal timing poll, allow one burst of queued PCM.
+    // The producer already holds the control lock; do not query the device.
+    if (!hint.token || previousToken != hint.token || GetTickCount64() - hint.observed > 250 ||
+        hint.generation != coordinator_.MediaGeneration() || hint.seekEpoch != latestSeekEpoch_ ||
+        hint.predecessor != boundPlaybackItem_ || hint.successor != observedPlaybackItem_ ||
+        !playbackItemConflict_ || graphConverter_ != converter ||
+        directSelectionArmGeneration_.load(std::memory_order_acquire) == hint.generation ||
+        transportSkipArmGeneration_.load(std::memory_order_acquire) == hint.generation ||
+        hint.rate != coordinator_.SourceFormat().sampleRate || streamingTailFrame_ < hint.captured ||
+        streamingTailFrame_ - hint.captured > hint.rate / 2) return false;
+    ConverterRegistrationSnapshot decoder{};
+    std::uint32_t packet{};
+    return registry_.Snapshot(converter, decoder) && decoder.registrationId == hint.registration &&
+        decoder.registration.mediaGeneration == hint.generation && !decoder.discontinuity &&
+        decoder.nextFrame == streamingTailFrame_ &&
+        registry_.TailIntact(decoder, currentToken, &packet) && packet == hint.packet;
+}
+
 bool AudioCoreRuntime::OnStreamingProducerEndOfStream(void* converter) noexcept {
     if (!UiEnabled() || !converter) return false;
     ControlScope lock(*this);
+    const auto token = ++nextTailToken_;
+    const auto previous = registry_.InterruptSeekPrefix(converter, token);
     if (endOfStreamDrainPending_ && endOfStreamDrainConverter_ == converter) {
         streamingProducerDrainPending_ = false;
         streamingProducerDrainConverter_ = nullptr;
@@ -1396,6 +1809,20 @@ bool AudioCoreRuntime::OnStreamingProducerEndOfStream(void* converter) noexcept 
     // accepted by this generation. An actual continuation requires more PCM
     // on the same open queue, output advancement and a distinct queue item.
     streamingTailFrame_ = coordinator_.Stats().capturedFrames;
+    gaplessTail_ = {};
+    if (streamingTailFrame_ && playbackStateAvailable_ && observedPlaybackPlaying_ &&
+        observedPlaybackItem_ && !DirectSelectionPending() &&
+        transportSkipArmGeneration_.load(std::memory_order_acquire) != coordinator_.MediaGeneration()) {
+        if (earlyTail_.token) {
+            if (MatchEarlyTailLocked(converter, previous, token)) {
+                gaplessTail_ = {token, earlyTail_.generation, streamingTailFrame_, earlyTail_.predecessor,
+                                earlyTail_.successor, false, true};
+            }
+        } else {
+            gaplessTail_ = {token, coordinator_.MediaGeneration(), streamingTailFrame_, observedPlaybackItem_};
+        }
+    }
+    earlyTail_ = {};
     streamingEofCandidateConverter_.store(converter, std::memory_order_release);
     Wake();
     return true;
@@ -1406,6 +1833,9 @@ void AudioCoreRuntime::OnNativeClientReset(void* client, HRESULT result) noexcep
     if (nativeHandoffPending_.load(std::memory_order_acquire)) return;
     ControlScope lock(*this);
     if (nativeClient_.load(std::memory_order_acquire) != client) return;
+    lyricResume_ = {};
+    gaplessTail_ = {};
+    registry_.InterruptSeekPrefix(BoundConverter());
     ExtendSeekQuietPeriodLocked();
     Wake();
 }
@@ -1441,7 +1871,8 @@ void AudioCoreRuntime::OnPcmFillResult(std::int32_t result,
     }
 }
 
-void AudioCoreRuntime::RecordPcmReject(AudioCorePcmRejectReason reason) noexcept {
+void AudioCoreRuntime::RecordPcmReject(AudioCorePcmRejectReason reason, void* converter) noexcept {
+    registry_.InterruptSeekPrefix(converter);
     if (!callbacks_.deepDiagnostics) return;
     switch (reason) {
     case AudioCorePcmRejectReason::NoDestinationFormat:
@@ -1492,25 +1923,32 @@ bool AudioCoreRuntime::OnPcmOutput(void* converter, const ApplePcmFormatView& fo
         if (streamingEofCandidateConverter_.compare_exchange_strong(
                 expectedEofConverter, nullptr, std::memory_order_acq_rel,
                 std::memory_order_acquire)) {
-            registry_.Reset(converter);
+            registry_.Reset(converter, true);
         }
 
         ConverterRegistrationSnapshot snapshot{};
-        if (!registry_.Snapshot(converter, snapshot)) {
+        const bool registered = registry_.Snapshot(converter, snapshot);
+        if (registered && (snapshot.registration.encodedFormat == kAlac ||
+                           snapshot.registration.encodedFormat == kQlac))
+            alignment_.Source(snapshot.registrationId, format, list, producedPackets);
+        if (!registered) {
             RecordPcmReject(AudioCorePcmRejectReason::RegistryMissing);
         } else if (!snapshot.bound ||
                    boundConverter_.load(std::memory_order_acquire) != converter ||
                    snapshot.registration.mediaGeneration !=
                        boundMediaGeneration_.load(std::memory_order_acquire)) {
             accepted = StagePendingPcm(snapshot, format, list, producedPackets);
-            if (!accepted) RecordPcmReject(AudioCorePcmRejectReason::RegistryUnbound);
+            if (!accepted) {
+                unstagedRegistration_.store(snapshot.registrationId, std::memory_order_release);
+                RecordPcmReject(AudioCorePcmRejectReason::RegistryUnbound, converter);
+            }
         } else {
             const bool rateMatches =
                 snapshot.registration.outputFormat.sampleRate == format.sampleRate;
             const bool channelMatches =
                 snapshot.registration.outputFormat.channels == format.channelsPerFrame;
-            if (!rateMatches) RecordPcmReject(AudioCorePcmRejectReason::RateMismatch);
-            if (!channelMatches) RecordPcmReject(AudioCorePcmRejectReason::ChannelMismatch);
+            if (!rateMatches) RecordPcmReject(AudioCorePcmRejectReason::RateMismatch, converter);
+            if (!channelMatches) RecordPcmReject(AudioCorePcmRejectReason::ChannelMismatch, converter);
             if (!rateMatches || !channelMatches) {
                 callbackDepth_.fetch_sub(1, std::memory_order_acq_rel);
                 return false;
@@ -1536,13 +1974,13 @@ bool AudioCoreRuntime::OnPcmOutput(void* converter, const ApplePcmFormatView& fo
                         }
                         Wake();
                     } else {
-                        RecordPcmReject(AudioCorePcmRejectReason::Tap);
+                        RecordPcmReject(AudioCorePcmRejectReason::Tap, converter);
                     }
                 } else {
-                    RecordPcmReject(AudioCorePcmRejectReason::ClaimFrames);
+                    RecordPcmReject(AudioCorePcmRejectReason::ClaimFrames, converter);
                 }
             } else {
-                RecordPcmReject(AudioCorePcmRejectReason::Parse);
+                RecordPcmReject(AudioCorePcmRejectReason::Parse, converter);
             }
         }
     }
@@ -1701,11 +2139,19 @@ DWORD AudioCoreRuntime::WorkerMain() noexcept {
                         continue;
                     }
                     if (released == S_OK) {
+                        EndAlignmentLocked();
+                        seekOrigin_ = {};
+                        if (reset || !userPauseIntent_) {
+                            lyricResume_ = {};
+                            gaplessTail_ = {};
+                        }
+                        lateDepth_ = {};
                         // The media queue survives pause; the endpoint's counters
                         // restart at zero. Take the delivery cursor only after the
                         // consumer has stopped, not two snapshots of a live queue.
                         endpointSourceBase_ = coordinator_.DeliveredSourceFrames();
                         resumePrebufferPending_ = !userPauseIntent_;
+                        UpdateHandoffWindowLocked();
                         if (reset && !userPauseIntent_) endpointRetry_.due = now + 150;
                         Emit(AudioCoreRuntimeEvent::EndpointReleased, S_OK);
                     }
@@ -1713,6 +2159,7 @@ DWORD AudioCoreRuntime::WorkerMain() noexcept {
             }
             if (resumePrebufferPending_) TryResumePausedSinkLocked(false, true);
             TryActivateLocked();
+            if (handoffPollUntil_ && GetTickCount64() < handoffPollUntil_) waitMs = 10;
             // Keep the full quiet window. If it ends before our next ordinary
             // poll, wake for it. No timer while dragging and no spin after
             // expiry when the graph still lacks data or playback is paused.
@@ -1751,7 +2198,14 @@ void AudioCoreRuntime::WakeIfEventsPending() const noexcept {
     if (pending) Wake();
 }
 
-void AudioCoreRuntime::AdvanceEventEpochLocked() noexcept {
+void AudioCoreRuntime::AdvanceEventEpochLocked(bool binding) noexcept {
+    if (!binding && pendingAlignment_.epoch) EndAlignmentLocked();
+    seekOrigin_ = {};
+    gaplessTail_ = {};
+    earlyTail_ = {};
+    if (!binding) skippedOutput_ = {};
+    if (!binding || !lyricResume_.awaitingBind) lyricResume_ = {};
+    lateDepth_ = {};
     outputVisualizer.Break();
     ++eventEpoch_;
     {
@@ -1771,8 +2225,193 @@ bool AudioCoreRuntime::CanAttributePlaybackLocked() const noexcept {
 }
 
 bool AudioCoreRuntime::ReadPlaybackProgress(std::uint64_t revision, std::uint64_t item,
-                                            PlaybackProgress& result) const noexcept {
+                                            PlaybackProgress& result) noexcept {
     ControlScope lock(*this);
+    if (!ReadPlaybackProgressLocked(revision, item, result)) return false;
+    if (pendingAlignment_.epoch) AlignSeekLocked(item, result);
+    return true;
+}
+
+void AudioCoreRuntime::AlignSeekLocked(std::uint64_t item, PlaybackProgress& p) noexcept {
+    const auto a = pendingAlignment_;
+    if (a.epoch != p.seekEpoch || a.item != item || a.generation != p.media ||
+        !coordinator_.Sink().UsesAsio() || !CanAttributePlaybackLocked() ||
+        endpointSourceBase_ || streamingTailFrame_ || streamingProducerDrainPending_ ||
+        endOfStreamDrainPending_ || p.continuity != 1 || p.submitted > p.rate * 3u / 4u ||
+        coordinator_.DeliveredSourceFrames() < p.submitted ||
+        (a.prefix && (!seekOrigin_.frames || seekOrigin_.initial)) ||
+        (!a.prefix && seekOrigin_.frames)) return EndAlignmentLocked();
+
+    ConverterRegistrationSnapshot d{};
+    std::uint32_t packet{};
+    if (!registry_.Snapshot(BoundConverter(), d) || !d.bound || d.registrationId <= a.baseline ||
+        d.registration.mediaGeneration != p.media || d.registration.outputFormat.sampleRate != p.rate ||
+        d.discontinuity || (a.prefix && d.registrationId != seekOrigin_.registration) ||
+        !registry_.SeekPrefixIntact(d, a.prefix ? p.media - 1 : p.media, &packet) ||
+        packet < 1024 || packet > 8192 || (packet & (packet - 1))) return EndAlignmentLocked();
+
+    // While waiting, keep lc1 unmodified, but never announce a provisional
+    // sq1 that would lock the broker to a different origin for this run.
+    std::uint32_t trim{};
+    const auto status = d.nextFrame != coordinator_.Stats().capturedFrames ||
+        (a.prefix && !p.seekPrefixFrames) ? SeekAlignment::Result::Waiting :
+        alignment_.Measure(a.epoch, d.registrationId, p.rate,
+                           nativeClient_.load(std::memory_order_acquire), trim);
+    if (status == SeekAlignment::Result::Waiting) {
+        p.seekPrefixFrames = p.seekPrefillFrames = p.seekPacketFrames = 0;
+        return;
+    }
+    if (status == SeekAlignment::Result::Measured) {
+        seekOrigin_ = {a.epoch, p.media, d.registrationId, item, p.seekPrefixFrames,
+                       p.rate, false, 0, trim};
+        p.seekPacketFrames = packet;
+        p.seekPrefillFrames = 0;
+        p.seekTrim = trim;
+    }
+    EndAlignmentLocked();
+}
+
+void AudioCoreRuntime::RememberLyricPauseLocked(std::uint64_t item) noexcept {
+    if (streamingTailFrame_ && !gaplessTail_.token) tailStatus_ = ManualClockStatus::TailMissing;
+    if (!lyricResume_.source.packet && !seekOrigin_.frames && !seekOrigin_.trim &&
+        !gaplessTail_.token && !pendingAlignment_.epoch) return;
+    PlaybackProgress p{};
+    if (!item || !ReadPlaybackProgressLocked(latestPlaybackStateRevision_, item, p, ProgressRead::PauseCandidate)) {
+        if (gaplessTail_.token || lyricResume_.tailToken) tailStatus_ = ManualClockStatus::TailNoOutput;
+        lyricResume_ = {};
+        gaplessTail_ = {};
+        return;
+    }
+    // The final envelope can arrive after the last IPC poll but before
+    // pause. Apply the same proof (including withholding a provisional
+    // prefix while waiting) before the pause retires the measurement.
+    if (pendingAlignment_.epoch) AlignSeekLocked(item, p);
+    if (p.lyric.packet || p.gapless.carried) return; // Never re-add this generation.
+    lyricResume_ = {};
+    if (gaplessTail_.token) {
+        // A pause after a natural same-rate handoff can follow other short
+        // pauses. The endpoint may have stopped reporting the old boundary,
+        // but its media cursor and decoder must still prove the exact split.
+        const auto& tail = gaplessTail_;
+        const auto captured = coordinator_.Stats().capturedFrames;
+        ConverterRegistrationSnapshot decoder{};
+        std::uint32_t packet{};
+        // ClaimFrames advances nextFrame *before* the block is copied into
+        // the queue. Never require two live snapshots to be simultaneous.
+        // This is only a candidate. RetireLyricSourceLocked still requires
+        // exact equality after all callbacks have stopped, before any carry.
+        if (tail.successor != item || tail.generation != p.media || tail.frame != streamingTailFrame_ ||
+            p.continuity != 1 || p.submitted <= tail.frame || captured < p.submitted ||
+            !coordinator_.Sink().UsesAsio() || coordinator_.DeliveredSourceFrames() < p.submitted) {
+            tailStatus_ = ManualClockStatus::TailNotCrossed;
+        } else if (!registry_.Snapshot(BoundConverter(), decoder) || decoder.discontinuity ||
+                   decoder.registration.mediaGeneration != p.media ||
+                   (decoder.registration.encodedFormat != kAlac && decoder.registration.encodedFormat != kQlac) ||
+                   decoder.nextFrame < captured - tail.frame) {
+            tailStatus_ = ManualClockStatus::TailDecoder;
+        } else if (!registry_.TailIntact(decoder, tail.token, &packet) || packet <= 1) {
+            tailStatus_ = ManualClockStatus::TailInterrupted;
+        } else {
+            lyricResume_ = {{0, 0, 0, packet}, item, boundPlaybackItem_, decoder.registrationId,
+                            p.media, p.media, p.seekEpoch, p.rate, false, tail.token, tail.frame};
+            tailStatus_ = ManualClockStatus::TailPending;
+            return;
+        }
+        gaplessTail_ = {};
+        return;
+    }
+    if (p.seekPacketFrames <= 1 || (!p.seekPrefixFrames && !p.seekPrefillFrames && !p.seekTrim)) return;
+    // A confirmed seek starts with the fenced queue of the preceding
+    // generation. Its prefix travels separately, never as carried audio.
+    const auto first = p.seekPrefixFrames ? p.media - 1 : p.media;
+    lyricResume_ = {{p.seekPrefixFrames, p.seekPrefillFrames, 0, p.seekPacketFrames, p.seekTrim},
+                    item, boundPlaybackItem_, seekOrigin_.registration, first,
+                    p.media, p.seekEpoch, p.rate};
+}
+
+bool AudioCoreRuntime::LyricDecoderMatchesLocked(const ConverterRegistrationSnapshot& d) const noexcept {
+    const auto& r = lyricResume_;
+    std::uint32_t packet{};
+    return r.source.packet > 1 && d.bound && d.registrationId == r.registration &&
+        d.registration.mediaGeneration == r.generation &&
+        d.registration.outputFormat.sampleRate == r.rate &&
+        (r.tailToken ? registry_.TailIntact(d, r.tailToken, &packet)
+                     : registry_.SeekPrefixIntact(d, r.firstGeneration, &packet)) &&
+        packet == r.source.packet;
+}
+
+void AudioCoreRuntime::RetireLyricSourceLocked(const ConverterRegistrationSnapshot& decoder) noexcept {
+    // The endpoint is drained, the producer unbound and its callbacks idle.
+    // A source block may have been partly consumed, so neither the device
+    // count nor the whole-block queue size gives the next decoded frame.
+    auto& r = lyricResume_;
+    const auto source = coordinator_.Stats();
+    const auto delivered = coordinator_.DeliveredSourceFrames();
+    const auto offset = r.generation == r.firstGeneration ? r.usedTail : 0;
+    if (!userPauseIntent_ || !playbackStateAvailable_ || observedPlaybackPlaying_ ||
+        observedPlaybackItem_ != r.item || pausedPlaybackItem_ != r.item ||
+        pausedPlaybackGeneration_ != r.generation || latestSeekEpoch_ != r.seekEpoch ||
+        !coordinator_.EndpointReleased() || coordinator_.Phase() != AudioCoreGatePhase::Active ||
+        delivered <= offset || delivered != endpointSourceBase_ || delivered > source.capturedFrames ||
+        source.capturedFrames - offset != decoder.nextFrame || decoder.discontinuity ||
+        source.droppedFrames || source.source.mappingFailures ||
+        FAILED(coordinator_.ProducerError()) || FAILED(coordinator_.ReleaseError()) ||
+        !LyricDecoderMatchesLocked(decoder) ||
+        source.capturedFrames - offset > UINT64_MAX - r.source.carried) {
+        if (r.tailToken) tailStatus_ = ManualClockStatus::TailRetireFailed;
+        r = {};
+        return;
+    }
+    if (r.tailToken) tailStatus_ = ManualClockStatus::TailRetired;
+    r.source.carried += source.capturedFrames - offset;
+    r.awaitingBind = true;
+}
+
+void AudioCoreRuntime::BindLyricSourceLocked(std::uint64_t generation) noexcept {
+    auto& r = lyricResume_;
+    using Status = ManualClockStatus;
+    ConverterRegistrationSnapshot current{};
+    if (!r.awaitingBind || generation != r.generation + 1 || playbackItemConflict_ ||
+        boundPlaybackItem_ != r.item || !playbackStateAvailable_ || observedPlaybackItem_ != r.item ||
+        latestSeekEpoch_ != r.seekEpoch || seekFence_ || !registry_.Snapshot(BoundConverter(), current)) {
+        if (!r.awaitingBind) tailStatus_ = Status::RebindNotRetired;
+        else if (generation != r.generation + 1) tailStatus_ = Status::RebindGeneration;
+        else if (playbackItemConflict_) tailStatus_ = Status::RebindConflict;
+        else if (boundPlaybackItem_ != r.item || !playbackStateAvailable_ || observedPlaybackItem_ != r.item)
+            tailStatus_ = Status::RebindItem;
+        else if (latestSeekEpoch_ != r.seekEpoch || seekFence_) tailStatus_ = Status::RebindSeek;
+        else tailStatus_ = Status::RebindSnapshot;
+        r = {};
+        return;
+    }
+    r.awaitingBind = false;
+    r.boundItem = boundPlaybackItem_;
+    r.generation = generation;
+    if (!LyricDecoderMatchesLocked(current)) {
+        const auto evidence = registry_.InspectRebind(current);
+        std::uint32_t packet{};
+        if (!current.bound || current.registrationId != r.registration) tailStatus_ = Status::RebindRegistration;
+        else if (current.registration.mediaGeneration != generation) tailStatus_ = Status::RebindGeneration;
+        else if (r.source.packet <= 1 || current.registration.outputFormat.sampleRate != r.rate ||
+                 !registry_.SameRateDecoder(current, &packet) || packet != r.source.packet)
+            tailStatus_ = Status::RebindFormat;
+        else if (r.tailToken && !evidence.known) tailStatus_ = Status::RebindUnknownDecoder;
+        else if (unstagedRegistration_.load(std::memory_order_acquire) == r.registration)
+            tailStatus_ = Status::RebindUnstaged;
+        else if (r.tailToken && !evidence.tailToken) tailStatus_ = Status::RebindTokenCleared;
+        else if (r.tailToken && evidence.tailToken != r.tailToken) tailStatus_ = Status::RebindTokenChanged;
+        else if (!r.tailToken && (!r.firstGeneration || evidence.firstGeneration != r.firstGeneration))
+            tailStatus_ = Status::RebindFirstGeneration;
+        else if (!r.tailToken && evidence.interrupted) tailStatus_ = Status::RebindInterrupted;
+        else tailStatus_ = Status::TailRebindFailed;
+        r = {};
+        return;
+    }
+    if (r.tailToken) tailStatus_ = Status::TailRebound;
+}
+
+bool AudioCoreRuntime::ReadPlaybackProgressLocked(std::uint64_t revision, std::uint64_t item,
+                                                  PlaybackProgress& result, ProgressRead read) const noexcept {
     result = {};
     if (revision != latestPlaybackStateRevision_ || item != observedPlaybackItem_ ||
         !RunningOutputLocked() || coordinator_.IsResampling() ||
@@ -1802,12 +2441,82 @@ bool AudioCoreRuntime::ReadPlaybackProgress(std::uint64_t revision, std::uint64_
     result.continuity = sink.clientStarts + sink.controlledSilenceFrames +
                         sink.sourceWaits + sink.underruns;
     result.submitted = endpointSourceBase_ + (sink.submittedFrames - padding);
-    result.qpc = tick.QuadPart;
+    // ASIO advances on the driver callback. A concurrent update may have
+    // no coherent timestamp. Skip that poll instead of dating an older
+    // buffer with IPC time. The private pause probe only checks ownership.
+    if (coordinator_.Sink().UsesAsio() && read == ProgressRead::Live) {
+        // During a wait the last QPC belongs to the previous run. Do not
+        // publish that old timestamp with a new continuity counter.
+        if (sink.sourceWaits && coordinator_.Sink().WaitingForSource()) return false;
+        if (!sink.submittedQpc || sink.submittedQpc > static_cast<std::uint64_t>(tick.QuadPart))
+            return false;
+        result.qpc = static_cast<std::int64_t>(sink.submittedQpc);
+    } else {
+        result.qpc = tick.QuadPart;
+    }
     result.rate = rate;
     result.latency = sink.outputLatencyFrames;
     if (streamingTailFrame_ > endpointSourceBase_ && source.capturedFrames > streamingTailFrame_ &&
         result.submitted >= streamingTailFrame_) {
         result.boundary = streamingTailFrame_;
+    }
+    // A prefix never advances submitted or the gapless boundary. Prove the
+    // second queue independently against the actual endpoint delivery cursor.
+    // ClaimFrames can race the pause callback while the queue copy is in
+    // flight. Only the private pause candidate may survive this discrepancy.
+    // RetireLyricSourceLocked requires equality again with callbacks idle.
+    const auto matchesCapture = [&](std::uint64_t next) {
+        return next == source.capturedFrames ||
+            (read == ProgressRead::PauseCandidate && next > source.capturedFrames);
+    };
+    const auto& origin = seekOrigin_;
+    if ((origin.frames || origin.trim) && origin.epoch == result.seekEpoch && origin.item == item &&
+        origin.generation == result.media && origin.rate == rate &&
+        coordinator_.Sink().UsesAsio() && !endpointSourceBase_ && !streamingTailFrame_ &&
+        result.continuity == 1 && CanAttributePlaybackLocked() &&
+        coordinator_.DeliveredSourceFrames() >= result.submitted) {
+        ConverterRegistrationSnapshot current{};
+        if (registry_.Snapshot(BoundConverter(), current) &&
+            current.registrationId == origin.registration &&
+            current.registration.mediaGeneration == result.media &&
+            !current.discontinuity && matchesCapture(current.nextFrame) &&
+            registry_.SeekPrefixIntact(current, origin.initial || !origin.frames ? result.media : result.media - 1,
+                                       &result.seekPacketFrames)) {
+            result.seekTrim = origin.trim;
+            result.seekPrefillFrames = origin.initial ? origin.frames : origin.priorPrefill;
+            if (!origin.initial) result.seekPrefixFrames = origin.frames;
+        }
+    }
+    // A resumed clock is additive only within its verified decoder. Never
+    // reinterpret an EOF, media boundary or new decoder as progress on
+    // the previous song. lc1 still starts a fresh run after any wait.
+    const auto& r = lyricResume_;
+    // Re-attest the original seek only after an entirely zero-read wait.
+    // Unlike a wall-clock boundary, the decoder's measured trim and the
+    // previous generation's frame count are unaffected by silent periods.
+    const auto delivered = coordinator_.DeliveredSourceFrames();
+    const bool recoveredSeek = !r.tailToken && r.source.trim && r.seekEpoch &&
+        sink.asioWaitRecovered && sink.clientStarts == 1 && sink.sourceWaits && !sink.underruns &&
+        sink.endpointPeriodFrames && sink.controlledSilenceFrames &&
+        sink.controlledSilenceFrames % sink.endpointPeriodFrames == 0 &&
+        delivered == result.submitted && SUCCEEDED(coordinator_.ProducerError()) &&
+        SUCCEEDED(coordinator_.ReleaseError());
+    if (r.source.packet && !r.awaitingBind && r.item == item && r.boundItem == boundPlaybackItem_ &&
+        r.generation == result.media && r.seekEpoch == result.seekEpoch && r.rate == rate &&
+        (r.boundItem != r.item ? playbackItemConflict_ : CanAttributePlaybackLocked()) &&
+        coordinator_.Sink().UsesAsio() && (result.continuity == 1 || recoveredSeek) &&
+        !streamingTailFrame_ && !streamingProducerDrainPending_ && !endOfStreamDrainPending_ &&
+        delivered >= result.submitted) {
+        ConverterRegistrationSnapshot current{};
+        if (registry_.Snapshot(BoundConverter(), current) && !current.discontinuity &&
+            matchesCapture(current.nextFrame) && LyricDecoderMatchesLocked(current)) {
+            if (r.tailToken) {
+                if (r.generation > r.firstGeneration && r.source.carried && r.usedTail)
+                    result.gapless = {r.firstGeneration, r.usedTail, r.source.carried};
+            } else {
+                result.lyric = r.source;
+            }
+        }
     }
     return true;
 }
@@ -1911,6 +2620,8 @@ void AudioCoreRuntime::Emit(AudioCoreRuntimeEvent event, HRESULT result) noexcep
     snapshot.sourceFormat = coordinator_.SourceFormat();
     snapshot.asio = IsAsioDriver(asioDriver_);
     if (event == AudioCoreRuntimeEvent::Active) {
+        snapshot.initialStatus = startupStatus_;
+        snapshot.initialFrames = initialDepth_.frames;
         if (CanAttributePlaybackLocked()) {
             snapshot.playbackItem = observedPlaybackItem_;
             snapshot.playbackRevision = latestPlaybackStateRevision_;
@@ -1928,7 +2639,9 @@ void AudioCoreRuntime::Emit(AudioCoreRuntimeEvent event, HRESULT result) noexcep
     snapshot.reducingBitDepth = coordinator_.IsReducingBitDepth();
     snapshot.sourceMappingExact = coordinator_.IsSourceMappingExact();
     snapshot.converting = coordinator_.IsConverting();
-    if (event == AudioCoreRuntimeEvent::Telemetry) {
+    if (event == AudioCoreRuntimeEvent::EndpointReleased) {
+        snapshot.stats.sink = coordinator_.Sink().Stats();
+    } else if (event == AudioCoreRuntimeEvent::Telemetry) {
         snapshot.stats = Stats();
     } else if (event == AudioCoreRuntimeEvent::Faulted) {
         snapshot.stats.sink = coordinator_.Sink().Stats();
@@ -2083,6 +2796,7 @@ void AudioCoreRuntime::TryBindGraphLocked() noexcept {
         !IsSupportedSourceDepth(static_cast<std::uint16_t>(
             snapshot.registration.sourceBitDepth)) ||
         (graphSourceBits_ != 0 && graphSourceBits_ != snapshot.registration.sourceBitDepth)) {
+        CancelPauseCaptureLocked();
         return;
     }
 
@@ -2093,11 +2807,14 @@ void AudioCoreRuntime::TryBindGraphLocked() noexcept {
     if (pendingCaptureOwner_ && callbacks_.tryAcquireProducer && !pendingProducerLeaseHeld_) {
         // A native Fill/Dispose may already own the producer. The worker takes
         // a nonblocking lease before publishing the new queue and moving PCM.
+        if (pendingCaptureOwner_->paused)
+            pendingGraphBind_ = {graphUnit_, graphConverter_, snapshot.registration.observationId,
+                                 snapshot.registrationId};
         Wake();
         return;
     }
 
-    AdvanceEventEpochLocked();
+    AdvanceEventEpochLocked(true);
     if (graphBound_) RetireCaptureLocked(true);
     if (!UiEnabled() || FAILED(coordinator_.ReleaseError())) return;
     pendingGraphBind_ = {};
@@ -2187,6 +2904,7 @@ void AudioCoreRuntime::TryBindGraphLocked() noexcept {
     graphBound_ = true;
     boundPlaybackItem_ = playbackStateAvailable_ ? observedPlaybackItem_ : 0;
     playbackItemConflict_ = boundPlaybackItem_ && boundPlaybackItem_ == retiredPlaybackItem_;
+    if (lyricResume_.source.packet) BindLyricSourceLocked(generation);
     activeItemReported_ = false;
     if (!PromotePendingPcmLocked(graphConverter_)) {
         const HRESULT error = E_OUTOFMEMORY;
@@ -2211,9 +2929,34 @@ void AudioCoreRuntime::TryBindGraphLocked() noexcept {
 void AudioCoreRuntime::ExtendSeekQuietPeriodLocked() noexcept {
     if (!seekFence_ || seekFenceReleaseTick_ == 0) return;
     seekFenceReleaseTick_ = GetTickCount64() + 500;
+    UpdateHandoffWindowLocked();
+}
+
+void AudioCoreRuntime::UpdateHandoffWindowLocked() const noexcept {
+    handoff::SetWindow(!UiEnabled() || userPauseIntent_ ? handoff::Window::Released :
+        seekFence_ && !seekFenceReleaseTick_ ? handoff::Window::Seeking : handoff::Window::Switching);
+}
+
+bool AudioCoreRuntime::HandoffReadyLocked() noexcept {
+    // An already-running probe may still be releasing COM objects. Cancel
+    // it before touching the native scheduler or spending a driver retry.
+    // Never block this thread. A stuck helper falls back to normal bounded
+    // device contention handling through PlaybackSink::Open.
+    if (handoff::SetWindow(handoff::Window::Switching)) {
+        handoffPollUntil_ = 0;
+        return true;
+    }
+    const auto now = GetTickCount64();
+    if (!handoffPollUntil_) handoffPollUntil_ = now + 500;
+    return now >= handoffPollUntil_;
 }
 
 bool AudioCoreRuntime::RetryEndpointLocked(HRESULT hr) noexcept {
+    EndAlignmentLocked();
+    seekOrigin_ = {};
+    lyricResume_ = {};
+    gaplessTail_ = {};
+    lateDepth_ = {};
     if (!UiEnabled() || userPauseIntent_ || !endpointRetry_.Schedule(hr, GetTickCount64()))
         return false;
     Emit(AudioCoreRuntimeEvent::EndpointWaiting, hr);
@@ -2272,6 +3015,7 @@ void AudioCoreRuntime::TryResumePausedSinkLocked(bool requireFreshProducer, bool
         resumePrebufferPending_ = true;
         return;
     }
+    if (!HandoffReadyLocked()) return;
     resumePrebufferPending_ = false;
     resumeProducerPending_ = false;
     const HRESULT resume = coordinator_.ResumeEndpoint();
@@ -2292,6 +3036,155 @@ void AudioCoreRuntime::TryResumePausedSinkLocked(bool requireFreshProducer, bool
     }
 }
 
+void AudioCoreRuntime::StageManualDepthLocked() noexcept {
+    const auto old = skippedOutput_;
+    skippedOutput_ = {};
+    const auto generation = coordinator_.MediaGeneration();
+    if (lateDepth_.sample.frames || !old.epoch || !old.item ||
+        old.epoch != transportSkipArmEpoch_.load(std::memory_order_acquire) ||
+        retiredOutputGeneration_ != transportSkipArmGeneration_.load(std::memory_order_acquire) ||
+        !retiredOutputGeneration_ || generation != retiredOutputGeneration_ + 1 ||
+        !playbackStateAvailable_ || !observedPlaybackPlaying_ || old.item != observedPlaybackItem_ ||
+        boundPlaybackItem_ != old.item || coordinator_.SourceFormat().sampleRate != old.rate ||
+        !graphUnit_ || graphConverter_ != BoundConverter() || seekFence_ || userPauseIntent_ ||
+        !coordinator_.Sink().UsesAsio() || coordinator_.IsResampling() ||
+        !coordinator_.IsSourceMappingExact() || endpointRetry_.attempts ||
+        endpointSourceBase_ || streamingTailFrame_ || coordinator_.DeliveredSourceFrames()) return;
+    const auto source = coordinator_.Stats();
+    ConverterRegistrationSnapshot current{};
+    std::uint32_t packet{};
+    if (!source.capturedFrames || source.droppedFrames || source.source.mappingFailures ||
+        source.capturedFrames != coordinator_.PendingSourceFrames() ||
+        source.capturedFrames != coordinator_.BufferedFrames() ||
+        !registry_.Snapshot(BoundConverter(), current) || current.discontinuity ||
+        (current.registration.encodedFormat != kAlac && current.registration.encodedFormat != kQlac) ||
+        current.registration.mediaGeneration != generation || current.nextFrame != source.capturedFrames ||
+        !registry_.SeekPrefixIntact(current, generation, &packet) || packet <= 1) return;
+    // Stage independently of the ordinary first-open eligibility. A
+    // missing acknowledgement or consumed frame invalidates only this hint.
+    lateDepth_ = {{old.item, generation, source.capturedFrames, old.rate, packet},
+                  current.registrationId, graphUnit_, GetTickCount64(), old.epoch};
+}
+
+void AudioCoreRuntime::ResolveLateDepthLocked(bool playing, std::uint64_t item,
+                                             ManualClockStatus* diagnostic) noexcept {
+    const auto pending = lateDepth_;
+    lateDepth_ = {};
+    const auto note = [&](ManualClockStatus status) {
+        if (pending.manualEpoch && diagnostic) *diagnostic = status;
+    };
+    if (!pending.manualEpoch) startupStatus_ = InitialDepthStatus::Invalidated;
+    else if (!pending.confirmed) {
+        note(ManualClockStatus::NotConfirmed);
+        return;
+    }
+    // Only the very next observation may resolve an old-item binding.
+    // A time limit alone is insufficient: the consumer must still be at
+    // frame zero and the complete measured queue must remain intact.
+    const auto& d = pending.sample;
+    note(ManualClockStatus::Changed);
+    if (!playing || !item || item == d.item || observedPlaybackItem_ != d.item ||
+        boundPlaybackItem_ != d.item || (!pending.manualEpoch && !playbackItemConflict_) ||
+        !RunningOutputLocked() ||
+        GetTickCount64() - pending.opened > 250 || pending.unit != graphUnit_ ||
+        d.generation != coordinator_.MediaGeneration() || d.generation != nextMediaGeneration_ ||
+        d.rate != coordinator_.SourceFormat().sampleRate || endpointSourceBase_ ||
+        streamingTailFrame_ || resumePrebufferPending_ || resumeProducerPending_) return;
+    note(ManualClockStatus::Consumed);
+    if (coordinator_.DeliveredSourceFrames()) return;
+    const auto sink = coordinator_.Sink().Stats();
+    const auto source = coordinator_.Stats();
+    ConverterRegistrationSnapshot decoder{};
+    std::uint32_t packet{};
+    if (sink.clientStarts != 1 || sink.submittedFrames || sink.controlledSilenceFrames ||
+        sink.sourceWaits || sink.underruns || FAILED(sink.lastError) ||
+        source.droppedFrames || source.source.mappingFailures ||
+        source.capturedFrames != d.frames || coordinator_.PendingSourceFrames() != d.frames ||
+        coordinator_.BufferedFrames() != d.frames) return;
+    note(ManualClockStatus::Decoder);
+    if (!registry_.Snapshot(BoundConverter(), decoder) || decoder.registrationId != pending.registration ||
+        decoder.registration.mediaGeneration != d.generation || decoder.discontinuity ||
+        decoder.nextFrame != d.frames || !registry_.SeekPrefixIntact(decoder, d.generation, &packet) ||
+        packet != d.packet || coordinator_.DeliveredSourceFrames()) return;
+    if (!pending.manualEpoch) {
+        initialDepth_ = d;
+        initialDepth_.item = item;
+        startupStatus_ = InitialDepthStatus::LateItemDepth;
+        startupSeek_ = {};
+    }
+    note(ManualClockStatus::Accepted);
+    lyricResume_ = {{0, d.frames, 0, packet}, item, d.item, pending.registration,
+                    d.generation, d.generation, latestSeekEpoch_, d.rate};
+    // Never rename the current output, repair its conflict or set seekOrigin_.
+}
+
+void AudioCoreRuntime::MeasureInitialPrefillLocked() noexcept {
+    const auto generation = coordinator_.MediaGeneration();
+    const auto rate = coordinator_.SourceFormat().sampleRate;
+    const bool lateItem = retiredSourceRate_ && retiredSourceRate_ != rate &&
+        retiredOutputGeneration_ && generation == retiredOutputGeneration_ + 1 &&
+        retiredPlaybackItem_ && boundPlaybackItem_ == retiredPlaybackItem_ && playbackItemConflict_ &&
+        observedPlaybackItem_ == retiredPlaybackItem_ && playbackStateAvailable_ && observedPlaybackPlaying_ &&
+        graphUnit_ && graphConverter_ == BoundConverter() && !seekFence_ && !userPauseIntent_ &&
+        (!startupSeek_.active || startupSeek_.item == retiredPlaybackItem_);
+    retiredSourceRate_ = 0;
+    if (lateItem) initialDepth_ = {};
+    else if (startupStatus_ != InitialDepthStatus::Ready) return;
+    startupStatus_ = InitialDepthStatus::Unsupported;
+    if (!coordinator_.Sink().UsesAsio() || coordinator_.IsResampling() ||
+        !coordinator_.IsSourceMappingExact()) return;
+    startupStatus_ = InitialDepthStatus::Reopened;
+    if (endpointRetry_.attempts || endpointSourceBase_ || streamingTailFrame_ ||
+        coordinator_.DeliveredSourceFrames()) return;
+
+    startupStatus_ = InitialDepthStatus::Decoder;
+    ConverterRegistrationSnapshot current{};
+    if (!registry_.Snapshot(BoundConverter(), current) || !current.bound ||
+        (current.registration.encodedFormat != kAlac && current.registration.encodedFormat != kQlac) ||
+        current.registration.mediaGeneration != generation) return;
+    if (!lateItem && startupSeek_.active && startupSeek_.item) {
+        startupStatus_ = InitialDepthStatus::Conflict;
+        if (playbackItemConflict_ || !boundPlaybackItem_ || boundPlaybackItem_ != startupItem_ ||
+            boundPlaybackItem_ == startupSeek_.item) return;
+        startupStatus_ = InitialDepthStatus::PreviousDecoder;
+        if (current.registrationId <= startupSeek_.registration) return;
+        startupSeek_ = {};
+    }
+
+    // Open has succeeded, but Start has not handed the source to the sink.
+    // If the producer is mid-push, skip this sample rather than waiting.
+    startupStatus_ = InitialDepthStatus::Queue;
+    const auto source = coordinator_.Stats();
+    if (!source.capturedFrames || source.droppedFrames || source.source.mappingFailures ||
+        source.capturedFrames != coordinator_.PendingSourceFrames() ||
+        source.capturedFrames != coordinator_.BufferedFrames()) return;
+    std::uint32_t packet{};
+    // A depth describes how many frames are waiting right now. It can
+    // survive a decoder rebind, but a media position must not.
+    startupStatus_ = InitialDepthStatus::Decoder;
+    if (!registry_.SameRateDecoder(current, &packet)) return;
+    if (lateItem) {
+        startupStatus_ = InitialDepthStatus::PreviousDecoder;
+        if ((startupSeek_.active && current.registrationId <= startupSeek_.registration) ||
+            current.discontinuity || current.nextFrame != source.capturedFrames ||
+            !registry_.SeekPrefixIntact(current, generation)) return;
+        startupStatus_ = InitialDepthStatus::MissingPacket;
+        if (packet <= 1) return;
+        lateDepth_ = {{retiredPlaybackItem_, generation, source.capturedFrames, rate, packet},
+                      current.registrationId, graphUnit_, GetTickCount64()};
+        startupStatus_ = InitialDepthStatus::AwaitingNewItem;
+        return;
+    }
+    startupStatus_ = playbackItemConflict_ ? InitialDepthStatus::Conflict :
+        packet > 1 ? InitialDepthStatus::Measured : InitialDepthStatus::MissingPacket;
+    initialDepth_ = {playbackItemConflict_ ? 0 : boundPlaybackItem_, generation,
+                     source.capturedFrames, rate, packet};
+    if (playbackItemConflict_ || current.discontinuity ||
+        source.capturedFrames != current.nextFrame || !registry_.SeekPrefixIntact(current, generation)) return;
+    seekOrigin_ = {latestSeekEpoch_, generation, current.registrationId, boundPlaybackItem_,
+                   source.capturedFrames, coordinator_.SourceFormat().sampleRate, true};
+}
+
 void AudioCoreRuntime::TryActivateLocked() noexcept {
     if (cancelOutput_.load(std::memory_order_acquire) ||
         userPauseIntent_ || !endpointRetry_.Ready(GetTickCount64())) return;
@@ -2308,7 +3201,7 @@ void AudioCoreRuntime::TryActivateLocked() noexcept {
     }
 
     void* nativeClient = nativeClient_.load(std::memory_order_acquire);
-    if (!nativeClient || !callbacks_.prepareNativeHandoff) return;
+    if (!nativeClient || !callbacks_.prepareNativeHandoff || !HandoffReadyLocked()) return;
     void* nativeOutputUnit = graphOutputUnit_;
 
     // Apple has already initialized and started its scheduler by the time the
@@ -2395,6 +3288,8 @@ void AudioCoreRuntime::TryActivateLocked() noexcept {
         if (!playbackRejected) registry_.RetireAll();
         return;
     }
+    MeasureInitialPrefillLocked();
+    if (skippedOutput_.epoch) StageManualDepthLocked();
     HRESULT start = coordinator_.Start();
     if (FAILED(coordinator_.ProducerError())) start = coordinator_.ProducerError();
     if (FAILED(coordinator_.ReleaseError())) start = coordinator_.ReleaseError();
@@ -2446,6 +3341,13 @@ HRESULT AudioCoreRuntime::FinalizeEndOfStreamDrainLocked(HRESULT drainResult) no
     // by CloseExit. It leaves the selected successor eligible for handoff.
     RetireCompletedCaptureLocked(drainedConverter);
     if (FAILED(coordinator_.ReleaseError())) return coordinator_.ReleaseError();
+    // A real EOS closes the measurement lifetime even if the next
+    // Playing message is delivered just after the next endpoint opens.
+    if (!seekFence_ && SUCCEEDED(drainResult)) {
+        initialDepth_ = {};
+        startupStatus_ = InitialDepthStatus::Ready;
+        startupSeek_ = {};
+    }
 
     if (localSuccessor) {
         ConverterRegistrationSnapshot snapshot{};
@@ -2466,11 +3368,38 @@ HRESULT AudioCoreRuntime::FinalizeEndOfStreamDrainLocked(HRESULT drainResult) no
 
 void AudioCoreRuntime::RetireCompletedCaptureLocked(void* converter) noexcept {
     const auto successor = pendingGraphBind_;
+    // After same-rate gapless playback the original binding can be two
+    // items behind. Keep only the last observed identity for a separately
+    // armed manual transition. It cannot certify natural EOF or format.
+    SkippedOutput skipped{};
+    const auto armed = transportSkipArmGeneration_.load(std::memory_order_acquire);
+    if (armed && armed == coordinator_.MediaGeneration() && graphBound_ &&
+        playbackStateAvailable_ && observedPlaybackPlaying_ && observedPlaybackItem_ &&
+        !userPauseIntent_ && !seekFence_ && !DirectSelectionPending() &&
+        coordinator_.Phase() == AudioCoreGatePhase::Active && !coordinator_.EndpointReleased() &&
+        coordinator_.Sink().UsesAsio() && coordinator_.IsSourceMappingExact() &&
+        !coordinator_.IsResampling() && coordinator_.DeliveredSourceFrames() &&
+        ((!playbackItemConflict_ && observedPlaybackItem_ == boundPlaybackItem_) ||
+         (streamingTailFrame_ && coordinator_.DeliveredSourceFrames() > streamingTailFrame_))) {
+        skipped = {transportSkipArmEpoch_.load(std::memory_order_acquire),
+                   observedPlaybackItem_, coordinator_.SourceFormat().sampleRate};
+    }
+    // Only a complete change of active output is eligible. A pause/reopen,
+    // seek, abandoned selection or unattributed old sink proves no boundary.
+    const auto previousRate = graphBound_ && observedPlaybackItem_ &&
+        observedPlaybackItem_ == boundPlaybackItem_ && !playbackItemConflict_ &&
+        playbackStateAvailable_ && observedPlaybackPlaying_ && !DirectSelectionPending() &&
+        coordinator_.Phase() == AudioCoreGatePhase::Active && !coordinator_.EndpointReleased() &&
+        coordinator_.Sink().UsesAsio() && coordinator_.IsSourceMappingExact() &&
+        !coordinator_.IsResampling() && coordinator_.DeliveredSourceFrames()
+        ? coordinator_.SourceFormat().sampleRate : 0u;
     RetireCaptureLocked(true, true);
     if (FAILED(coordinator_.ReleaseError())) return;
+    if (armed && retiredOutputGeneration_ == armed) skippedOutput_ = skipped;
+    if (retiredPlaybackItem_ && retiredOutputGeneration_) retiredSourceRate_ = previousRate;
     if (graphConverter_ == converter) graphConverter_ = nullptr;
     // Keep only the selected successor across a handoff retirement.
-    // Skip, seek, rejection and UI Off use plain retirement.
+    // Unpaired skip, seek, rejection and UI Off use plain retirement.
     if (successor.converter && successor.converter != converter &&
         successor.unit == graphUnit_ && successor.converter == graphConverter_) {
         pendingGraphBind_ = successor;
@@ -2510,7 +3439,13 @@ void AudioCoreRuntime::TryBindPendingGraphLocked() noexcept {
 
 void AudioCoreRuntime::RetireCaptureLocked(bool keepGraph, bool keepPendingCapture,
                                           SeekQueueStats* seekQueue) noexcept {
+    lateDepth_ = {};
+    gaplessTail_ = {};
+    earlyTail_ = {};
+    skippedOutput_ = {};
+    retiredSourceRate_ = 0;
     endpointRetry_ = {};
+    handoffPollUntil_ = 0;
     resetWindow_ = 0;
     resetAttempts_ = 0;
     resumePrebufferPending_ = false;
@@ -2541,11 +3476,24 @@ void AudioCoreRuntime::RetireCaptureLocked(bool keepGraph, bool keepPendingCaptu
         activeItemReported_ = playbackItemConflict_ = false;
         coordinator_.SetSinkResumeBlocked(false);
         const auto converter = boundConverter_.exchange(nullptr, std::memory_order_acq_rel);
+        ConverterRegistrationSnapshot retiring{};
+        if (lyricResume_.source.packet && converter && userPauseIntent_)
+            registry_.Snapshot(converter, retiring);
         if (converter) {
             tap_.Retire(converter);
             registry_.Unbind(converter);
         }
         while (callbackDepth_.load(std::memory_order_acquire) != 0) SwitchToThread();
+        if (lyricResume_.source.packet) RetireLyricSourceLocked(retiring);
+        if (pendingCaptureOwner_ && pendingCaptureOwner_->paused) {
+            if (!lyricResume_.awaitingBind) {
+                CancelPauseCaptureLocked();
+            } else if (auto unread = coordinator_.TakePausedQueue()) {
+                pendingCaptureOwner_->firstOffset = static_cast<std::uint32_t>(
+                    endpointSourceBase_ - unread->RetiredFrames());
+                pendingCaptureOwner_->unread = std::move(unread);
+            }
+        }
         // Both ends must be idle. Only the fenced, never-delivered source
         // queue can be measured here. Clear() below is separate from a failed
         // queue push and from the submitted-frame cursor used by the clock.
@@ -2574,6 +3522,8 @@ void AudioCoreRuntime::RetireCaptureLocked(bool keepGraph, bool keepPendingCaptu
             AdvanceEventEpochLocked();
             Emit(AudioCoreRuntimeEvent::Faulted, release);
         } else if (UiEnabled() && active && generation && endpointFaultEpoch_ != eventEpoch_) {
+            // The next sample rate may bind before the next Playing notice.
+            UpdateHandoffWindowLocked();
             retiredOutputGeneration_ = generation;
             Emit(AudioCoreRuntimeEvent::EndpointReleased, S_OK);
         }

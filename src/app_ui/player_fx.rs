@@ -349,13 +349,15 @@ impl AppUi {
                 .copied().unwrap_or(0.0) * motion.outgoing;
         }
         let bar = motion.shell;
+        self.record_folia_surface(r, crate::plugins::lyrics_webview::StageSurface::Player, bar, bar.h * 0.5);
         let blocked = self.has_blocking_modal_above_lyrics();
         let mouse = if blocked { (-9999.0, -9999.0) } else { self.mouse_pos };
         let was_light = r.is_light_mode();
         {
             let _dark = ScopedDarkTheme::enter();
             r.set_light_mode(false);
-            if !glass_off {
+            let snapshot = !glass_off && !r.live_stage_glass();
+            if snapshot {
                 r.set_glass_snapshot_x_rois(
                     [(0.0, 0.0); 2], 0, Some((bar.x - 12.0, bar.right() + 12.0)),
                 );
@@ -368,7 +370,7 @@ impl AppUi {
                 self.playback_loading, self.spinner_phase, self.shuffle_on, self.repeat_on,
                 mouse, !blocked && self.mouse_down, false, glass_off, 1.0, true, Some(&motion),
             );
-            if !glass_off {
+            if snapshot {
                 r.end_glass_backdrop_snapshot();
             }
             r.set_light_mode(was_light);

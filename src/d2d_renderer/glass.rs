@@ -3899,11 +3899,31 @@ impl D2DRenderer {
         let rh_px = params.rect_px.h;
 
         // 1. Solid top-bar fast path (zero snapshot copy, zero mip pyramid blur, zero texture reads!)
-        let slot: GlassBackdropSlot = if self.glass_snapshot_active
+        // Folia supplies live, filtered pixels in the plane below this one.
+        // Sampling the transparent foreground here would turn the whole lens
+        // black. Keep the home shader for tint, moving highlights, rim and
+        // shadows, and let the compositor provide the transmitted colour.
+        #[cfg(feature = "full-app")]
+        let stage_lens = !params.menu && self.is_stage_lens(params.rect_px);
+        #[cfg(not(feature = "full-app"))]
+        let stage_lens = false;
+        let slot: GlassBackdropSlot = if stage_lens {
+            // Fade only the tint. Multiplying the finished tile by this
+            // value also faded the rim and pointer reflections away.
+            let opacity = if params.frosted_only {
+                self.frosted_glass_opacity.clamp(0.22, 0.95)
+            } else if params.is_button {
+                0.12 - 0.05 * params.hover_t.clamp(0.0, 1.0)
+            } else {
+                0.16
+            };
+            params.solid_bg = Some(Color::rgba(21, 22, 29, opacity));
+            GlassBackdropSlot::SolidColor
+        } else if self.glass_snapshot_active
             && (ry_px + rh_px) <= (self.glass_strip_top_px as f32) + 2.0
             && self.glass_top_solid_bg.is_some()
         {
-            params.solid_bg = self.glass_top_solid_bg;
+            params.solid_bg = self.glass_top_solid_bg.map(|c| Color { a: 1.0, ..c });
             self.bump_stat(|st| st.glass_solid_fastpath_draws += 1);
             GlassBackdropSlot::SolidColor
         } else if self.glass_snapshot_active && self.glass_gpu_snapshot_ready {
@@ -4093,7 +4113,9 @@ impl D2DRenderer {
             self.stroke_rounded_rect_raw(rect, rad, side_dark, if is_button { 1.0 } else { 1.1 });
         }
 
-        let inset = if is_button { 0.75 } else { 0.85 };
+        // Keep the specular stroke on the squircle cache grid: an inset
+        // of 0.75 DIP changes both dimensions by exactly three half steps.
+        let inset = 0.75;
         let inner = rect.inset(inset, inset);
         let irad = (rad - inset).max(0.0);
         if inner.w <= 4.0 || inner.h <= 4.0 {
@@ -4142,7 +4164,8 @@ impl D2DRenderer {
             }
         }
         if !is_button {
-            let feather = inner.inset(1.2, 1.2);
+            let feather_inset = 1.25;
+            let feather = inner.inset(feather_inset, feather_inset);
             if feather.w > 6.0 && feather.h > 6.0 {
                 if let Some(grad) = self.get_or_create_linear_grad_2stop(
                     feather.x,
@@ -4160,7 +4183,7 @@ impl D2DRenderer {
                     unsafe {
                         self.stroke_continuous_rounded_rect_with_brush(
                             feather,
-                            (irad - 1.2).max(0.0),
+                            (irad - feather_inset).max(0.0),
                             &grad,
                             2.2,
                         );

@@ -23,6 +23,7 @@ extern "system" {
     pub fn WaitForSingleObject(handle: Handle, ms: u32) -> u32;
     pub fn WaitForMultipleObjects(n: u32, handles: *const Handle, all: i32, ms: u32) -> u32;
     pub fn GetTickCount64() -> u64;
+    pub fn QueryPerformanceCounter(value: *mut i64) -> i32;
     pub fn Sleep(ms: u32);
 }
 

@@ -283,6 +283,10 @@ pub(in crate::am_agent) struct SharedSnapshot {
     pub(in crate::am_agent) can_be_positioned: bool,
     pub(in crate::am_agent) pending_reload_seek: Option<f64>,
     pub(in crate::am_agent) manual_seek: Option<super::manual_seek::ManualSeek>,
+    #[cfg(target_os = "windows")]
+    pub(in crate::am_agent) lyric_pair: Option<super::manual_seek::LyricPair>,
+    #[cfg(target_os = "windows")]
+    pub(in crate::am_agent) lyric_seek: Option<super::manual_seek::LyricSeek>,
     pub(in crate::am_agent) optimistic_seek_target: Option<(f64, Instant)>,
     pub(in crate::am_agent) optimistic_pause_until: Option<Instant>,
     pub(in crate::am_agent) post_resume_resync_until: Option<Instant>,
@@ -349,6 +353,10 @@ impl Default for SharedSnapshot {
             can_be_positioned: false,
             pending_reload_seek: None,
             manual_seek: None,
+            #[cfg(target_os = "windows")]
+            lyric_pair: None,
+            #[cfg(target_os = "windows")]
+            lyric_seek: None,
             optimistic_seek_target: None,
             optimistic_pause_until: None,
             post_resume_resync_until: None,
@@ -626,6 +634,8 @@ impl SharedSnapshot {
             self.gapless = None;
             self.paused_output = None;
             self.seek_trace = None;
+            self.lyric_pair = None;
+            self.lyric_seek = None;
         }
         self.inspector_format = None;
         self.anchor_pos_sec = self.current_position_sec();
@@ -1229,7 +1239,10 @@ impl SharedSnapshot {
         let is_prev_restart = skip_action == "prev"
             && from_pos_sec > 3.0
             && cur_pos < 2.5
-            && (saw_backend_restart_pos || !was_transition_still_pending);
+            // A previously playing item gets an optimistic zero before
+            // SkipPrevious returns. A cleared transition alone proves nothing.
+            && (saw_backend_restart_pos
+                || (!was_transition_still_pending && !self.awaiting_audio_onset && cur_pos > 0.0));
         if is_prev_restart {
             return None;
         }

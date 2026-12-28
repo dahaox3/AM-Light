@@ -104,6 +104,92 @@ fn apple_edition_import_survives_return_but_not_a_same_title_track_change() {
     assert!(ui.current_lyrics.is_none());
 }
 
+fn apple_catalog_result(
+    query: &str,
+    apple: Result<Value, String>,
+    netease: Option<Vec<AgentTrackInput>>,
+) -> Result<SearchCatalogPayload, String> {
+    let mut result = SearchCatalogPayload { page: 1, num_pages: 1, ..Default::default() };
+    result.songs = match apple {
+        Ok(json) => {
+            let results = json.get("results").filter(|v| v.is_object())
+                .ok_or("无法读取 Apple Music 搜索结果，请重试")?;
+            result.artists = parse_media_cards_array(results.pointer("/artists/data"), "artists");
+            result.albums = parse_media_cards_array(results.pointer("/albums/data"), "albums");
+            result.playlists = parse_media_cards_array(results.pointer("/playlists/data"), "playlists");
+            let items = results.pointer("/songs/data").and_then(Value::as_array);
+            let songs: Vec<_> = items.into_iter().flatten()
+                .filter_map(|v| parse_track_from_am_json(v, None, None))
+                .collect();
+            if songs.is_empty() && items.is_some_and(|data| !data.is_empty()) {
+                return Err("无法读取 Apple Music 歌曲信息，请重试".to_string());
+            }
+            match netease {
+                Some(extra) => am_import::merge_am_and_netease_search_songs(query, songs, extra),
+                None => songs,
+            }
+        }
+        Err(err) => match netease {
+            Some(extra) if !extra.is_empty() => extra,
+            _ => return Err(err),
+        },
+    };
+    result.total_results = result.songs.len() as u32;
+    result.page_size = result.total_results.max(1);
+    Ok(result)
+}
+
+#[test]
+fn apple_search_source_preserves_catalog_order_and_distinguishes_failures() {
+    let data = serde_json::json!({"results":{"songs":{"data":[
+        {"id":"501", "attributes":{"name":"Second version"}},
+        {"id":"502", "attributes":{"name":"First version"}}
+    ]}}});
+    let result = apple_catalog_result("First", Ok(data), None).unwrap();
+    assert_eq!(result.total_results, 2);
+    assert_eq!(result.songs[0].id, "501");
+    assert_eq!(result.songs[1].id, "502");
+    let empty = serde_json::json!({"results":{}});
+    assert_eq!(apple_catalog_result("q", Ok(empty), None).unwrap().total_results, 0);
+    let invalid = serde_json::json!({"results":{"songs":{"data":[{}]}}});
+    assert!(apple_catalog_result("q", Ok(invalid), None).is_err());
+    assert_eq!(apple_catalog_result("q", Err("offline".into()), None).unwrap_err(), "offline");
+    let extra = AgentTrackInput { id: "ne:7".into(), ..Default::default() };
+    let fallback = apple_catalog_result("q", Err("offline".into()), Some(vec![extra])).unwrap();
+    assert_eq!(fallback.songs[0].id, "ne:7");
+}
+
+#[test]
+fn apple_search_source_scopes_cache_and_persists_only_explicit_opt_in() {
+    let old: AppSettings = serde_json::from_str("{}").unwrap();
+    assert!(!old.apple_search_include_netease);
+    let mut ui = AppUi::new(0);
+    ui.route = PageRoute::Search;
+    ui.search_query = "same".into();
+    for backend in [PlaybackBackend::AppleMusicNative, PlaybackBackend::AppleMusicWeb] {
+        ui.settings.playback_backend = backend;
+        for (extra, id) in [(true, "ne:42"), (false, "42")] {
+            ui.settings.apple_search_include_netease = extra;
+            assert_eq!(ui.merge_netease_in_apple_search(), extra);
+            let key = ui.search_cache_key_for_page("same", 1);
+            let song = AgentTrackInput { id: id.into(), ..Default::default() };
+            ui.put_search_cache(key, SearchCatalogPayload { songs: vec![song], ..Default::default() });
+        }
+        let seq = ui.search_req_seq;
+        ui.execute_action(UiAction::ToggleAppleSearchNetEase);
+        assert_ne!(ui.search_req_seq, seq);
+        assert_eq!(ui.search_songs[0].id, "ne:42");
+        let saved = serde_json::to_value(&ui.settings).unwrap();
+        assert!(serde_json::from_value::<AppSettings>(saved).unwrap().apple_search_include_netease);
+        ui.execute_action(UiAction::ToggleAppleSearchNetEase);
+        assert_eq!(ui.search_songs[0].id, "42");
+        assert!(!ui.settings.apple_search_include_netease);
+    }
+    ui.settings.playback_backend = PlaybackBackend::NetEase;
+    ui.execute_action(UiAction::ToggleAppleSearchNetEase);
+    assert!(!ui.settings.apple_search_include_netease);
+}
+
 impl AppUi {
     pub(in crate::app_ui) fn post_win_msg(hwnd_val: usize, msg: u32) {
         if hwnd_val != 0 {
@@ -2925,6 +3011,10 @@ impl AppUi {
     pub(in crate::app_ui) const SEARCH_CACHE_TTL_SECS: u64 = 300;
     pub(in crate::app_ui) const SEARCH_CACHE_MAX_ENTRIES: usize = 48;
 
+    fn merge_netease_in_apple_search(&self) -> bool {
+        self.settings.playback_backend.is_apple_music() && self.settings.apple_search_include_netease
+    }
+
     pub(in crate::app_ui) fn search_cache_key_for_page(&self, query: &str, page: u32) -> String {
         let norm_q = if self.settings.playback_backend == PlaybackBackend::Bilibili {
             bilibili_api::normalize_bili_search_query(query).to_ascii_lowercase()
@@ -2933,10 +3023,11 @@ impl AppUi {
         };
         let p = page.max(1);
         let sf = self.settings.storefront.trim().to_ascii_lowercase();
+        let scope = if self.merge_netease_in_apple_search() { "+netease" } else { "" };
         if p <= 1 {
-            format!("{:?}:{sf}:{norm_q}", self.settings.playback_backend)
+            format!("{:?}{scope}:{sf}:{norm_q}", self.settings.playback_backend)
         } else {
-            format!("{:?}:{sf}:{norm_q}:p{p}", self.settings.playback_backend)
+            format!("{:?}{scope}:{sf}:{norm_q}:p{p}", self.settings.playback_backend)
         }
     }
 
@@ -3231,7 +3322,7 @@ impl AppUi {
 
         self.cancel_in_flight_search();
         let req_seq = self.search_req_seq;
-        let cache_key = self.search_cache_key_for_page(&q, target_page);
+        let cache_key = Some(self.search_cache_key_for_page(&q, target_page));
         self.last_dispatched_query = q.clone();
         self.search_page = target_page;
         self.search_loading = true;
@@ -3429,89 +3520,31 @@ impl AppUi {
 
         let sf = self.settings.storefront.clone();
         let utok = non_empty_opt(&self.settings.user_token);
-        let ne_ck = non_empty_opt(&self.settings.netease_cookie);
-        let merge_netease = backend.is_apple_music();
+        let merge_netease = self.merge_netease_in_apple_search();
+        let ne_ck = if merge_netease { non_empty_opt(&self.settings.netease_cookie) } else { None };
         let enc: String = url::form_urlencoded::byte_serialize(q.as_bytes()).collect();
         let handle = self.rt.spawn(async move {
             let path = format!(
                 "v1/catalog/{sf}/search?term={enc}&types=songs,artists,albums,playlists&extend=audioTraits&limit=12&l=zh-Hans-CN"
             );
             let am_fut = am_api::fetch_am_api(path, utok, None, Some(sf));
-            let ne_fut = async {
-                if !merge_netease {
-                    return Vec::new();
-                }
-                match tokio::time::timeout(
+            let (am_res, ne_songs) = if merge_netease {
+                let ne_fut = tokio::time::timeout(
                     std::time::Duration::from_millis(3500),
                     netease_api::search_songs_only(&q, 12, ne_ck.as_deref()),
-                )
-                .await
-                {
-                    Ok(Ok(v)) => v,
-                    _ => Vec::new(),
-                }
+                );
+                let (am, ne) = tokio::join!(am_fut, ne_fut);
+                (am, ne.ok().and_then(Result::ok))
+            } else {
+                (am_fut.await, None)
             };
-            let (am_res, ne_songs) = tokio::join!(am_fut, ne_fut);
-            let res = match am_res {
-                Ok(json) => {
-                    let artists =
-                        parse_media_cards_array(json.pointer("/results/artists/data"), "artists");
-                    let albums =
-                        parse_media_cards_array(json.pointer("/results/albums/data"), "albums");
-                    let playlists = parse_media_cards_array(
-                        json.pointer("/results/playlists/data"),
-                        "playlists",
-                    );
-                    let am_songs: Vec<AgentTrackInput> = json
-                        .pointer("/results/songs/data")
-                        .and_then(Value::as_array)
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|v| parse_track_from_am_json(v, None, None))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let songs = if merge_netease {
-                        am_import::merge_am_and_netease_search_songs(&q, am_songs, ne_songs)
-                    } else {
-                        am_songs
-                    };
-                    let total = songs.len() as u32;
-                    Ok(SearchCatalogPayload {
-                        artists,
-                        albums,
-                        playlists,
-                        songs,
-                        page: 1,
-                        page_size: total.max(1),
-                        num_pages: 1,
-                        total_results: total,
-                        has_more: false,
-                    })
-                }
-                Err(e) => {
-                    if merge_netease && !ne_songs.is_empty() {
-                        let total = ne_songs.len() as u32;
-                        Ok(SearchCatalogPayload {
-                            artists: Vec::new(),
-                            albums: Vec::new(),
-                            playlists: Vec::new(),
-                            songs: ne_songs,
-                            page: 1,
-                            page_size: total.max(1),
-                            num_pages: 1,
-                            total_results: total,
-                            has_more: false,
-                        })
-                    } else {
-                        Err(e)
-                    }
-                }
-            };
+            // A partial answer from either service must not mask recovery for five minutes.
+            let cacheable = am_res.is_ok() && (!merge_netease || ne_songs.is_some());
+            let res = apple_catalog_result(&q, am_res, ne_songs);
             let _ = tx.send(AsyncMsg::SearchCompleted {
                 seq: req_seq,
                 backend,
-                cache_key,
+                cache_key: cache_key.filter(|_| cacheable),
                 query: q,
                 res,
             });

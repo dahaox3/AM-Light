@@ -20,6 +20,7 @@ const CPP_SOURCES: &[&str] = &[
     "src/audio_v2/NativeRenderGateProxy.cpp",
     "src/audio_v2/PlaybackSink.cpp",
     "src/audio_v2/ResampledPcmSource.cpp",
+    "src/audio_v2/SharedRenderRecovery.cpp",
     "src/audio_v2/WasapiExclusiveSink.cpp",
     "src/LosslessQualityLock.cpp",
     "src/HookDll.cpp",

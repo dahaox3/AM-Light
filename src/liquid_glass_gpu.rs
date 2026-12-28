@@ -214,7 +214,8 @@ pub struct GlassSurfaceParams {
     pub is_button: bool,
     /// Whether the button is a solid white prominent CTA (`GlassBtnVariant::ProminentLight`).
     pub is_prominent_light: bool,
-    /// Optional solid-color backdrop (skips texture fetch while preserving full specular/rim/shadow).
+    /// Optional solid tint. Alpha below one transmits a live compositor
+    /// backdrop without attenuating the rim, caustics or exterior shadow.
     pub solid_bg: Option<Color>,
     /// Optional extra blur/frost bloom during spring open/close animations (`0.0..=1.5`, default `0.0`).
     pub blur_boost: f32,
@@ -544,7 +545,7 @@ cbuffer GlassCB : register(b0) {
     float4 uTint;          // rgb = coherent tint color, a = tintOpacity
     float4 uLightCaustic;  // xy = lightDir (strictly vertical (0, -1)), zw = causticCenter in backdrop px
     float4 uShadow;        // x = closeA, y = farA, z = offsetY px, w = spread px
-    float4 uSolidBg;       // rgb = solid fallback bg, a = solidMode (>0.5 skips backdrop fetch)
+    float4 uSolidBg;       // rgb = solid fallback, a = 0 for texture, 1 + transmission for solid
     float4 uExtra;         // x = causticStrength, y = prominentLight (>0.5), z = menu (>0.5), w = padLimitPx
     float4 uBackdropBounds; // xy = valid backdrop UV max (used / backing), z = qualityTier (0 Lossless, 1 Balanced, 2 Eco), w = lightMode (>0.5)
 };
@@ -991,6 +992,7 @@ float4 main(PSIn i) : SV_Target {
         col = lerp(col, float3(1.0, 1.0, 1.0), innerEdge * lerp(0.12, 0.0, max(lightMode, frostedBorderLight)));
 
         col = saturate(col + dither);
+        cov *= 1.0 - saturate(uSolidBg.a - 1.0);
         return float4(col * cov + shadowCol * under, cov + under);
     }
 
@@ -1129,6 +1131,7 @@ float4 main(PSIn i) : SV_Target {
     float vFrac = saturate((pt.y - (center.y - hs.y)) / max(hs.y * 2.0, 1.0));
     color += float3(1.0, 1.0, 1.0) * (1.0 - vFrac) * lerp(0.022, 0.048, lightMode) * (1.0 - uExtra.y);
 
+    float3 bodyColor = color;
     // 4. Rim Reflection (Liquid Rust surrounding-color specular rim + scene-richness scaling) & 5. Restrained Outer Hairline
     float mask = 1.0 - smoothstep(-0.35 * edgeAA, 1.05 * edgeAA, d);
     float fresnel = pow(clamp(edgeCurve, 0.0, 1.0), 0.72);
@@ -1194,7 +1197,10 @@ float4 main(PSIn i) : SV_Target {
     float sideBase = lerp(0.11, 0.22, sceneRichness);
     float envBoost = 0.48 * envChroma * smoothstep(0.06, 0.45, envLum);
     float rimDir = saturate(sideBase + max(topArcLr, botArcLr) * (0.89 - sideBase + 0.16 * 0.45) + envBoost);
-    float intensityScale = lerp(0.38, 0.92, saturate(sceneRichness + interactiveLift));
+    // The external scene is already filtered underneath this tile. It
+    // cannot contribute to sceneRichness through the texture taps above.
+    float transmission = saturate(uSolidBg.a - 1.0);
+    float intensityScale = lerp(0.38, 0.92, saturate(sceneRichness + interactiveLift + transmission * 0.46));
     float lumC = luminance(color);
     float3 vividC = saturate(float3(lumC, lumC, lumC) + (color - float3(lumC, lumC, lumC)) * 2.0);
     float3 rimBase = (uSolidBg.a <= 0.5) ? lerp(vividC, envVivid, 0.65) : vividC;
@@ -1247,12 +1253,19 @@ float4 main(PSIn i) : SV_Target {
     color = saturate(color + dither);
     hairColor = saturate(hairColor);
 
-    float glassA = hairAlpha + mask * (1.0 - hairAlpha);
+    // Transmit the already blurred scene under the native lens. The
+    // reflection is a separate premultiplied layer, just as over a sampled
+    // backdrop. An opaque home surface retains its original composition.
+    float3 gleam = saturate(color - bodyColor);
+    float gleamA = max(gleam.r, max(gleam.g, gleam.b));
+    color = lerp(color, gleam, transmission);
+    float coverage = hairAlpha + mask * (1.0 - hairAlpha);
+    float glassA = hairAlpha + mask * (1.0 - hairAlpha) * lerp(1.0, gleamA, transmission);
     float3 glassPremul = hairColor * hairAlpha + color * mask * (1.0 - hairAlpha);
 
     // Shadow sits strictly outside/behind glass silhouette
-    float totalA = glassA + shadowA * (1.0 - glassA);
-    float3 outPremul = glassPremul + shadowCol * shadowA * (1.0 - glassA);
+    float totalA = glassA + shadowA * (1.0 - coverage);
+    float3 outPremul = glassPremul + shadowCol * shadowA * (1.0 - coverage);
     return float4(outPremul, totalA);
 }
 "#;
@@ -3601,7 +3614,7 @@ impl LiquidGlassGpu {
         // Strictly VERTICAL top & bottom specular highlight light direction (`[0.0, -1.0]` in +Y down)
         let light_dir = LIGHT_DIR_VERTICAL;
         let solid_vec = match solid_mode {
-            Some(c) => [c.r, c.g, c.b, 1.0],
+            Some(c) => [c.r, c.g, c.b, 2.0 - c.a.clamp(0.0, 1.0)],
             None => [0.0, 0.0, 0.0, 0.0],
         };
 
@@ -4826,6 +4839,39 @@ mod tests {
                 (sd_sq - sd_l2).abs() < 1e-3,
                 "full capsule SDF must match exact L2 at ({px},{py}): sq={sd_sq:.4}, l2={sd_l2:.4}"
             );
+        }
+    }
+
+    #[test]
+    fn folia_glass_transmits_background_and_keeps_home_rim_at_full_strength() {
+        let env = make_env(640, 480);
+        let mut gpu = LiquidGlassGpu::new(&env.device, &env.dc).unwrap();
+        for w in [44.0, 240.0] {
+            let mut p = pill_params(40.0, 20.0, w, 44.0);
+            p.is_button = w == 44.0;
+            p.caustic_strength = 0.0;
+            let mut render = |alpha| {
+                p.solid_bg = Some(Color::rgba(21, 22, 29, alpha));
+                let tile = gpu.render_surface(&env.dc, GlassBackdropSlot::SolidColor, &p, 1).unwrap();
+                let pixels = atlas_tile_pixels(&env, &gpu, &tile);
+                let x = tile.src_px.w as usize / 2;
+                let y = tile.src_px.h as usize / 2;
+                let stride = tile.src_px.w as usize;
+                let center = pixels[(y * stride + x) * 4 + 3];
+                let peak = pixels.chunks_exact(4).skip(x).step_by(stride)
+                    .map(|px| {
+                        assert!(px[..3].iter().all(|&v| v <= px[3].saturating_add(1)));
+                        px[1]
+                    }).max().unwrap();
+                (center, peak)
+            };
+            let home = render(1.0);
+            let alpha = if w == 44.0 { 0.12 } else { 0.16 };
+            let overlay = render(alpha);
+            assert_eq!(home.0, 255);
+            assert!(overlay.0.abs_diff((alpha * 255.).round() as u8) <= 2, "{overlay:?}");
+            assert!(home.1 > 35 && overlay.1 as f32 > home.1 as f32 * 0.70,
+                "w={w}, home={home:?}, overlay={overlay:?}");
         }
     }
 

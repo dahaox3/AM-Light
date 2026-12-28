@@ -3869,6 +3869,7 @@ impl AppUi {
         let toast = RectF::new(area.center_x() - cur_w * 0.5, cur_y, cur_w, cur_h);
         let rad = (cur_h * 0.5).min(18.0 - 4.0 * ((cur_h - 36.0) / 24.0).clamp(0.0, 1.0));
         self.banner_toast_rect = if is_closing { RectF::default() } else { toast };
+        self.record_folia_surface(r, crate::plugins::lyrics_webview::StageSurface::Banner, toast, rad);
 
         let glass_alpha = smoothstep(0.0, 0.22, open_t);
         let content_alpha = if is_closing {

@@ -6,7 +6,7 @@
 pub mod drivers;
 mod progress;
 pub(crate) mod visualizer;
-pub(crate) use progress::PauseProof;
+pub(crate) use progress::{PauseProof, LyricCursor};
 #[cfg(test)]
 pub(crate) use progress::test_pause_proof;
 
@@ -507,6 +507,8 @@ struct ExclusiveStateMachine {
     output_observation: Option<(u64, Instant)>,
     progress: Option<progress::OutputRun>,
     progress_seek_epoch: Option<u64>,
+    source_prefill: Option<progress::Prefill>,
+    lyric_tail: Option<PauseProof>,
     next_transport_epoch: u64,
     pending_arm_epoch: Option<u64>,
     active_seek_epoch: u64,
@@ -529,6 +531,8 @@ impl ExclusiveStateMachine {
             output_observation: None,
             progress: None,
             progress_seek_epoch: None,
+            source_prefill: None,
+            lyric_tail: None,
             next_transport_epoch: 0,
             pending_arm_epoch: None,
             active_seek_epoch: 0,
@@ -566,6 +570,8 @@ impl ExclusiveStateMachine {
         }
 
         self.progress = None;
+        self.source_prefill = None;
+        self.lyric_tail = None;
         self.snapshot.desired_enabled = effective_enabled;
         self.snapshot.hardware_buffer_ms = clamped_ms;
         self.snapshot.allow_resampling = allow_resampling;
@@ -688,6 +694,8 @@ impl ExclusiveStateMachine {
         self.snapshot.external_broker = false;
         self.snapshot.connected_agent_pid = Some(agent_pid);
         self.progress = None;
+        self.source_prefill = None;
+        self.lyric_tail = None;
         self.progress_seek_epoch = None;
         self.output_observation = None;
         self.current_intent_token = if intent_token.is_zero() {
@@ -718,6 +726,8 @@ impl ExclusiveStateMachine {
 
     fn on_agent_disconnected(&mut self) {
         self.progress = None;
+        self.source_prefill = None;
+        self.lyric_tail = None;
         self.output_observation = None;
         self.playing_item = None;
         self.playing_revisions = None;
@@ -968,6 +978,8 @@ impl ExclusiveStateMachine {
         }
         let prev = self.snapshot.clone();
         self.progress = None;
+        self.source_prefill = None;
+        self.lyric_tail = None;
         self.snapshot.phase = phase;
         self.snapshot.last_error_code = err_code;
         self.snapshot.last_hresult = hr;
@@ -1036,6 +1048,13 @@ impl ExclusiveStateMachine {
     }
 
     fn enqueue_transport(&mut self, ev: ExclusiveTransportEvent) -> u64 {
+        // A pause deliberately tears down the device. Only the same queue
+        // item may reconnect to a previously consumed gapless boundary.
+        self.lyric_tail = self.lyric_tail.filter(|proof| match ev {
+            ExclusiveTransportEvent::PlayPause => true,
+            ExclusiveTransportEvent::PlaybackState { queue_item, .. } => proof.matches_item(queue_item),
+            _ => false,
+        });
         let next = match ev {
             ExclusiveTransportEvent::PlaybackState { playing: true, queue_item } if queue_item != 0 => Some(queue_item),
             ExclusiveTransportEvent::SeekBegin | ExclusiveTransportEvent::SeekCommit => self.playing_item,
@@ -1049,6 +1068,9 @@ impl ExclusiveStateMachine {
         }
         if !matches!(ev, ExclusiveTransportEvent::PlaybackState { playing: true, queue_item } if queue_item != 0) {
             self.progress = None;
+        }
+        if next.is_none() {
+            self.source_prefill = None;
         }
         if self.playing_item != next {
             self.output_observation = None;
@@ -1221,10 +1243,33 @@ pub(crate) fn gapless_output_epoch(
     ENGINE_STATE.try_lock().ok()?.output_epoch(agent_pid, pqi_id, since, Instant::now())
 }
 
+/// No new time yet. Only the matching previous display may be kept while a
+/// measured seek is being confirmed again after a zero-read source wait.
+pub(crate) enum PendingCursor {
+    Busy,
+    ConfirmingSeek(u64),
+}
+
+pub(crate) fn lyric_cursor(
+    pid: u32, item: u64, seek: Option<u64>, boundary: Option<(u64, Instant)>, now: Instant,
+) -> Result<Option<LyricCursor>, PendingCursor> {
+    let engine = ENGINE_STATE.try_lock().map_err(|_| PendingCursor::Busy)?;
+    if let (None, Some((epoch, at))) = (seek, boundary) {
+        return Ok(engine.gapless_cursor(pid, item, epoch, at, now));
+    }
+    if let Some(previous) = engine.rechecking_seek(pid, item, seek, now) {
+        return Err(PendingCursor::ConfirmingSeek(previous));
+    }
+    Ok(engine.lyric_cursor(pid, item, seek, now))
+}
+
 pub(crate) fn gapless_pause_proof(
     pid: u32, item: u64, epoch: u64, boundary: Instant, now: Instant,
 ) -> Option<PauseProof> {
-    ENGINE_STATE.try_lock().ok()?.pause_proof(pid, item, epoch, boundary, now)
+    let mut engine = ENGINE_STATE.try_lock().ok()?;
+    let proof = engine.pause_proof(pid, item, epoch, boundary, now)?;
+    engine.lyric_tail = Some(proof);
+    Some(proof)
 }
 
 pub(crate) fn gapless_resume_proof(
@@ -1306,23 +1351,29 @@ pub fn sync_output_config(
 
 /// Emits an intent to the embedded audio engine, never to an external broker.
 pub fn notify_transport(ev: ExclusiveTransportEvent) {
+    let _ = notify_transport_epoch(ev);
+}
+
+pub(crate) fn notify_transport_epoch(ev: ExclusiveTransportEvent) -> Option<u64> {
     if !EFFECTIVE_ENABLED.load(Ordering::Acquire) || !WORKER_STARTED.load(Ordering::Acquire) {
-        return;
+        return None;
     }
     if crate::paths::is_test_sandbox() {
-        return;
+        return None;
     }
+    let mut generation = None;
     {
         let mut st = lock_state();
         if st.snapshot.desired_enabled && !st.snapshot.external_broker {
             let item = st.playing_item;
-            st.enqueue_transport(ev);
+            generation = Some(st.enqueue_transport(ev));
             if st.playing_item != item || !matches!(ev, ExclusiveTransportEvent::PlaybackState { .. }) {
                 visualizer::invalidate();
             }
         }
     }
     win_runtime::signal_runtime_wake();
+    generation
 }
 
 /// Gracefully releases WASAPI Exclusive mode on AM-Light shutdown, waiting briefly (up to 350ms)
@@ -2506,11 +2557,17 @@ mod win_runtime {
             let changed = st.on_agent_message(msg);
             let after = st.progress.as_ref().map(progress::OutputRun::trace_point);
             drop(st);
+            let now = Instant::now();
+            if before.zip(after).is_some_and(|(a, b)| b.advanced_from(a, now)) {
+                // Recheck without the broker lock. No need to wait for an
+                // unrelated transport event or timeout on the COM thread.
+                crate::am_agent::on_output_advanced();
+            }
             if !received_clock && after.is_some() {
                 received_clock = true;
                 crate::logger::info("lyrics-clock", "first authenticated output sample accepted");
             }
-            if let Some(line) = clock_trace.line(before, after, Instant::now()) {
+            if let Some(line) = clock_trace.line(before, after, now) {
                 crate::logger::info("lyrics-clock", &line);
             }
             changed

@@ -7,7 +7,7 @@ use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::Graphics::Gdi::{
-    CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, SetWindowRgn, RGN_DIFF, RGN_ERROR,
+    CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, SetWindowRgn, RGN_AND, RGN_DIFF, RGN_ERROR,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -16,8 +16,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOWNA, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
 };
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct MenuShape {
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) struct MenuShape {
     left: i32,
     top: i32,
     right: i32,
@@ -27,24 +27,47 @@ struct MenuShape {
 
 impl MenuShape {
     fn from_dips(stage: WebViewBounds, rect: RectF, radius: f32, scale: f32) -> Option<Self> {
+        Self::physical(rect, radius, scale)?.local(stage)
+    }
+
+    // Keep the rounded card in parent pixels until the STA knows the actual
+    // child origin. An explicit empty card clips everything, unlike None.
+    pub(super) fn sheet(card: Option<(RectF, f32)>, dpi: f32) -> Option<Self> {
+        card.map(|(r, radius)| Self::physical(r, radius, dpi).unwrap_or_default())
+    }
+
+    fn physical(rect: RectF, radius: f32, scale: f32) -> Option<Self> {
+        let [x, y, right, bottom, diameter] =
+            [rect.x, rect.y, rect.right(), rect.bottom(), 2.0 * radius].map(|v| v * scale);
+        if scale <= 0.0 || right <= x || bottom <= y
+            || ![x, y, right, bottom, diameter].iter().all(|v| v.is_finite())
+        {
+            return None;
+        }
+        let (left, top) = (x.floor() as i32, y.floor() as i32);
+        let (right, bottom) = (right.ceil() as i32, bottom.ceil() as i32);
+        let max_diameter = right.checked_sub(left)?.min(bottom.checked_sub(top)?);
+        let diameter = (diameter.round() as i32).clamp(0, max_diameter);
+        Some(Self { left, top, right, bottom, diameter })
+    }
+
+    fn local(self, stage: WebViewBounds) -> Option<Self> {
         // Translate the complete outline before clipping. Intersecting the menu and
         // stage first would introduce spurious rounded corners at the control bar.
-        let left = (rect.x * scale).floor() as i32 - stage.x;
-        let top = (rect.y * scale).floor() as i32 - stage.y;
-        let right = (rect.right() * scale).ceil() as i32 - stage.x;
-        let bottom = (rect.bottom() * scale).ceil() as i32 - stage.y;
+        let left = self.left.checked_sub(stage.x)?;
+        let top = self.top.checked_sub(stage.y)?;
+        let right = self.right.checked_sub(stage.x)?;
+        let bottom = self.bottom.checked_sub(stage.y)?;
         if left >= stage.width || top >= stage.height || right <= 0 || bottom <= 0
             || right <= left || bottom <= top
         {
             return None;
         }
-        let diameter = ((2.0 * radius * scale).round() as i32)
-            .clamp(0, (right - left).min(bottom - top));
-        Some(Self { left, top, right, bottom, diameter })
+        Some(Self { left, top, right, bottom, diameter: self.diameter })
     }
 }
 
-type MenuShapes = [Option<MenuShape>; 2];
+type MenuShapes = [Option<MenuShape>; super::SURFACE_COUNT];
 
 pub(super) struct StageWindow {
     owner: isize,
@@ -53,7 +76,7 @@ pub(super) struct StageWindow {
     visible: bool,
     input_blocked: bool,
     pending: MenuShapes,
-    applied: Option<(WebViewBounds, MenuShapes)>,
+    applied: Option<(WebViewBounds, Option<MenuShape>, MenuShapes)>,
 }
 
 unsafe extern "system" fn stage_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -104,7 +127,7 @@ impl StageWindow {
             bounds,
             visible: false,
             input_blocked: false,
-            pending: [None; 2],
+            pending: [None; super::SURFACE_COUNT],
             applied: None,
         })
     }
@@ -169,15 +192,26 @@ impl StageWindow {
         }
     }
 
-    pub(super) fn record_menu(&mut self, submenu: bool, rect: RectF, radius: f32, scale: f32) {
-        self.pending[usize::from(submenu)] = MenuShape::from_dips(self.bounds, rect, radius, scale);
+    pub(super) fn record_surface(&mut self, slot: usize, rect: RectF, radius: f32, scale: f32) {
+        self.pending[slot] = MenuShape::from_dips(self.bounds, rect, radius, scale);
     }
 
-    /// Expose only the animated menu silhouettes in the opaque host beneath the
+    #[cfg(test)]
+    fn record_menu(&mut self, submenu: bool, rect: RectF, radius: f32, scale: f32) {
+        self.record_surface(usize::from(submenu), rect, radius, scale)
+    }
+
+    /// Expose only the native control silhouettes in the opaque host beneath the
     /// browser. This works for both DirectComposition and HWND swap chains.
     pub(super) fn finish_menus(&mut self) {
+        self.finish_sheet(None);
+    }
+
+    pub(super) fn finish_sheet(&mut self, sheet: Option<MenuShape>) {
         let shapes = std::mem::take(&mut self.pending);
-        let next = shapes.iter().any(Option::is_some).then_some((self.bounds, shapes));
+        let sheet = sheet.map(|s| s.local(self.bounds).unwrap_or_default());
+        let next = (sheet.is_some() || shapes.iter().any(Option::is_some))
+            .then_some((self.bounds, sheet, shapes));
         if self.applied == next {
             return;
         }
@@ -193,15 +227,22 @@ impl StageWindow {
             if region.is_invalid() {
                 return;
             }
-            for m in shapes.into_iter().flatten() {
-                let cut = CreateRoundRectRgn(
-                    m.left, m.top, m.right, m.bottom, m.diameter, m.diameter,
-                );
+            // First intersect with the sheet, then subtract every native
+            // surface. A single SetWindowRgn prevents exposing the player bar
+            // between two updates. Only the final region goes to Windows.
+            let operations = sheet.into_iter().map(|s| (s, RGN_AND))
+                .chain(shapes.into_iter().flatten().map(|s| (s, RGN_DIFF)));
+            for (m, operation) in operations {
+                let cut = if m.diameter == 0 {
+                    CreateRectRgn(m.left, m.top, m.right, m.bottom)
+                } else {
+                    CreateRoundRectRgn(m.left, m.top, m.right, m.bottom, m.diameter, m.diameter)
+                };
                 if cut.is_invalid() {
                     let _ = DeleteObject(region.into());
                     return;
                 }
-                let result = CombineRgn(Some(region), Some(region), Some(cut), RGN_DIFF);
+                let result = CombineRgn(Some(region), Some(region), Some(cut), operation);
                 let _ = DeleteObject(cut.into());
                 if result == RGN_ERROR {
                     let _ = DeleteObject(region.into());
@@ -347,6 +388,155 @@ mod tests {
         stage.finish_menus();
         assert!(visible(360, 120));
         assert!(!visible(580, 200));
+    }
+
+    #[test]
+    fn webview_overlay_legacy_sheet_clips_menu_buttons_and_moving_player_at_fractional_dpi() {
+        use crate::plugins::lyrics_webview::StageSurface;
+        let parent = HiddenPlayer::new();
+        let bounds = WebViewBounds::new(43, 51, 720, 480);
+        let mut stage = StageWindow::create(parent.0.0 as isize, bounds).unwrap();
+        let hwnd = HWND(stage.hwnd() as _);
+        let visible = |x, y| unsafe {
+            let region = CreateRectRgn(0, 0, 1, 1);
+            let clipped = GetWindowRgn(hwnd, region) != RGN_ERROR;
+            let result = !clipped || PtInRegion(region, x, y).as_bool();
+            let _ = DeleteObject(region.into());
+            result
+        };
+        let dpi = 2.25;
+        let card = RectF::new(40.25, 35.5, 276., 175.);
+        let sheet = MenuShape::sheet(Some((card, 18.)), dpi);
+        assert_eq!(sheet, MenuShape::sheet(Some((RectF::new(40.26, 35.51, 276., 175.), 18.)), dpi));
+        assert_eq!(sheet.unwrap().local(bounds).unwrap(), MenuShape {
+            left: 47, top: 28, right: 669, bottom: 423, diameter: 81,
+        });
+        let controls = |stage: &mut StageWindow, bar_y| {
+            stage.record_menu(false, RectF::new(76., 78., 58., 55.), 9., dpi);
+            stage.record_menu(true, RectF::new(140., 90., 43., 43.), 8., dpi);
+            stage.record_surface(StageSurface::Close as usize, RectF::new(261., 49., 34., 34.), 17., dpi);
+            stage.record_surface(StageSurface::Player as usize, RectF::new(78., bar_y, 202., 45.), 22.5, dpi);
+        };
+        for _ in 0..2 {
+            controls(&mut stage, 166.);
+            stage.finish_sheet(sheet);
+            assert!(!visible(48, 29), "original rounded corner");
+            assert!(visible(350, 29), "inside the card");
+            assert!(!visible(350, 25), "above the card");
+            assert!(!visible(350, 430), "below the card");
+            assert!(visible(420, 230));
+            assert!(!visible(190, 175) && !visible(318, 175), "menus");
+            assert!(!visible(582, 97), "native button");
+            assert!(!visible(360, 380), "native player");
+            assert!(visible(135, 324), "outside rounded player");
+        }
+        controls(&mut stage, 128.);
+        stage.finish_sheet(sheet);
+        assert!(visible(360, 380), "old player opening released");
+        assert!(!visible(360, 305), "new player opening kept");
+        controls(&mut stage, 128.);
+        stage.finish_sheet(None);
+        assert!(visible(48, 29), "sheet cleared");
+        assert!(!visible(360, 305) && !visible(582, 97), "controls remain cut out");
+        stage.finish_menus();
+        assert!(stage.applied.is_none() && visible(360, 305));
+
+        assert!(stage.set_bounds(WebViewBounds::new(143, 101, 650, 460)));
+        stage.finish_sheet(sheet);
+        assert!(visible(1, 1), "translate before clipping, no invented corner");
+        assert!(!visible(566, 370), "actual lower right corner");
+        assert!(visible(540, 220) && !visible(590, 220));
+        for empty in [
+            MenuShape::sheet(Some((RectF::new(0., 0., 25., 25.), 10.)), dpi),
+            MenuShape::sheet(Some((RectF::new(93.2, 80., 0., 62.), 31.)), dpi),
+            MenuShape::sheet(Some((card, 18.)), f32::NAN),
+        ] {
+            stage.finish_sheet(empty);
+            assert!(!visible(1, 1) && !visible(300, 250), "empty does not mean unclipped");
+        }
+        stage.finish_sheet(None);
+        assert!(visible(1, 1) && visible(300, 250));
+        assert_eq!(stage.hwnd(), hwnd.0 as isize);
+    }
+
+    #[test]
+    fn webview_overlay_fullscreen_retains_the_composition_target_and_client_size() {
+        use crate::d2d_renderer::D2DRenderer;
+        use crate::theme::Color;
+        let parent = HiddenPlayer::new();
+        let mut r = D2DRenderer::new_for_player(parent.0, 640, 360, 2.25).unwrap();
+        let reserve = crate::player_surface_height((640, 360), (640, 400), 2.25, true);
+        assert_eq!(reserve, 400);
+        r.resize_player(640, 360, 2.25, reserve);
+        if !r.premultiplied_swapchain {
+            assert_eq!(unsafe { r.swap_chain.GetDesc1().unwrap() }.Height, 360);
+            return;
+        }
+        let surface = r.target_bitmap.clone().unwrap();
+        for h in [400, 360, 400, 360, 400, 360] {
+            r.resize_player(640, h, 2.25, reserve);
+            assert_eq!(r.target_bitmap.as_ref(), Some(&surface));
+            assert_eq!(unsafe { r.swap_chain.GetDesc1().unwrap() }.Height, 400);
+            assert_eq!(r.height_px, h);
+            r.begin_draw(Color::rgba(23, 32, 51, 1.0));
+            unsafe { r.dc.EndDraw(None, None).unwrap() };
+            let (w, height, data) = r.readback_backbuffer_bgra().unwrap();
+            assert_eq!((w, height), (640, h));
+            assert!(data.chunks_exact(4).all(|pixel| pixel == [51, 32, 23, 255]));
+        }
+        drop(surface);
+        r.resize(480, 320, 1.0);
+        assert_eq!(unsafe { r.swap_chain.GetDesc1().unwrap() }.Height, 320);
+    }
+
+    #[test]
+    fn webview_overlay_folia_transmits_live_background_only_above_opaque_backing() {
+        use crate::d2d_renderer::{D2DRenderer, GlassBtnVariant};
+        use crate::theme::Color;
+        let parent = HiddenPlayer::new();
+        let mut r = D2DRenderer::new_for_player(parent.0, 960, 540, 2.25).unwrap();
+        let owner = parent.0.0 as isize;
+        if !r.premultiplied_swapchain {
+            r.begin_stage_frame(owner, true);
+            assert!(!r.reveal_live_stage());
+            return;
+        }
+        let surface = r.target_bitmap.clone().unwrap();
+        for _ in 0..3 {
+            r.begin_stage_frame(owner, true);
+            assert!(r.composes_above_children);
+            r.begin_draw(Color::rgb(19, 19, 22));
+            assert!(r.reveal_live_stage());
+            let button = RectF::new(10., 10., 34., 34.);
+            let bar = RectF::new(44., 160., 336., 62.);
+            r.record_stage_lens(button, 17.);
+            r.record_stage_lens(bar, 31.);
+            r.draw_liquid_glass_floating_button(button, 17., GlassBtnVariant::Regular,
+                false, false, (-9., -9.), false);
+            r.draw_player_bar_glass(bar, 31., false, None);
+            assert_eq!(r.sync_stage_lenses(true).len(), 2);
+            unsafe { r.dc.EndDraw(None, None).unwrap() };
+            let (w, _, raw) = r.readback_backbuffer_bgra().unwrap();
+            let alpha = |x: usize, y: usize| raw[4*(y*w as usize+x)+3];
+            for (x,y) in [(61,61), (477,430)] {
+                let a = alpha(x,y);
+                assert!((20..225).contains(&a), "lens at {x},{y} alpha {a}");
+            }
+            assert_eq!(alpha(480,250), 0);
+            r.begin_stage_frame(owner, true);
+            r.begin_draw(Color::rgb(19, 19, 22));
+            assert!(r.reveal_live_stage());
+            assert!(r.sync_stage_lenses(false).is_empty());
+            r.end_draw_and_present(false);
+            assert!(r.composes_above_children);
+            r.begin_stage_frame(owner, false);
+            assert!(!r.reveal_live_stage());
+            assert!(r.composes_above_children, "retain the backing through dismissal");
+            r.begin_draw(Color::rgb(19, 19, 22));
+            r.end_draw_and_present(false);
+            assert!(!r.composes_above_children);
+            assert_eq!(r.target_bitmap.as_ref(), Some(&surface));
+        }
     }
 
     #[test]

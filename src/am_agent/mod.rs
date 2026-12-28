@@ -263,6 +263,16 @@ pub fn get_saved_volume() -> f64 {
 mod gapless;
 #[cfg(target_os = "windows")]
 pub(crate) use gapless::gapless_lyrics_delay_sec;
+#[cfg(target_os = "windows")]
+pub(crate) fn on_output_advanced() {
+    // An output heartbeat and a Playing callback can arrive in either order.
+    // Both go through the same item and continuity checks.
+    gapless::try_promote();
+}
+#[cfg(target_os = "windows")]
+mod lyric_cursor;
+#[cfg(target_os = "windows")]
+pub(crate) use lyric_cursor::LyricOutputClock;
 mod manual_seek;
 pub use manual_seek::{notify_optimistic_seek, SeekIntent};
 #[cfg(target_os = "windows")]

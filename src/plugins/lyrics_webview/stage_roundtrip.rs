@@ -20,6 +20,561 @@ use windows::Win32::UI::WindowsAndMessaging::{
 // The ignored checks observe the process-wide live instance counters.
 static SERIAL: Mutex<()> = Mutex::new(());
 
+#[test]
+#[ignore = "requires an isolated AM_LIGHT_TEST_FOLIA_HTML public bundle"]
+fn folia_webview2_offscreen_prewarm_sleep_and_resume() {
+    prewarm_sleep_and_resume("classic", WebViewBounds::new(0, 58, 1280, 585), FoliaDisplay::default(), false);
+}
+
+#[test]
+#[ignore = "requires an isolated AM_LIGHT_TEST_FOLIA_HTML public bundle"]
+fn folia_webview2_offscreen_prewarm_interrupted_by_open() {
+    prewarm_sleep_and_resume("classic", WebViewBounds::new(0, 58, 1280, 585), FoliaDisplay::default(), true);
+}
+
+#[test]
+#[ignore = "requires an isolated AM_LIGHT_TEST_FOLIA_HTML public bundle"]
+fn folia_webview2_offscreen_prewarm_partita_latent_4k() {
+    let display = serde_json::from_value(serde_json::json!({
+        "local-folia-display-2": r#"{"mode":"partita","opts":{"bg":"latent","background":true}}"#
+    })).unwrap();
+    prewarm_sleep_and_resume("partita", WebViewBounds::new(0, 0, 3840, 2160), display, false);
+}
+
+// Observe only the two real Paper Shader instances in this disposable page.
+// Never acquire a context, request a draw or read back pixels on their behalf.
+#[test]
+#[ignore = "requires AM_LIGHT_TEST_SANDBOX=1 and an isolated AM_LIGHT_TEST_FOLIA_HTML public bundle"]
+fn folia_webview2_offscreen_latent_both_draws_after_wake_fullscreen_and_track() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let display: FoliaDisplay = serde_json::from_value(serde_json::json!({
+        "local-folia-display-2": r#"{"mode":"partita","opts":{"bg":"latent","background":true,"quality":"native"}}"#,
+        "latent_background_tuning": r#"{"displayMode":"both","dynamicOnlyInPlayer":true,"ditheringOpacity":0.55}"#
+    })).unwrap();
+    let files = public_fixture_with(r#"<script>
+    (() => {
+      const draws = new WeakMap();
+      let epoch = 0, sequence = 0, last = 0, expectHide = false;
+      function observe() {
+        const pair = {};
+        for (const node of document.querySelectorAll("main.scene [data-paper-shader]")) {
+          const mount = node.paperShaderMount;
+          const gl = mount?.gl, uniforms = mount?.uniformLocations;
+          const kind = uniforms?.u_pxSize ? "pixel" : uniforms?.u_distortion ? "mesh" : null;
+          if (!kind || !gl || mount.hasBeenDisposed) continue;
+          pair[kind] = mount;
+          if (draws.has(gl)) continue;
+          const sample = {epoch:-1, sequence:0};
+          draws.set(gl, sample);
+          const draw = gl.drawArrays;
+          gl.drawArrays = function(mode, first, count) {
+            const result = draw.apply(this, arguments);
+            if (!document.hidden && count > 0 && !this.isContextLost() &&
+                this.getParameter(this.CURRENT_PROGRAM) === mount.program &&
+                this.getError() === this.NO_ERROR) {
+              sample.epoch = epoch;
+              sample.sequence = ++sequence;
+              sample.width = this.drawingBufferWidth;
+              sample.height = this.drawingBufferHeight;
+            }
+            return result;
+          };
+        }
+        return pair;
+      }
+      new MutationObserver(observe).observe(document.body, {
+        subtree:true, childList:true, attributes:true, attributeFilter:["data-paper-shader"]
+      });
+      observe();
+      document.addEventListener("visibilitychange", () => {
+        if (!document.hidden) return;
+        ++epoch;
+        if (expectHide) {
+          expectHide = false;
+          window.chrome.webview.postMessage({cmd:"folia_handwriting",enabled:false});
+        }
+      });
+      window.AMLyrics.onClock(c => {
+        const step = c.anchorPosMs / 1000;
+        if (![1,2,3,4,4.5,5,6,7].includes(step) || step <= last) return;
+        last = step;
+        const start = performance.now();
+        let baseline;
+        function check() {
+          const main = document.querySelector("main.scene");
+          const scene = main?.querySelector("[data-visualizer-style=partita]:not([inert])");
+          const full = document.documentElement.dataset.amFullscreen === "true";
+          const ready = !document.hidden && scene && full === (step === 2) &&
+            main.dataset.paused === String(c.paused) &&
+            (step !== 7 || scene.textContent.includes("Bravo"));
+          // Playing requires a new draw after the scene change. A paused page
+          // may hold one frame, but it must belong to this visible interval.
+          if (ready && baseline === undefined) baseline = c.playing ? sequence : 0;
+          const {pixel, mesh} = observe();
+          let mask = ready ? 1 : 0;
+          if (pixel && mesh && pixel.gl !== mesh.gl) mask |= 2;
+          for (const [mount, valid, drawn] of [[pixel,4,16],[mesh,8,32]]) {
+            if (!mount) continue;
+            const gl = mount.gl, canvas = gl.canvas, sample = draws.get(gl);
+            if (!canvas.isConnected || !canvas.clientWidth || !canvas.clientHeight ||
+                !canvas.width || !canvas.height || canvas.width !== gl.drawingBufferWidth ||
+                canvas.height !== gl.drawingBufferHeight || gl.isContextLost() || !mount.program ||
+                !gl.getProgramParameter(mount.program, gl.LINK_STATUS)) continue;
+            mask |= valid;
+            if (sample.epoch === epoch && sample.sequence > baseline &&
+                sample.width === canvas.width && sample.height === canvas.height) mask |= drawn;
+          }
+          if (mask !== 63 && performance.now() - start < 7000) {
+            requestAnimationFrame(check);
+            return;
+          }
+          expectHide = step === 4;
+          // Only this test's isolated host receives these diagnostic bits.
+          window.chrome.webview.postMessage({cmd:"seek", ms:mask});
+        }
+        requestAnimationFrame(check);
+      });
+    })();
+    </script>"#);
+    let parent = HiddenParent::new();
+    let hwnd = parent.0.0 as isize;
+    let mut host = LyricsWebViewHost::new();
+    let spec = || WebViewPluginSpec::Directory {
+        plugin_id: FOLIA_WEBVIEW_PLUGIN_ID.into(),
+        root_dir: files.root.clone(),
+        entry: "index.html".into(),
+    };
+    let large = WebViewBounds::new(0, 0, 1280, 720);
+    let small = WebViewBounds::new(0, 0, 960, 540);
+    let clock = |pos, playing| {
+        WebViewClockState::for_stage(pos, 10., playing, 60, FOLIA_WEBVIEW_PLUGIN_ID, false)
+    };
+    let song = |host: &mut LyricsWebViewHost, title: &str| {
+        host.push_track(WebViewTrackState {
+            title: title.into(), duration_ms: 10000., ..Default::default()
+        });
+        let mut doc = fixture();
+        if title == "Second" {
+            for line in &mut doc.lines {
+                line.text = "Bravo".into();
+                line.words[0].text = line.text.clone();
+            }
+        }
+        host.push_lyrics_payload(&doc);
+    };
+    assert!(host.prewarm_folia(hwnd, large, spec(), false, &display));
+    let state = Arc::clone(&host.session.as_ref().unwrap().bridge.shared.fullscreen);
+    let cycle = state.cycle.get().unwrap();
+    let asleep = || {
+        assert!(!cycle.failed.load(Ordering::Acquire));
+        cycle.suspended.load(Ordering::Acquire)
+    };
+    pump_until("mixed background prewarm", asleep);
+    let browser = host.browser_pid().unwrap();
+    let child = unsafe { GetWindow(parent.0, GW_CHILD) }.unwrap();
+    let mount = |host: &mut LyricsWebViewHost, bounds, full| {
+        let waking = host.is_parked();
+        host.mount_with_display(hwnd, bounds, spec(), false, &display, full);
+        host.set_visible(true);
+        if waking {
+            song(host, "First");
+            host.push_clock(if cycle.generation() == 2 { clock(0.25, true) } else { clock(4.75, false) });
+            host.present_folia_frame();
+        }
+        pump_until("mixed background visible", || {
+            assert!(!cycle.failed.load(Ordering::Acquire));
+            host.poll_state();
+            cycle.shown() && stage_matches(parent.0, child, bounds)
+        });
+        assert_eq!(host.browser_pid(), Some(browser));
+    };
+    let probe = |host: &mut LyricsWebViewHost, label: &str, pos, playing| {
+        host.push_clock(clock(pos, playing));
+        pump_until(label, || {
+            assert!(!cycle.failed.load(Ordering::Acquire));
+            let commands = host.drain_commands();
+            if commands.is_empty() { return false; }
+            assert_eq!(commands, [WebViewLyricsCommand::SeekMs(63.)],
+                "{label}: mask 1=scene 2=distinct 4/8=pixel/mesh live 16/32=pixel/mesh drawn");
+            true
+        });
+    };
+    mount(&mut host, large, false);
+    probe(&mut host, "first playing frame", 1., true);
+    mount(&mut host, large, true);
+    probe(&mut host, "fullscreen", 2., true);
+    mount(&mut host, small, false);
+    probe(&mut host, "restored size", 3., true);
+    probe(&mut host, "paused", 4., false);
+    host.set_visible(false);
+    wait_ack(&mut host, false);
+    host.set_visible(true);
+    probe(&mut host, "paused controller visible again", 4.5, false);
+    assert!(host.park_folia());
+    pump_until("mixed background suspend", asleep);
+    mount(&mut host, small, false);
+    probe(&mut host, "paused wake", 5., false);
+    probe(&mut host, "playback resumed", 6., true);
+    song(&mut host, "Second");
+    probe(&mut host, "new song", 7., true);
+    stress_close(&mut host);
+}
+
+fn paused_word_document(rows: usize, prefix: &str) -> WebViewLyricsPayload {
+    let mut doc = fixture();
+    doc.lines.clear();
+    for i in 0..rows {
+        let start_ms = i as f64 * 7200.;
+        let words: Vec<_> = [format!("{prefix}{i} "), "Another ".into(), "synthetic ".into(),
+            "row ".into(), "of ".into(), "timed ".into(), "words ".into(), "here".into()]
+            .into_iter().enumerate().map(|(j, text)| WebViewLyricWord {
+                start_ms: start_ms + j as f64 * 900.,
+                end_ms: start_ms + (j+1) as f64 * 900.,
+                text, emphasized: false,
+            }).collect();
+        doc.lines.push(WebViewLyricLine {
+            start_ms, end_ms: start_ms + 7200., text: words.iter().map(|w| w.text.as_str()).collect(),
+            vocal_part: "main".into(), words, ..Default::default()
+        });
+    }
+    doc
+}
+
+// Reopen at the same paused position on the same song, then switch while
+// parked. Timing is diagnostic. Correctness requires real canvas identity
+// across reopens and the replacement of both old layers on the next song.
+#[test]
+#[ignore = "requires an isolated AM_LIGHT_TEST_FOLIA_HTML public bundle"]
+fn folia_webview2_offscreen_prewarm_paused_same_song_reopen() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let display = serde_json::from_value(serde_json::json!({
+        "local-folia-display-2": r#"{"mode":"partita","opts":{"bg":"latent","quality":"native","background":true}}"#,
+        "latent_background_tuning": r#"{"displayMode":"both","dynamicOnlyInPlayer":true,"overlayOpacity":0.2}"#
+    })).unwrap();
+    let files = public_fixture_with(r#"<script>
+    (() => {
+      let first, blank = false;
+      window.AMLyrics.onTrack(t => { if (first && !t.foliaWake) blank = true; });
+      window.AMLyrics.onLyrics(d => { if (first && !d.foliaWake) blank = true; });
+      window.AMLyrics.onClock(c => {
+        if (!c.foliaWake || c.anchorPosMs < 27700) return;
+        const main = document.querySelector("main.scene");
+        const active = main?.querySelector("[data-visualizer-style=partita]:not([inert])");
+        const layers = [...document.querySelectorAll("main.scene [data-paper-shader] canvas")];
+        first ??= layers;
+        const changed = c.foliaWake === 8;
+        const ok = !blank && !document.hidden && main?.dataset.paused === "true" &&
+          main.dataset.active === "3" && active?.textContent.includes(changed ? "Fresh3" : "Probe3") &&
+          !active.textContent.includes(changed ? "Probe3" : "Fresh3") &&
+          layers.length === 2 && layers.every(canvas => canvas.width && canvas.height &&
+            !canvas.getContext("webgl2").isContextLost()) &&
+          (changed ? first.every(canvas => !canvas.isConnected)
+                   : first.every((canvas,i) => layers[i] === canvas));
+        window.chrome.webview.postMessage({cmd:"folia_handwriting",enabled:!!ok});
+      });
+    })();
+    </script>"#);
+    let parent = HiddenParent::with_size(3840, 2052);
+    let hwnd = parent.0.0 as isize;
+    let bounds = WebViewBounds::new(0, 0, 3840, 2160);
+    let spec = || WebViewPluginSpec::Directory {
+        plugin_id: FOLIA_WEBVIEW_PLUGIN_ID.into(),
+        root_dir: files.root.clone(),
+        entry: "index.html".into(),
+    };
+    let mut host = LyricsWebViewHost::new();
+    assert!(host.prewarm_folia(hwnd, bounds, spec(), false, &display));
+    let state = Arc::clone(&host.session.as_ref().unwrap().bridge.shared.fullscreen);
+    let cycle = state.cycle.get().unwrap();
+    let clock = |pos| WebViewClockState::for_stage(pos, 345.6, false, 160, FOLIA_WEBVIEW_PLUGIN_ID, false);
+    let before = paused_word_document(48, "Probe");
+    let after = paused_word_document(48, "Fresh");
+    for id in [2, 4, 6, 8] {
+        pump_until("suspended, socket closed", || {
+            assert!(!cycle.failed.load(Ordering::Acquire));
+            cycle.suspended.load(Ordering::Acquire) &&
+                host.session.as_ref().unwrap().bridge.ws_client_count() == 0
+        });
+        let idle = Instant::now();
+        pump_until("paused idle interval", || {
+            assert!(cycle.suspended.load(Ordering::Acquire) && !state.visible_frame());
+            idle.elapsed() >= Duration::from_millis(820)
+        });
+        let start = Instant::now();
+        host.mount_with_display(hwnd, bounds, spec(), false, &display, false);
+        assert_eq!(cycle.generation(), id);
+        host.set_visible(true);
+        host.push_track(WebViewTrackState {
+            title: if id == 8 { "Next" } else { "Same" }.into(),
+            artist: "Fixture".into(), duration_ms: 345600., ..Default::default()
+        });
+        host.push_lyrics_payload(if id == 8 { &after } else { &before });
+        host.push_clock(clock(27.666));
+        host.present_folia_frame();
+        pump_until("paused 4K reopen", || {
+            assert!(!cycle.failed.load(Ordering::Acquire));
+            host.poll_state();
+            cycle.shown()
+        });
+        let show = start.elapsed();
+        host.push_clock(clock(27.75));
+        wait_ack(&mut host, true);
+        eprintln!("Folia paused 4K generation={id} show={show:?} DOM={:?}", start.elapsed());
+        if id != 8 { assert!(host.park_folia()); }
+    }
+    stress_close(&mut host);
+}
+
+// Use an actual suspended WebView with a full synthetic document. No catalog,
+// application window, player or model directory participates in this test.
+#[test]
+#[ignore = "requires an isolated AM_LIGHT_TEST_FOLIA_HTML public bundle"]
+fn folia_webview2_offscreen_prewarm_paused_word_document() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let display = serde_json::from_value(serde_json::json!({
+        "local-folia-display-2": r#"{"mode":"partita","opts":{"bg":"latent","background":true}}"#
+    })).unwrap();
+    let files = public_fixture_with(r#"<script>
+    (() => {
+      let start, old, packet, layout, frame1, frame2, effects;
+      const elapsed = () => performance.now() - start;
+      const current = () => document.querySelector('[data-visualizer-style=partita]:not([inert])');
+      const observe = new MutationObserver(() => {
+        if (!start || layout !== undefined) return;
+        const node = current();
+        if (!node || node === old || !node.textContent.includes("Probe20")) return;
+        layout = elapsed();
+        effects = document.querySelectorAll("[data-paper-shader] canvas").length;
+        requestAnimationFrame(() => {
+          frame1 = elapsed();
+          requestAnimationFrame(() => { frame2 = elapsed(); });
+        });
+      });
+      window.chrome.webview.addEventListener("message", ({data}) => {
+        if (data?.type === "am-folia-park") old = current();
+        if (data?.type === "am-folia-wake") {
+          start = performance.now();
+          observe.observe(document.body, {subtree: true, childList: true});
+        }
+      });
+      window.AMLyrics.onLyrics(doc => { if (doc.foliaWake) packet = elapsed(); });
+      window.AMLyrics.onClock(c => {
+        if (!c.foliaWake || c.anchorPosMs < 147350) return;
+        observe.disconnect();
+        const main = document.querySelector("main.scene");
+        const ok = main?.dataset.active === "20" && main.dataset.paused === "true" &&
+          current()?.textContent.includes("Probe20") && !old?.isConnected;
+        // The isolated test host consumes these numbers locally as timings.
+        for (const ms of [packet, layout, frame1, frame2, effects, elapsed()]) {
+          window.chrome.webview.postMessage({cmd:"seek", ms:ms ?? 0});
+        }
+        window.chrome.webview.postMessage({cmd:"folia_handwriting",enabled:!!ok});
+      });
+    })();
+    </script>"#);
+    let parent = HiddenParent::with_size(3840, 2052);
+    let hwnd = parent.0.0 as isize;
+    let bounds = WebViewBounds::new(0, 0, 3840, 2160);
+    let spec = || WebViewPluginSpec::Directory {
+        plugin_id: FOLIA_WEBVIEW_PLUGIN_ID.into(),
+        root_dir: files.root.clone(),
+        entry: "index.html".into(),
+    };
+    let mut host = LyricsWebViewHost::new();
+    let doc = paused_word_document(26, "Probe");
+    assert!(host.prewarm_folia(hwnd, bounds, spec(), false, &display));
+    let state = Arc::clone(&host.session.as_ref().unwrap().bridge.shared.fullscreen);
+    let cycle = state.cycle.get().unwrap();
+    pump_until("4K prime and suspend", || {
+        assert!(!cycle.failed.load(Ordering::Acquire));
+        cycle.suspended.load(Ordering::Acquire) &&
+            host.session.as_ref().unwrap().bridge.ws_client_count() == 0
+    });
+    let idle_ms = std::env::var("AM_LIGHT_TEST_FOLIA_IDLE_MS").ok()
+        .and_then(|s| s.parse::<u64>().ok()).unwrap_or(9600).min(30_000);
+    // Each message-pump deadline is 15 s. Keep longer suspension trials
+    // within that bound without extending the timeout of unrelated tests.
+    let sleep = Instant::now();
+    let duration = Duration::from_millis(idle_ms);
+    while sleep.elapsed() < duration {
+        let until = duration.min(sleep.elapsed() + Duration::from_secs(10));
+        pump_until("suspended idle interval", || {
+            assert!(cycle.suspended.load(Ordering::Acquire) && !state.visible_frame());
+            sleep.elapsed() >= until
+        });
+    }
+    assert_eq!(cycle.stroke_requests.load(Ordering::Acquire), 0);
+    let start = Instant::now();
+    host.mount_with_display(hwnd, bounds, spec(), false, &display, false);
+    host.set_visible(true);
+    host.push_track(WebViewTrackState {
+        title: "Anonymous".into(), artist: "Fixture".into(), duration_ms: 187200., ..Default::default()
+    });
+    host.push_lyrics_payload(&doc);
+    let clock = |sec| WebViewClockState::for_stage(sec, 187.2, false, 160, FOLIA_WEBVIEW_PLUGIN_ID, false);
+    host.push_clock(clock(147.302));
+    host.present_folia_frame();
+    pump_until("current word-synced document", || {
+        assert!(!cycle.failed.load(Ordering::Acquire));
+        host.poll_state();
+        cycle.shown()
+    });
+    let show = start.elapsed();
+    host.push_clock(clock(147.4));
+    let mut timings = Vec::new();
+    pump_until("probe word and timings", || {
+        for cmd in host.drain_commands() {
+            match cmd {
+                WebViewLyricsCommand::SeekMs(ms) => timings.push(ms),
+                WebViewLyricsCommand::FoliaHandwriting(true) => return true,
+                other => panic!("unexpected probe result {other:?}, timings {timings:?}"),
+            }
+        }
+        false
+    });
+    assert_eq!(timings.len(), 6);
+    eprintln!("Folia word probe idle_ms={idle_ms} show={show:?} [lyrics,layout,raf1,raf2,canvases,ack]={timings:.1?}");
+    stress_close(&mut host);
+}
+
+fn prewarm_sleep_and_resume(mode: &str, bounds: WebViewBounds, display: FoliaDisplay, interrupt: bool) {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let files = public_fixture_with(&r#"<script>
+    (() => {
+      // Attempts from a sleeping/preparing page must not reach the transport.
+      window.chrome.webview.postMessage({cmd:"next"});
+      let warmLayer, badPrime = false;
+      window.AMLyrics.onLyrics(doc => {
+        if (doc.foliaPrime) badPrime ||= doc.lines?.length !== 1 || doc.lines[0].text !== "\u200b";
+      });
+      document.addEventListener("visibilitychange", () => {
+        if (document.hidden) warmLayer = document.querySelector("[data-visualizer-style]:not([inert])");
+      });
+      window.AMLyrics.onClock(c => {
+        if (!c.foliaWake) return;
+        const second = c.anchorPosMs > 5000;
+        const expected = second ? "Omega" : "Alpha";
+        const acknowledge = () => {
+          const main = document.querySelector("main.scene");
+          if (!badPrime && !warmLayer?.isConnected && !document.hidden &&
+              main?.dataset.mode === "TEST_MODE" && main.dataset.paused === "true" &&
+              main.dataset.active === String(Number(second)) &&
+              main.querySelector("[data-visualizer-style=TEST_MODE]:not([inert])")?.textContent.includes(expected) &&
+              ("TEST_MODE" !== "partita" || main.querySelector("[data-paper-shader] canvas"))) {
+            window.chrome.webview.postMessage({cmd:"folia_handwriting",enabled:second});
+          }
+        };
+        // Ask again after the input gate opens. Only the second test packet
+        // for this wake is sent after the actual HWND has become visible.
+        acknowledge();
+      });
+    })();
+    </script>"#.replace("TEST_MODE", mode));
+    let parent = HiddenParent::with_size(bounds.width, bounds.height.max(720));
+    let hwnd = parent.0.0 as isize;
+    let mut host = LyricsWebViewHost::new();
+    let spec = || WebViewPluginSpec::Directory {
+        plugin_id: FOLIA_WEBVIEW_PLUGIN_ID.into(),
+        root_dir: files.root.clone(),
+        entry: "index.html".into(),
+    };
+    let start = Instant::now();
+    assert!(host.prewarm_folia(hwnd, bounds, spec(), false, &display));
+    let profile = host.user_data_dir().unwrap().to_owned();
+    let state = Arc::clone(&host.session.as_ref().unwrap().bridge.shared.fullscreen);
+    let cycle = state.cycle.get().unwrap();
+    pump_until("initial Folia DOM", || {
+        assert!(!cycle.failed.load(Ordering::Acquire));
+        cycle.dom.load(Ordering::Acquire)
+    });
+    let child = unsafe { GetWindow(parent.0, GW_CHILD) }.unwrap();
+    let shown = || unsafe { GetWindowLongPtrW(child, GWL_STYLE) } & WS_VISIBLE.0 as isize != 0;
+    let wait_sleep = |host: &LyricsWebViewHost| {
+        assert!(host.has_session() && host.is_parked() && !host.is_mounted());
+        assert!(!host.is_mounting() && !host.folia_presented());
+        pump_until("WebView2 TrySuspend", || {
+            assert!(!cycle.failed.load(Ordering::Acquire), "suspend rejected");
+            if cycle.generation() == 1 {
+                assert!(!shown() && !state.accepts_controls() && !state.visible_frame());
+            }
+            cycle.suspended.load(Ordering::Acquire)
+                && host.session.as_ref().unwrap().bridge.ws_client_count() == 0
+        });
+        assert_eq!(cycle.stroke_requests.load(Ordering::Acquire), 0);
+        assert!(!state.accepts_controls());
+    };
+    if interrupt {
+        // Activate while the synthetic scene is still awaiting animation
+        // frames. No first park or suspend may hold back the real snapshot.
+        assert!(!cycle.primed.load(Ordering::Acquire));
+        assert!(!cycle.suspended.load(Ordering::Acquire));
+        eprintln!("Folia opening during prewarm at {:?}", start.elapsed());
+    } else {
+        wait_sleep(&host);
+        assert!(cycle.primed.load(Ordering::Acquire));
+        assert_eq!(cycle.hidden.load(Ordering::Acquire), 1);
+        eprintln!("Folia prewarmed and suspended in {:?}", start.elapsed());
+    }
+    assert!(!shown());
+    let browser = host.browser_pid().unwrap();
+    for (n, second) in [false, true, false].into_iter().enumerate() {
+        let started = Instant::now();
+        assert!(host.can_reuse(hwnd, &spec()));
+        host.mount_with_display(hwnd, bounds, spec(), false, &display, false);
+        assert!(host.is_mounted() && !host.is_parked() && !host.folia_presented());
+        assert!(host.drain_commands().is_empty());
+        host.set_visible(false);
+        let clock = || WebViewClockState::for_stage(
+            if second { 6.5 } else { 1.5 }, 10., false, 60, FOLIA_WEBVIEW_PLUGIN_ID, false);
+        host.push_track(WebViewTrackState {
+            title: format!("Anonymous {n}"), duration_ms: 10000., ..Default::default()
+        });
+        host.push_lyrics_payload(&fixture());
+        host.present_folia_frame();
+        assert!(!host.folia_presented() && !shown());
+        host.push_clock(clock());
+        host.present_folia_frame();
+        host.present_folia_frame();
+        pump_until("current Folia layout", || {
+            assert!(!cycle.failed.load(Ordering::Acquire));
+            assert!(!shown());
+            host.poll_state();
+            host.folia_presented()
+        });
+        let primed = started.elapsed();
+        host.set_visible(true);
+        pump_until("visible Folia child", || stage_matches(parent.0, child, bounds) && cycle.shown());
+        let visible = started.elapsed();
+        if interrupt && n == 0 {
+            assert!(!cycle.primed.load(Ordering::Acquire));
+            assert_eq!(cycle.hidden.load(Ordering::Acquire), 0);
+        }
+        host.push_clock(clock());
+        wait_ack(&mut host, second);
+        eprintln!("Folia {mode} reuse {n}: frame={primed:?}, show={visible:?}, DOM={:?}", started.elapsed());
+        assert_eq!(host.browser_pid(), Some(browser));
+        assert_eq!(host.user_data_dir(), Some(profile.as_path()));
+        assert!(host.park_folia());
+        assert!(host.park_folia());
+        wait_sleep(&host);
+        assert!(!shown());
+    }
+    for _ in 0..4 {
+        host.mount_with_display(hwnd, bounds, spec(), false, &display, false);
+        host.set_visible(true);
+        assert!(!host.folia_presented());
+        assert!(host.park_folia());
+    }
+    wait_sleep(&host);
+    assert_eq!(host.browser_pid(), Some(browser));
+    stress_close(&mut host);
+    assert!(!host.has_session());
+    pump_until("warm page cleanup", || {
+        active_bridge_server_count() == 0 && active_instance_count() == 0
+            && stage_runner::pump_count() == 0 && !profile.exists()
+    });
+}
+
 // Exercise the real UI store through two disposable WebView profiles. The
 // observer sees every committed scene, including any transient default mode.
 #[test]
@@ -128,6 +683,193 @@ fn folia_webview2_offscreen_preferences_and_fullscreen() {
     });
 }
 
+
+#[test]
+#[ignore = "requires an isolated AM_LIGHT_TEST_FOLIA_HTML public bundle"]
+fn folia_webview2_offscreen_glass_geometry_and_clear() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let files = public_fixture_with(r#"<script>
+    (() => {
+      const nodes = () => [...document.querySelectorAll("body > [data-am-folia-glass]")];
+      let index = 0, full = false, parked = false, woke = false, broken = false;
+      const ack = enabled => window.chrome.webview.postMessage(
+        broken ? {cmd:"prev"} : {cmd:"folia_handwriting", enabled});
+      const near = (actual, expected) => Math.abs(actual * devicePixelRatio - expected) < .2;
+      window.chrome.webview.addEventListener("message", ({data}) => {
+        const list = nodes();
+        if (data?.type === "am-folia-glass") {
+          const count = [6, 1, 0, 6, 6, 1][index++];
+          broken ||= list.length !== count || data.generation !== (woke ? 2 : 0);
+          list.forEach((node, i) => {
+            const bar = i === 0;
+            const [x, y, w, h] = bar ? [66.5, 455.25, 760, 62] : [[23.5, 736, 784, 826, 868][i - 1], 21.5, 34, 34];
+            const box = node.getBoundingClientRect(), style = getComputedStyle(node);
+            broken ||= !near(box.x, x * 2.25 - 25) || !near(box.y, y * 2.25 - 38) ||
+              !near(box.width, w * 2.25) || !near(box.height, h * 2.25) ||
+              !near(parseFloat(style.borderTopLeftRadius), h * 2.25 / 2) ||
+              node.dataset.amFoliaGlass !== (bar ? "player" : "button") ||
+              style.pointerEvents !== "none" || !style.backdropFilter.includes("blur(") ||
+              !style.backdropFilter.includes("saturate(") || !style.backdropFilter.includes("am-glass-light") ||
+              !style.backdropFilter.includes("am-glass-warp-" + node.dataset.amFoliaGlass);
+            if (i === 2 && innerWidth > 555) {
+              const chip = document.querySelector("main.scene .panelAnchor .chip");
+              const picker = chip?.getBoundingClientRect();
+              broken ||= !picker || !near(picker.y, box.y * devicePixelRatio) ||
+                !near(picker.height, box.height * devicePixelRatio) ||
+                !near(box.x - picker.right, 14 * 2.25) ||
+                getComputedStyle(chip).backdropFilter.replace("warp-picker", "warp-button") !== style.backdropFilter;
+            }
+          });
+          ack(count > 0);
+        } else if (data?.type === "am-fullscreen" && full !== data.value) {
+          full = data.value;
+          broken ||= list.length !== 0;
+          ack(!full);
+        } else if (data?.type === "am-folia-park") {
+          parked = list.length === 0;
+        } else if (data?.type === "am-folia-wake") {
+          woke = parked && list.length === 0;
+        }
+      });
+      window.AMLyrics.onClock(c => {
+        if (c.foliaWake === 2 && c.anchorPosMs === 3500) ack(woke && !nodes().length);
+      });
+    })();
+    </script>"#);
+    let parent = HiddenParent::with_size(2304, 1350);
+    let mut host = LyricsWebViewHost::new();
+    let bounds = WebViewBounds::new(25, 38, 2048, 1200);
+    let clock = |pos| WebViewClockState::for_stage(pos, 10., false, 60, FOLIA_WEBVIEW_PLUGIN_ID, false);
+    let open = |host: &mut LyricsWebViewHost| {
+        let spec = WebViewPluginSpec::Directory {
+            plugin_id: FOLIA_WEBVIEW_PLUGIN_ID.into(),
+            root_dir: files.root.clone(),
+            entry: "index.html".into(),
+        };
+        host.mount_with_display(parent.0.0 as isize, bounds, spec, false, &FoliaDisplay::default(), false);
+        host.set_visible(true);
+        host.push_track(WebViewTrackState { title: "Anonymous".into(), duration_ms: 10000., ..Default::default() });
+        host.push_lyrics_payload(&fixture());
+        host.push_clock(clock(1.5));
+        host.present_folia_frame();
+        pump_until("visible glass test scene", || {
+            host.poll_state();
+            host.session.as_ref().unwrap().bridge.shared.fullscreen.cycle.get().unwrap().shown()
+        });
+    };
+    open(&mut host);
+    let mut rects = vec![(RectF::new(66.5, 455.25, 760., 62.), 31.)];
+    for x in [23.5, 736., 784., 826., 868.] {
+        rects.push((RectF::new(x, 21.5, 34., 34.), 17.));
+    }
+    for len in [6, 1, 0, 6] {
+        host.set_folia_glass(&rects[..len], 2.25);
+        wait_ack(&mut host, len != 0);
+        host.set_folia_glass(&rects[..len], 2.25); // Publishing again must be a no-op.
+    }
+    host.set_fullscreen(true);
+    wait_ack(&mut host, false);
+    host.set_folia_glass(&rects, 2.25);
+    host.set_fullscreen(false);
+    wait_ack(&mut host, true);
+    host.set_folia_glass(&rects, 2.25);
+    wait_ack(&mut host, true);
+    assert!(host.park_folia());
+    pump_until("glass test suspension", || {
+        host.session.as_ref().unwrap().bridge.shared.fullscreen.cycle.get().unwrap()
+            .suspended.load(Ordering::Acquire)
+    });
+    host.set_folia_glass(&rects, 2.25);
+    open(&mut host);
+    host.push_clock(clock(3.5));
+    wait_ack(&mut host, true);
+    host.set_folia_glass(&rects[..1], 2.25);
+    wait_ack(&mut host, true);
+    stress_close(&mut host);
+}
+
+#[test]
+#[ignore = "requires an isolated AM_LIGHT_TEST_FOLIA_HTML public bundle"]
+fn folia_webview2_offscreen_maximized_keeps_scene_and_canvas_across_fullscreen() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let parent = HiddenParent::new();
+    let mut host = LyricsWebViewHost::new();
+    let display: FoliaDisplay = serde_json::from_value(serde_json::json!({
+        "local-folia-display-2": r#"{"mode":"partita","opts":{"bg":"latent","background":true}}"#
+    })).unwrap();
+    let files = public_fixture_with(r#"<script>
+    (() => {
+      let root, layer, width, height, broken = false, sent, checking = false;
+      addEventListener('resize', () => { if (root) broken = true; });
+      document.addEventListener('visibilitychange', () => { if (root && document.hidden) broken = true; });
+      document.addEventListener('webglcontextlost', () => { broken = true; }, true);
+      function inspect() {
+        const full = document.documentElement.dataset.amFullscreen === 'true';
+        const main = document.querySelector('main.scene');
+        const scene = main?.querySelector('[data-visualizer-style=partita]:not([inert])');
+        if (!scene?.firstElementChild || main.dataset.active !== '0' || checking ||
+            main.querySelector('.panelAnchor')?.hidden !== full || sent === full) return;
+        checking = true;
+        requestAnimationFrame(() => requestAnimationFrame(() => {
+          if (!root) { root = main; layer = scene; width = innerWidth; height = innerHeight; }
+          const box = main.getBoundingClientRect();
+          broken ||= main !== root || layer !== scene || !scene.isConnected || innerWidth !== width ||
+            innerHeight !== height || box.x !== 0 || box.y !== 0 ||
+            Math.abs(box.width - width) > 1 || Math.abs(box.height - height) > 1;
+          sent = full;
+          checking = false;
+          window.chrome.webview.postMessage(broken ? {cmd:'prev'} : {cmd:'folia_handwriting',enabled:full});
+        }));
+      }
+      new MutationObserver(inspect).observe(document.documentElement, {
+        subtree:true,childList:true,attributes:true,attributeFilter:['hidden','data-mode','data-active','data-am-fullscreen']
+      });
+      inspect();
+    })();
+    </script>"#);
+    let spec = || WebViewPluginSpec::Directory {
+        plugin_id: FOLIA_WEBVIEW_PLUGIN_ID.into(),
+        root_dir: files.root.clone(),
+        entry: "index.html".into(),
+    };
+    let hwnd = parent.0.0 as isize;
+    let size = WebViewBounds::new(0, 0, 1280, 720);
+    host.mount_with_display(hwnd, size, spec(), false, &display, false);
+    host.set_visible(true);
+    host.push_track(WebViewTrackState { title: "Anonymous".into(), duration_ms: 10000., ..Default::default() });
+    host.push_lyrics_payload(&fixture());
+    host.push_clock(WebViewClockState::for_stage(1.5, 10., false, 160, FOLIA_WEBVIEW_PLUGIN_ID, false));
+    wait_ack(&mut host, false);
+    let child = unsafe { GetWindow(parent.0, GW_CHILD) }.unwrap();
+    pump_until("visible initial scene", || {
+        host.poll_state();
+        stage_matches(parent.0, child, size)
+    });
+    let browser = host.browser_pid().unwrap();
+    for (i, full) in [false, true, false, true, false, true, false].into_iter().enumerate() {
+        assert!(matches!(host.mount_with_display(hwnd, size, spec(), false, &display, full),
+                         WebViewMountState::Mounted { .. }));
+        if !full {
+            host.record_surface(StageSurface::Back, RectF::new(18., 6., 38., 38.), 19., 1.);
+            host.record_surface(StageSurface::WindowControls, RectF::new(1080., 6., 180., 38.), 19., 1.);
+            host.record_surface(StageSurface::Player, RectF::new(260., 610., 760., 62.), 31., 1.);
+        }
+        host.finish_legacy_menus();
+        pump_until("chrome masks without hiding the stage", || {
+            assert!(stage_matches(parent.0, child, size));
+            let hit = |x, y| unsafe {
+                ChildWindowFromPointEx(parent.0, POINT { x, y }, CWP_SKIPDISABLED) == child
+            };
+            hit(640, 1) && hit(640, 719) && hit(2, 640) && hit(36, 25) == full &&
+                hit(1100, 25) == full && hit(640, 640) == full
+        });
+        if i > 0 {
+            wait_ack(&mut host, full);
+        }
+        assert_eq!(host.browser_pid(), Some(browser));
+    }
+    stress_close(&mut host);
+}
 
 #[test]
 #[ignore = "requires an isolated AM_LIGHT_TEST_FOLIA_HTML public bundle"]
@@ -456,6 +1198,10 @@ struct HiddenParent(HWND);
 
 impl HiddenParent {
     fn new() -> Self {
+        Self::with_size(1280, 720)
+    }
+
+    fn with_size(width: i32, height: i32) -> Self {
         assert!(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok());
         let hwnd = unsafe {
             CreateWindowExW(
@@ -465,8 +1211,8 @@ impl HiddenParent {
                 WS_POPUP,
                 -32000,
                 -32000,
-                1280,
-                720,
+                width,
+                height,
                 None,
                 None,
                 None,

@@ -566,12 +566,13 @@ HRESULT STDMETHODCALLTYPE NativeAudioClientProxy::GetDevicePeriod(
 HRESULT STDMETHODCALLTYPE NativeAudioClientProxy::Start() {
         if (ammod::ProcessExiting()) return AUDCLNT_E_SERVICE_NOT_RUNNING;
     HRESULT result = AUDCLNT_E_NOT_INITIALIZED;
+    UINT32 initialPadding{};
     {
         std::lock_guard control(controlMutex_);
         {
             std::lock_guard lock(innerMutex_);
             if (pumpMode_) {
-                result = softwareBuffer_->Start();
+                result = softwareBuffer_->Start(&initialPadding);
                 pumpStarted_ = SUCCEEDED(result) || pumpStarted_;
             }
             else if (inner_) result = inner_->Start();
@@ -585,7 +586,7 @@ HRESULT STDMETHODCALLTYPE NativeAudioClientProxy::Start() {
             }
         }
     }
-    if (callbacks_.onStart) callbacks_.onStart(callbacks_.context, this, result);
+    if (callbacks_.onStart) callbacks_.onStart(callbacks_.context, this, result, initialPadding);
     return result;
 }
 

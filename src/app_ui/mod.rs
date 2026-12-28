@@ -1077,6 +1077,7 @@ pub struct AppUi {
     pub ui_layout: crate::plugins::ui_layout::UiLayoutManager,
     pub lyrics_canvas_host: crate::plugins::lyrics_canvas::LyricsCanvasHost,
     pub lyrics_webview_host: crate::plugins::lyrics_webview::LyricsWebViewHost,
+    folia_session: render_loop::FoliaSession,
     webview_last_plugin_id: String,
     webview_last_track_key: String,
     webview_last_lyrics_key: String,

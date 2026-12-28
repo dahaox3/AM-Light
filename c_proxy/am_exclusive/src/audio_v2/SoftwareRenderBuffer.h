@@ -41,9 +41,12 @@ public:
         if (owner_ == owner) { owner_ = nullptr; reserved_ = 0; }
     }
 
-    HRESULT Start() noexcept {
+    HRESULT Start(UINT32* initialPadding = nullptr) noexcept {
         std::lock_guard lock(mutex_);
         if (running_) return AUDCLNT_E_NOT_STOPPED;
+        // Capture committed frames at the start edge, before a pump tick
+        // can consume a quantum and allow a subsequent render refill.
+        if (initialPadding) *initialPadding = padding_;
         running_ = true;
         return S_OK;
     }

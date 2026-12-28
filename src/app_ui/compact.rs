@@ -747,6 +747,10 @@ impl AppUi {
         safe_band: RectF,
         mut y: f32,
     ) -> f32 {
+        if let Some(chip) = self.apple_search_source_rect(r, 16.0, y, clip.w - 32.0) {
+            self.draw_apple_search_source(r, chip);
+            y = chip.bottom() + 8.0;
+        }
         if self.search_query.trim().is_empty() {
             return self.compact_recent_searches(r, clip, safe_band, y);
         }

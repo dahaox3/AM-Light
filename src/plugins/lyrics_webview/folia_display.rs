@@ -73,6 +73,52 @@ impl FoliaDisplay {
         self.0.is_empty()
     }
 
+    /// The native opening may borrow cover colours only for a background
+    /// that actually uses them. Read just the validated fields, borrowing
+    /// their strings. Nothing is written back to Folia's saved preferences.
+    pub(crate) fn opening_uses_cover(&self) -> bool {
+        #[derive(Default, Deserialize)]
+        #[serde(default, rename_all = "camelCase")]
+        struct Options<'a> {
+            background: Option<bool>,
+            bg: &'a str,
+            cover_color: bool,
+        }
+        #[derive(Deserialize)]
+        struct Main<'a> {
+            mode: &'a str,
+            #[serde(borrow, default)]
+            opts: Options<'a>,
+        }
+        let Some(raw) = self.0.get(MAIN) else {
+            return true; // Folia defaults to Classic with a Latent background.
+        };
+        let Ok(Main { mode, opts }) = serde_json::from_str::<Main<'_>>(raw) else {
+            return false;
+        };
+        if opts.background == Some(false) {
+            return false;
+        }
+        let tuning = |key: &str| {
+            self.0.get(key).and_then(|s| serde_json::from_str::<Value>(s).ok()).unwrap_or_default()
+        };
+        // These styles own their backdrop unless explicitly set to share it.
+        match mode {
+            "still" | "metaphor" | "machi" | "tune" => return false,
+            "miro" if tuning("miro_tuning")["transparent"] != true => return false,
+            "nebbia" if tuning("nebbia_tuning")["behind"] != "backdrop" => return false,
+            _ => {}
+        }
+        match opts.bg {
+            "" | "latent" => true,
+            "common" => opts.cover_color && self.0.get("background_opacity")
+                .and_then(|s| s.parse::<f32>().ok()).is_none_or(|v| v < 1.0),
+            "monet" => tuning("monet_background_tuning")["backgroundSource"] != "uploaded-global",
+            "nomand" => tuning("nomand_background_tuning")["imageSource"] != "uploaded-global",
+            _ => false, // Sora and unknown modes do not imply a cover.
+        }
+    }
+
     fn checked(raw: &Value) -> Option<Self> {
         let values = raw.as_object()?;
         let mut out = BTreeMap::new();
@@ -214,6 +260,39 @@ mod tests {
             "classic_tuning":json!({"wordSpacing":1.25,"avoidOverlap":true}).to_string(),
             "nebbia_tuning":json!({"scenery":[],"render":{"scale":"global"}}).to_string(),
         })
+    }
+
+    #[test]
+    fn folia_display_opening_respects_shared_background_and_saved_sources() {
+        let opening = |mode: &str, opts: Value, mut raw: Value| {
+            raw[MAIN] = json!({"mode": mode, "opts": opts}).to_string().into();
+            let display = FoliaDisplay::checked(&raw).unwrap();
+            let saved = display.clone();
+            let show = display.opening_uses_cover();
+            assert_eq!(display, saved);
+            show
+        };
+        assert!(FoliaDisplay::default().opening_uses_cover());
+        assert!(opening("partita", json!({"static":true}), json!({})));
+        for mode in schema()[MAIN]["mode"].as_array().unwrap() {
+            assert!(!opening(mode.as_str().unwrap(), json!({"background":false}), json!({})));
+        }
+        for mode in ["still", "metaphor", "machi", "tune", "miro", "nebbia"] {
+            assert!(!opening(mode, json!({}), json!({})));
+        }
+        assert!(opening("miro", json!({}), json!({"miro_tuning":r#"{"transparent":true}"#})));
+        assert!(opening("nebbia", json!({}), json!({"nebbia_tuning":r#"{"behind":"backdrop"}"#})));
+        assert!(!opening("classic", json!({"bg":"sora"}), json!({})));
+        assert!(!opening("classic", json!({"bg":"common"}), json!({})));
+        let common = json!({"bg":"common", "coverColor":true});
+        assert!(opening("classic", common.clone(), json!({})));
+        assert!(!opening("classic", common, json!({"background_opacity":"1"})));
+        assert!(!opening("classic", json!({"bg":"monet"}), json!({
+            "monet_background_tuning": r#"{"backgroundSource":"uploaded-global"}"#
+        })));
+        assert!(!opening("classic", json!({"bg":"nomand"}), json!({
+            "nomand_background_tuning": r#"{"imageSource":"uploaded-global"}"#
+        })));
     }
 
     #[test]

@@ -365,6 +365,29 @@ impl AppUi {
                 self.search_results_rev = self.search_results_rev.wrapping_add(1);
                 self.search_focused = true;
             }
+            UiAction::ToggleAppleSearchNetEase => {
+                if self.settings.playback_backend.is_apple_music() {
+                    self.settings.apple_search_include_netease =
+                        !self.settings.apple_search_include_netease;
+                    // Never show dimmed results from the previous scope, even while typing.
+                    self.clear_search_results();
+                    self.search_completed_query.clear();
+                    self.search_error = None;
+                    self.typed_search_route = None;
+                    self.scroll_y = 0.0;
+                    self.scroll_target_y = 0.0;
+                    self.scroll_vel_y = 0.0;
+                    self.backdrop_fp.valid = false;
+                    if self.search_query.trim().is_empty() {
+                        self.cancel_in_flight_search();
+                    } else {
+                        self.dispatch_search(self.search_query.clone());
+                    }
+                    if self.wake_hwnd != 0 {
+                        self.save_settings();
+                    }
+                }
+            }
             UiAction::SetSearchFilter(f) => {
                 self.search_filter = f;
                 self.scroll_y = 0.0;
@@ -6899,14 +6922,9 @@ impl AppUi {
                     self.lyrics_canvas_host.reset_scroll();
                 }
                 if !matches!(engine, LyricsViewEngine::WebView { .. }) || changed {
-                    self.collect_folia_display();
-                    self.lyrics_webview_host.unmount();
+                    self.unmount_lyrics_webview();
+                    self.folia_session = Default::default();
                     self.webview_fallback_notified = None;
-                    self.webview_last_track_key.clear();
-                    self.webview_last_lyrics_key.clear();
-                    self.webview_last_theme_fp = 0;
-                    self.webview_last_clock_push = None;
-                    self.webview_last_audio_push = None;
                 }
                 self.settings.lyrics_view_engine = engine.clone();
                 self.update_viz_subscription();

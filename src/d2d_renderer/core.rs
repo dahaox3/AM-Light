@@ -1266,9 +1266,12 @@ impl D2DRenderer {
                 dcomp_window_opacity_attached: false,
                 premultiplied_swapchain,
                 composes_above_children: above_children && premultiplied_swapchain,
+                #[cfg(feature = "full-app")]
+                stage_layers: Default::default(),
                 needs_dcomp_commit: false,
                 swap_buffer_count,
                 target_bitmap: None,
+                buffer_resizes: 0,
                 crossfade_bmp: None,
                 has_presented_frame: false,
                 modal_blur_cap_bmp: None,
@@ -2602,8 +2605,22 @@ impl D2DRenderer {
     }
 
     pub fn resize(&mut self, width_px: u32, height_px: u32, dpi_scale: f32) {
+        self.resize_player(width_px, height_px, dpi_scale, height_px);
+    }
+
+    // A composition visual is clipped to the HWND. A swap chain attached
+    // directly to an HWND stretches to fit, so only reserve extra space on
+    // the former. Layout and hit testing always use the client dimensions.
+    pub(crate) fn resize_player(
+        &mut self, width_px: u32, height_px: u32, dpi_scale: f32, reserve_height: u32,
+    ) {
         let w = width_px.max(64);
         let h = height_px.max(64);
+        let surface_h = if self.premultiplied_swapchain { reserve_height.max(h) } else { h };
+        let same_surface = self.target_bitmap.as_ref().is_some_and(|bitmap| {
+            let size = unsafe { bitmap.GetPixelSize() };
+            size.width == w && size.height == surface_h
+        });
         let new_scale = dpi_scale.max(1.0);
         let dpi_changed = (new_scale - self.dpi_scale).abs() > 0.01;
         if dpi_changed {
@@ -2691,7 +2708,16 @@ impl D2DRenderer {
         }
         self.dpi_scale = new_scale;
         self.offscreen_base_scale = 1.0;
-        if w == self.width_px && h == self.height_px {
+        if same_surface {
+            if (self.width_px, self.height_px) != (w, h) {
+                self.width_px = w;
+                self.height_px = h;
+                self.corner_cutout_geom = None;
+                self.crossfade_bmp = None;
+                self.invalidate_dirty_history_full();
+                self.invalidate_glass_snapshot_cache();
+                self.live.reset();
+            }
             if dpi_changed {
                 let _ = self.recreate_backbuffer_target();
             } else {
@@ -2790,22 +2816,23 @@ impl D2DRenderer {
                     }
                 }
             }
+            self.buffer_resizes += 1;
             if let Err(err) = self.swap_chain.ResizeBuffers(
                 self.swap_buffer_count,
                 w,
-                h,
+                surface_h,
                 DXGI_FORMAT_B8G8R8A8_UNORM,
                 Default::default(),
             ) {
                 crate::logger::warn(
                     "d2d",
                     &format!(
-                        "SwapChain ResizeBuffers({w}x{h}) 失败: {err:?}; 保持实际缓冲尺寸等待下次重建"
+                        "SwapChain ResizeBuffers({w}x{surface_h}) 失败: {err:?}; 保持实际缓冲尺寸等待下次重建"
                     ),
                 );
                 if let Ok(desc) = self.swap_chain.GetDesc1() {
                     self.width_px = desc.Width.max(64);
-                    self.height_px = desc.Height.max(64);
+                    self.height_px = desc.Height.max(64).min(h);
                 } else {
                     self.width_px = prev_w;
                     self.height_px = prev_h;
@@ -3366,6 +3393,8 @@ impl D2DRenderer {
                 self.backbuffer_rotated_after_present.set(true);
                 self.has_presented_frame = true;
                 self.live.frame_presented(self.swap_buffer_count);
+                #[cfg(feature = "full-app")]
+                self.finish_stage_frame();
                 if self.needs_dcomp_commit {
                     if let Some(ref dcomp) = self.dcomp_device {
                         self.needs_dcomp_commit = dcomp.Commit().is_err();
@@ -3720,7 +3749,8 @@ impl D2DRenderer {
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             backbuf.GetDesc(&mut desc);
             let w = desc.Width;
-            let h = desc.Height;
+            // Exclude the unpresented taskbar strip from client readback.
+            let h = desc.Height.min(self.height_px);
             if w == 0 || h == 0 {
                 return Err("zero backbuffer size".to_string());
             }
@@ -4115,7 +4145,9 @@ impl D2DRenderer {
                 }
             }
             d3d_ctx.Unmap(&stg_res, 0);
-            Ok((w, h, bgra))
+            let client_h = h.min(self.height_px);
+            bgra.truncate(client_h as usize * stride);
+            Ok((w, client_h, bgra))
         }
     }
 
@@ -4279,6 +4311,12 @@ impl D2DRenderer {
         if !r.w.is_finite() || !r.h.is_finite() || r.w <= 0.0 || r.h <= 0.0 || color.a <= 0.001 {
             return;
         }
+        self.paint_round_rect(r, radius, color);
+    }
+
+    // COPY with a transparent brush cuts out a rounded window in the foreground.
+    // Keep its continuous corners exactly the same as a filled native card.
+    pub(super) fn paint_round_rect(&self, r: RectF, radius: f32, color: Color) {
         let rad = squircle::clamp_continuous_radius(r.w, r.h, radius);
         unsafe {
             if rad <= 0.25 {

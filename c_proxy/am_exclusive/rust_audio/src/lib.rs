@@ -87,10 +87,42 @@ pub struct Stats {
     stop_result: i32,
     dispose_result: i32,
     remaining_refs: u32,
-    reserved: u32,
+    wait_recovered: u32,
+    submitted_qpc: u64,
 }
 
-const _: () = assert!(size_of::<Format>() == 24 && size_of::<Stats>() == 104);
+const _: () = assert!(size_of::<Format>() == 24 && size_of::<Stats>() == 112);
+const _: () = assert!(core::mem::offset_of!(Stats, submitted_qpc) == 104);
+
+// A render callback is the only writer while running. Reset and restart
+// publish with callbacks idle, without reusing a previous session's version.
+#[derive(Default)]
+struct SubmissionClock {
+    version: AtomicU64,
+    frames: AtomicU64,
+    qpc: AtomicU64,
+}
+
+impl SubmissionClock {
+    fn publish(&self, frames: u64, qpc: u64) {
+        let version = self.version.load(Relaxed);
+        self.version.store(version.wrapping_add(1), Relaxed);
+        self.frames.store(frames, Release);
+        self.qpc.store(qpc, Release);
+        self.version.store(version.wrapping_add(2), Release);
+    }
+
+    fn sample(&self) -> (u64, u64) {
+        let version = self.version.load(Acquire);
+        // Seeing either new field also makes the preceding odd version
+        // visible to the final check. Always return the counter, never
+        // retry or attach a time to a potentially mixed observation.
+        let frames = self.frames.load(Acquire);
+        let qpc = self.qpc.load(Acquire);
+        let stable = version & 1 == 0 && self.version.load(Acquire) == version;
+        (frames, if stable { qpc } else { 0 })
+    }
+}
 
 #[derive(Default, Clone, Copy)]
 #[repr(C)]
@@ -123,9 +155,10 @@ pub struct AmlAsio {
     rate: AtomicU32,
     period: AtomicU32,
     delay: AtomicU32,
-    submitted: AtomicU64,
+    submitted: SubmissionClock,
     packets: AtomicU64,
     silence: AtomicU64,
+    wait_frames: AtomicU64,
     waits: AtomicU64,
     starts: AtomicU64,
     underruns: AtomicU64,
@@ -144,7 +177,8 @@ pub struct AmlAsio {
 
 impl AmlAsio {
     fn reset(&self) {
-        for n in [&self.submitted, &self.packets, &self.silence, &self.waits, &self.starts,
+        self.submitted.publish(0, 0);
+        for n in [&self.packets, &self.silence, &self.wait_frames, &self.waits, &self.starts,
                   &self.underruns, &self.callbacks, &self.drain_ms] {
             n.store(0, Relaxed);
         }
@@ -209,7 +243,7 @@ impl AmlAsio {
         self.drain.store(true, SeqCst);
         // This pairs with the callback's entry flag and drain check. An
         // immediate pause before any media was submitted has no device tail.
-        if !self.rendering.load(SeqCst) && self.submitted.load(Acquire) == 0 { return; }
+        if !self.rendering.load(SeqCst) && self.submitted.frames.load(Acquire) == 0 { return; }
         let ms = (u64::from(self.drain_periods()) + 1) * self.period.load(Acquire) as u64 * 1000
             / self.rate.load(Acquire).max(1) as u64;
         let wait = WaitForSingleObject(self.drained, (ms + 250).clamp(300, 2000) as u32);
@@ -302,6 +336,8 @@ pub unsafe extern "C" fn aml_asio_start(p: *mut AmlAsio, ctx: Handle, read: Opti
     let (Some(s), Some(read)) = (p.as_ref(), read) else { return INVALID; };
     if s.state.load(Acquire) != OPEN { return UNEXPECTED; }
     if s.reopen.load(Acquire) { return DEVICE_LOST; }
+    // A stop/start retains the frame counter but breaks the wall clock.
+    s.submitted.publish(s.submitted.frames.load(Acquire), 0);
     *s.source.get() = Some((ctx, read));
     ResetEvent(s.drained);
     s.drain.store(false, Release);
@@ -338,16 +374,27 @@ pub unsafe extern "C" fn aml_asio_set_blocked(p: *mut AmlAsio, blocked: u32) {
 pub unsafe extern "C" fn aml_asio_stats(p: *const AmlAsio, out: *mut Stats) {
     let Some(out) = out.as_mut() else { return; };
     let Some(s) = p.as_ref() else { *out = Stats::default(); return; };
+    // A positive result must refer to a *new* media submission after the
+    // wait. Pair the waiting flag with the callback's post-publish store.
+    let silence_frames = s.silence.load(Acquire);
+    let source_waits = s.waits.load(Acquire);
+    let waiting = s.waiting.load(Acquire);
+    let (submitted_frames, submitted_qpc) = s.submitted.sample();
+    let wait_recovered = source_waits > 0 && silence_frames > 0 && !waiting
+        && s.wait_frames.load(Acquire) == silence_frames && submitted_qpc != 0
+        && !s.blocked.load(Acquire) && !s.reopen.load(Acquire) && !s.drain.load(Acquire)
+        && !s.eos.load(Acquire) && s.state.load(Acquire) == RUNNING
+        && s.underruns.load(Acquire) == 0 && s.error.load(Acquire) == OK;
     *out = Stats {
         state: s.state.load(Acquire),
-        submitted_frames: s.submitted.load(Acquire),
+        submitted_frames,
         submitted_buffers: s.packets.load(Acquire),
-        silence_frames: s.silence.load(Acquire),
-        source_waits: s.waits.load(Acquire),
+        silence_frames,
+        source_waits,
         client_starts: s.starts.load(Acquire),
         underruns: s.underruns.load(Acquire),
         drain_ms: s.drain_ms.load(Acquire),
-        waiting: s.waiting.load(Acquire) as u32,
+        waiting: waiting as u32,
         eos: s.eos.load(Acquire) as u32,
         complete: s.complete.load(Acquire) as u32,
         reopen: s.reopen.load(Acquire) as u32,
@@ -357,6 +404,7 @@ pub unsafe extern "C" fn aml_asio_stats(p: *const AmlAsio, out: *mut Stats) {
         stop_result: s.stop_result.load(Acquire),
         dispose_result: s.dispose_result.load(Acquire),
         remaining_refs: s.refs.load(Acquire),
-        reserved: 0,
+        wait_recovered: wait_recovered as u32,
+        submitted_qpc,
     };
 }

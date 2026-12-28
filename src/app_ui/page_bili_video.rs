@@ -2552,6 +2552,7 @@ impl AppUi {
         let pill_w = 72.0f32;
         let pill_h = br_pill.h;
         let pill = RectF::new(br_pill.x - pill_w - 10.0, br_pill.y, pill_w, pill_h);
+        self.record_folia_surface(r, crate::plugins::lyrics_webview::StageSurface::Video, pill, pill.h * 0.5);
         let (mx, my) = self.mouse_pos;
         let hov = pill.contains(mx, my);
         let active = self.bili_video_stage.open;

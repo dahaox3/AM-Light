@@ -397,6 +397,33 @@ pub(crate) fn draw_webview_stage_backdrop(r: &D2DRenderer, rect: RectF) {
     r.fill_rect(rect, Color::rgb(19, 19, 22));
 }
 
+/// While the actual Folia surface is loading, borrow the current cover's
+/// cached colours. Both gradients fade to the opaque frame inside its edges,
+/// leaving the chrome neutral when the browser takes over.
+pub(crate) fn draw_folia_opening_backdrop(
+    r: &D2DRenderer,
+    rect: RectF,
+    artwork_key: Option<&str>,
+    display: &crate::plugins::lyrics_webview::FoliaDisplay,
+) {
+    draw_webview_stage_backdrop(r, rect);
+    let Some([tl, tr, bl, br]) = artwork_key.and_then(|key| r.get_artwork_palette(key)) else {
+        return;
+    };
+    if !display.opening_uses_cover() {
+        return;
+    }
+    let (w, h) = (rect.w, rect.h);
+    r.fill_aurora_radial_orb(
+        rect.x + 0.40 * w, rect.y + 0.46 * h, 0.40 * w, 0.45 * h,
+        tl.lerp(bl, 0.35), 0.32,
+    );
+    r.fill_aurora_radial_orb(
+        rect.x + 0.64 * w, rect.y + 0.56 * h, 0.36 * w, 0.43 * h,
+        br.lerp(tr, 0.40), 0.28,
+    );
+}
+
 /// The native frame remains visible above and below the WebView. Keep its edges neutral
 /// across cover changes, including the interval before the first web frame arrives.
 pub fn on_render_webview_stage(
@@ -3768,6 +3795,56 @@ mod tests {
         ui.lyrics_canvas_host.unload_active();
         ui.lyrics_canvas_host.release_gpu_resources();
         drop(ui);
+        drop(r);
+        destroy_offscreen_window(hwnd, com_init);
+    }
+
+    #[test]
+    fn webview_stage_folia_opening_is_opaque_and_requires_current_cached_artwork() {
+        use crate::plugins::lyrics_webview::FoliaDisplay;
+
+        let (hwnd, com_init, mut r) = make_offscreen_renderer(320, 180);
+        let key = "test://folia-opening-current";
+        let decoded = std::thread::spawn(|| {
+            let bmp = synthesize_gradient_cover_bmp(96, 96);
+            D2DRenderer::decode_artwork_pixels_cpu(&bmp, 96).unwrap()
+        })
+        .join()
+        .unwrap();
+        assert!(r.upload_decoded_artwork(key.to_owned(), decoded, false));
+        let on = FoliaDisplay::default();
+        let off: FoliaDisplay = serde_json::from_value(serde_json::json!({
+            "local-folia-display-2": r#"{"mode":"classic","opts":{"background":false}}"#
+        }))
+        .unwrap();
+        let base = [22, 19, 19, 255];
+        for (w, h, dpi) in [(320, 180, 1.0), (641, 361, 2.25)] {
+            r.resize(w, h, dpi);
+            let rect = RectF::new(0.0, 0.0, r.logical_width(), r.logical_height());
+            for (art, display, tinted) in [
+                (Some(key), &on, true),
+                (None, &on, false),
+                (Some("test://folia-opening-next"), &on, false),
+                (Some(key), &off, false),
+            ] {
+                r.begin_draw(Color::rgba(0, 0, 0, 0.0));
+                r.fill_rect(RectF::new(0.0, 0.0, rect.w * 0.5, rect.h), Color::rgb(255, 0, 255));
+                draw_folia_opening_backdrop(&r, rect, art, display);
+                r.end_draw_and_present(false);
+                let (width, height, image) = r.readback_backbuffer_bgra().unwrap();
+                assert_eq!((width, height), (w, h));
+                assert!(image.chunks_exact(4).all(|p| p[3] == 255));
+                assert_eq!(&image[..4], &base);
+                if tinted {
+                    let center = ((h / 2 * w + w / 2) * 4) as usize;
+                    assert_ne!(&image[center..center + 4], &base);
+                    assert!(image.chunks_exact(4).all(|p| p[..3].iter().all(|&c| c < 140)));
+                } else {
+                    assert!(image.chunks_exact(4).all(|p| p == base));
+                }
+            }
+        }
+        assert_eq!(r.total_d2d_end_draw_errors(), 0);
         drop(r);
         destroy_offscreen_window(hwnd, com_init);
     }

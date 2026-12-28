@@ -220,6 +220,12 @@ fn skip_noop_detection_and_anti_false_positives() {
     let mut s_prev_stuck_opt0 = make_skip_snap("prev", 15.0, 0.0, true, false, true);
     assert!(s_prev_stuck_opt0.evaluate_skip_noop(after_delay).is_some());
 
+    // A restart clears transition_from_pqi before the native command runs.
+    let mut s_prev_no_start = make_skip_snap("prev", 15.0, 0.0, true, false, false);
+    s_prev_no_start.awaiting_audio_onset = true;
+    s_prev_no_start.status = "Paused".to_string();
+    assert!(s_prev_no_start.evaluate_skip_noop(after_delay).is_some());
+
     // 8. Real prev no-op from <= 3.0s -> MUST fire
     let mut s_prev_early = make_skip_snap("prev", 1.5, 0.2, true, false, false);
     assert!(s_prev_early.evaluate_skip_noop(after_delay).is_some());
@@ -233,6 +239,55 @@ fn skip_noop_detection_and_anti_false_positives() {
     let mut s_superseded = make_skip_snap("next", 10.0, 11.6, true, false, true);
     s_superseded.cmd_epoch = 21;
     assert!(s_superseded.evaluate_skip_noop(after_delay).is_none());
+}
+
+#[test]
+fn previous_from_confirmed_restored_prefix_uses_local_history_only_when_playing() {
+    let queue = vec![
+        sample_track("i.1", Some("101"), "First", "A"),
+        sample_track("i.2", Some("102"), "Second", "B"),
+        sample_track("i.3", Some("103"), "Third", "C"),
+    ];
+    let plan = plan_window_playback(&queue, 1, RepeatMode::Off).unwrap();
+    let route = |mode, playing, pos, current| {
+        resolve_manual_prev_route(
+            mode,
+            41.8,
+            playing,
+            plan.started_via_library_params,
+            plan.loaded_prefix_offset,
+            plan.loaded_initial_end_offset,
+            &queue,
+            pos,
+            &queue,
+            Some(current),
+            None,
+            None,
+            None,
+            "Second",
+            "B",
+            &HashMap::new(),
+        )
+    };
+    assert_eq!(
+        route(RepeatMode::Off, true, 1, "102"),
+        ManualSkipRoute::ExplicitStart {
+            window: queue.clone(),
+            rel_selected: 0,
+            reason: "prev_seamless_replay",
+            adopt_pending_user_queue_next: false,
+        }
+    );
+    for other in [
+        route(RepeatMode::Off, false, 1, "102"),
+        route(RepeatMode::Off, true, 1, "999"),
+        route(RepeatMode::Off, true, 2, "103"),
+        route(RepeatMode::Off, true, 0, "101"),
+        route(RepeatMode::One, true, 1, "102"),
+        route(RepeatMode::All, true, 1, "102"),
+    ] {
+        assert_eq!(other, ManualSkipRoute::NativeSkip);
+    }
 }
 
 #[test]
@@ -280,7 +335,7 @@ fn command_error_recording_ring_cap_and_adjacent_queue_lookup() {
     );
 }
 
-#[cfg(target_os = "windows")]
+// Shared state is also used by the platform-neutral transport tests below.
 static TEST_SHARED_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[test]
@@ -2926,6 +2981,7 @@ fn rollback_queue_next_from_shared_snapshot_respects_epoch_and_partial_failure()
 #[test]
 fn optimistic_pause_freezes_playhead_suppresses_stale_playing_and_clamps_backward_pause_events()
 {
+    let _guard = TEST_SHARED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // 1. Seed active Playing snapshot advancing smoothly at ~42.5s
     {
         let mut snap = SHARED.write().expect("write shared");
@@ -3164,6 +3220,7 @@ fn optimistic_pause_freezes_playhead_suppresses_stale_playing_and_clamps_backwar
 
 #[test]
 fn idle_disconnected_control_noop_local_volume_and_nan_rejection() {
+    let _guard = TEST_SHARED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     {
         let mut snap = SHARED.write().expect("write shared");
         *snap = SharedSnapshot::default();
@@ -3261,6 +3318,7 @@ fn idle_disconnected_control_noop_local_volume_and_nan_rejection() {
 
 #[test]
 fn ui_hot_reads_use_try_read_fallback_and_never_block_on_writer() {
+    let _guard = TEST_SHARED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let track = sample_track("1440857781", Some("1440857781"), "Cached Song", "Cached Artist");
     {
         let mut snap = SHARED.write().expect("write shared");
@@ -3327,6 +3385,7 @@ fn ui_hot_reads_use_try_read_fallback_and_never_block_on_writer() {
 
 #[test]
 fn atomic_clear_optimistic_pause_succeeds_under_shared_write_contention() {
+    let _guard = TEST_SHARED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     {
         let mut snap = SHARED.write().expect("write shared");
         *snap = SharedSnapshot::default();
@@ -3408,6 +3467,7 @@ fn atomic_clear_optimistic_pause_succeeds_under_shared_write_contention() {
 
 #[test]
 fn bidirectional_playing_pll_and_post_resume_zero_deadband_resync() {
+    let _guard = TEST_SHARED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // 1. Pure PLL checks: asymmetric deadband (-95ms < err <= +45ms), bidirectional nudge, and snap
     assert_eq!(compute_playing_pll_position(50.0, 50.03, false), None);
     assert_eq!(compute_playing_pll_position(50.0, 50.044, false), None);
@@ -3575,6 +3635,7 @@ fn bidirectional_playing_pll_and_post_resume_zero_deadband_resync() {
 
 #[test]
 fn next_prev_paused_play_followup_pending_queue_direct_next_and_reconnect_targets() {
+    let _guard = TEST_SHARED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // 1. Next/Prev from Paused MUST send Play (5001)
     assert!(
         should_send_play_after_skip(true, false, false, false, true, "Paused", false, true),
@@ -4540,6 +4601,7 @@ fn issue4_repeat_one_manual_next_and_prev_bypass_bare_skip_and_preserve_semantic
         resolve_manual_prev_route(
             RepeatMode::One,
             1.2,
+            true,
             false,
             0,
             2,
@@ -4565,6 +4627,7 @@ fn issue4_repeat_one_manual_next_and_prev_bypass_bare_skip_and_preserve_semantic
         resolve_manual_prev_route(
             RepeatMode::One,
             0.5,
+            true,
             false,
             0,
             2,
@@ -4590,6 +4653,7 @@ fn issue4_repeat_one_manual_next_and_prev_bypass_bare_skip_and_preserve_semantic
         resolve_manual_prev_route(
             RepeatMode::One,
             12.0,
+            true,
             false,
             2,
             2,
@@ -4613,6 +4677,7 @@ fn issue4_repeat_one_manual_next_and_prev_bypass_bare_skip_and_preserve_semantic
         resolve_manual_prev_route(
             RepeatMode::Off,
             1.0,
+            true,
             false,
             2,
             2,
@@ -4638,6 +4703,7 @@ fn issue4_repeat_one_manual_next_and_prev_bypass_bare_skip_and_preserve_semantic
         resolve_manual_prev_route(
             RepeatMode::Off,
             1.0,
+            true,
             false,
             1,
             2,
@@ -4684,6 +4750,7 @@ fn issue4_repeat_one_manual_next_and_prev_bypass_bare_skip_and_preserve_semantic
     let r_dup_prev = resolve_manual_prev_route(
         RepeatMode::One,
         1.0,
+        true,
         false,
         2,
         3,
@@ -5047,6 +5114,7 @@ fn live_shuffle_hot_enable_idempotent_and_hot_disable_restores_original_queue_an
         let prev_route = resolve_manual_prev_route(
             RepeatMode::All,
             1.0,
+            true,
             false,
             t_off.loaded_prefix_offset,
             t_off.loaded_initial_end_offset,

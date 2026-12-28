@@ -1719,6 +1719,12 @@ fn title_artist_matches(existing: &str, title: &str, artist: &str) -> bool {
 }
 
 impl DesktopLyricsBridge {
+    /// Deliver the first verified device clock even inside the normal
+    /// jitter tolerance. Keep the overlay and its parsed lyrics alive.
+    pub(crate) fn invalidate_clock(&mut self) {
+        self.last_pushed = None;
+    }
+
     /// Tears down the overlay bridge immediately with zero snapshot allocations.
     pub fn disable(&mut self) {
         self.handle = None;
@@ -7149,6 +7155,11 @@ mod tests {
         bridge.bump_pos_epoch();
         assert!(bridge.sync(mk(false, 10.8, t0 + Duration::from_secs(1), true)));
         assert_eq!(bridge.push_count(), 3);
+
+        bridge.invalidate_clock();
+        assert!(bridge.sync(mk(false, 10.795, t0 + Duration::from_secs(1), true)));
+        assert!(!bridge.sync(mk(false, 10.795, t0 + Duration::from_secs(1), true)));
+        assert!(Arc::ptr_eq(&track_ptr, bridge.last_pushed().unwrap().track.as_ref().unwrap()));
 
         assert!(!bridge.sync(mk(false, 10.8, t0, false)));
         assert!(bridge.last_pushed().is_none(), "disable drops state");

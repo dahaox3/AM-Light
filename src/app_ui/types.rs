@@ -704,7 +704,7 @@ pub enum AsyncMsg {
     SearchCompleted {
         seq: u64,
         backend: PlaybackBackend,
-        cache_key: String,
+        cache_key: Option<String>,
         query: String,
         res: Result<SearchCatalogPayload, String>,
     },
@@ -1546,6 +1546,7 @@ pub enum UiAction {
     FocusSearch,
     ClearSearch,
     SetSearchFilter(u8),
+    ToggleAppleSearchNetEase,
     SetArtistReleaseTab(usize),
     RunSearchQuery(String),
     ClearRecentSearches,

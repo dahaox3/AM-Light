@@ -3,6 +3,7 @@
 #include "ApplePcmOutput.h"
 #include "ApplePcmTap.h"
 #include "AudioCoreConverterRegistry.h"
+#include "SeekAlignment.h"
 #include "WasapiExclusiveSink.h"
 #include "../ProcessLifetime.h"
 #include "../AudioFormatPolicy.h"
@@ -128,6 +129,16 @@ struct AudioCoreRuntimeDiagnostics final {
     void* endOfStreamDrainConverter{};
 };
 
+// Stable numeric codes for the control-thread initialStatus log field.
+// Ready permits a first-open measurement. A rate change arriving before
+// its Playing notification can only stage depth. Depth is never a PTS.
+enum class InitialDepthStatus : std::uint8_t {
+    Ready = 0, Measured = 1, RetainedOnPause = 2, Seek = 3, Paused = 4,
+    Unsupported = 5, Reopened = 6, Decoder = 7, Queue = 8,
+    Conflict = 9, MissingPacket = 10, PreviousDecoder = 11, Invalidated = 12,
+    AwaitingNewItem = 13, LateItemDepth = 14,
+};
+
 struct AudioCoreRuntimeEventSnapshot final {
     AudioCoreRuntimeEvent event{};
     HRESULT result{S_OK};
@@ -135,6 +146,8 @@ struct AudioCoreRuntimeEventSnapshot final {
     std::uint64_t contextToken{};
     std::uint64_t mediaGeneration{};
     std::uint64_t playbackItem{}, playbackRevision{};
+    std::uint64_t initialFrames{};
+    InitialDepthStatus initialStatus{};
     void* converter{};
     PcmFormat outputFormat{}, sourceFormat{};
     wchar_t endpointId[256]{};
@@ -173,42 +186,78 @@ public:
     // UI transport intents are control-plane only. They gate when the exact
     // endpoint stream may run; they never modify or synthesize PCM samples.
     void OnTransportPlayPause(std::uint64_t revision = 0) noexcept;
+    enum class ManualClockStatus : std::uint8_t {
+        None, NoCandidate, Confirmed, NotConfirmed, Changed, Consumed, Decoder, Accepted,
+        // One-shot pause/rebind diagnostics on the existing transport log.
+        TailMissing = 16, TailNoOutput, TailNotCrossed, TailDecoder, TailInterrupted,
+        TailPending, TailRetireFailed, TailRetired, TailRebindFailed, TailRebound,
+        TailResetAtEof, TailResetAfterEof, TailResetDuringPause, TailResetBridged,
+        TailEarlyResetBridged,
+        RebindNotRetired = 31, RebindGeneration, RebindConflict, RebindItem, RebindSeek,
+        RebindSnapshot, RebindRegistration, RebindFormat, RebindTokenCleared,
+        RebindTokenChanged, RebindFirstGeneration, RebindInterrupted, RebindUnknownDecoder,
+        RebindUnstaged
+    };
     void OnTransportPlaybackState(std::uint64_t revision, bool playing,
-                                  std::uint64_t queueItem) noexcept;
+                                  std::uint64_t queueItem, ManualClockStatus* diagnostic = nullptr) noexcept;
     // A control-thread sample. An uninterrupted sink can span multiple
     // queue items even when a format report cannot be attributed to one.
+    struct LyricSource {
+        std::uint64_t prefix{}, prefill{}, carried{};
+        std::uint32_t packet{};
+        std::optional<std::uint32_t> trim{};
+    };
+    struct GaplessSource {
+        std::uint64_t oldMedia{}, usedTail{}, carried{};
+    };
     struct PlaybackProgress {
         std::uint64_t epoch{}, media{}, continuity{}, submitted{}, boundary{}, seekEpoch{};
         std::int64_t qpc{};
         std::uint32_t rate{}, latency{};
+        // Discarded, never submitted. Only valid for the proven seek run.
+        std::uint64_t seekPrefixFrames{};
+        // Measured at the first Start. An immediate restore seek can use
+        // the same item's measurement before the broker's first heartbeat.
+        std::uint64_t seekPrefillFrames{};
+        std::uint32_t seekPacketFrames{};
+        std::optional<std::uint32_t> seekTrim{};
+        // Independent of format attribution and of the lc1 media cursor.
+        // Only earlier, retired generations contribute to carried.
+        LyricSource lyric{};
+        // sq3 is not a decoder prefill. The broker must match this exact
+        // previous media and tail to an independently proven item boundary.
+        GaplessSource gapless{};
     };
     bool ReadPlaybackProgress(std::uint64_t revision, std::uint64_t item,
-                              PlaybackProgress& result) const noexcept;
+                              PlaybackProgress& result) noexcept;
     bool TryVisualizerFormat(std::uint32_t& rate, std::uint32_t& outputBits,
                              std::uint32_t& sourceRate, std::uint32_t& sourceBits) const noexcept;
     void OnTransportPlaybackUnavailable(std::uint64_t revision) noexcept;
     void OnTransportSelectionArm(std::uint64_t epoch) noexcept;
     void OnTransportSkipArm(std::uint64_t epoch) noexcept;
-    void OnTransportSkip(std::uint64_t epoch = 0) noexcept;
+    void OnTransportSkip(std::uint64_t epoch = 0, ManualClockStatus* diagnostic = nullptr) noexcept;
     void OnTransportSeekBegin(std::uint64_t epoch) noexcept;
     // Control-thread diagnostics only. The count covers the last queue cleared
     // at commit. Its samples have no verified position on the media timeline.
     struct SeekQueueStats final {
         std::uint64_t discardedFrames{};
+        std::uint64_t initialFrames{};
+        InitialDepthStatus initialStatus{};
         std::uint32_t sampleRate{};
         bool paired{}, measured{}, multipleGenerations{};
-        bool newRegistration{}, sameRegistrationAfterCommit{};
+        bool newRegistration{}, sameRegistrationAfterCommit{}, prefixMatched{};
     };
     SeekQueueStats OnTransportSeekCommit(std::uint64_t epoch) noexcept;
 
     void OnConverterCreated(void* converter, const ApplePcmFormatView& source,
                             const ApplePcmFormatView& destination,
                             std::uint64_t observationId,
-                            bool descriptorRefresh = false) noexcept;
+                            ConverterDiscovery discovery = ConverterDiscovery::Created) noexcept;
     void OnConverterSourcePrecision(void* converter, std::uint32_t sourceBitDepth,
                                     std::uint32_t sampleRate,
                                     std::uint32_t channels) noexcept;
     void OnConverterReset(void* converter, bool forceTimelineRetire = false) noexcept;
+    void OnConverterCursorChanged(void* converter) noexcept;
     bool OnLocalEndOfStream(void* converter) noexcept;
     void SetPendingLocalSuccessor(void* converter) noexcept;
     void RequestLocalSuccessorBind(void* converter) noexcept;
@@ -226,8 +275,13 @@ public:
 
     void OnNativeClientInitialized(void* client, const wchar_t* endpoint,
                                    AUDCLNT_SHAREMODE shareMode, DWORD flags,
-                                   const WAVEFORMATEX* format, HRESULT result) noexcept;
-    void OnNativeClientStarted(void* client, HRESULT result) noexcept;
+                                   const WAVEFORMATEX* format, HRESULT result,
+                                   std::uint32_t stereoFloatRate = 0) noexcept;
+    void OnSoftwareFrames(void* client, const float* stereo, unsigned frames) noexcept {
+        alignment_.Software(client, stereo, frames);
+    }
+    void OnNativeClientStarted(void* client, HRESULT result,
+                               std::optional<std::uint32_t> initialPadding = std::nullopt) noexcept;
     // Called before NativeRenderGateProxy stops its software pump. For a
     // natural streaming boundary it briefly keeps Apple's existing scheduler
     // alive so a pending decoder tail can reach the normal zero-packet EOF
@@ -244,7 +298,7 @@ public:
     // returns. It never waits, allocates, or takes the control mutex.
     void OnPcmFillResult(std::int32_t result, std::uint32_t producedPackets,
                         bool outputDataPresent, bool outputPacketsPresent) noexcept;
-    void RecordPcmReject(AudioCorePcmRejectReason reason) noexcept;
+    void RecordPcmReject(AudioCorePcmRejectReason reason, void* converter = nullptr) noexcept;
     bool OnPcmOutput(void* converter, const ApplePcmFormatView& format,
                      const ApplePcmBufferListView& list,
                      std::uint32_t producedPackets) noexcept;
@@ -310,9 +364,10 @@ private:
     // Legacy non-fault observers remain serialized with coordinator state.
     void Emit(AudioCoreRuntimeEvent event, HRESULT result) noexcept;
     void FlushPendingEvents() const noexcept;
-    void AdvanceEventEpochLocked() noexcept;
+    void AdvanceEventEpochLocked(bool binding = false) noexcept;
     bool EventCurrentLocked(const AudioCoreRuntimeEventSnapshot&) const noexcept;
-    void ArmPendingCaptureLocked(const ConverterRegistrationSnapshot&) noexcept;
+    void ArmPendingCaptureLocked(const ConverterRegistrationSnapshot&, bool pause = false) noexcept;
+    void CancelPauseCaptureLocked() noexcept;
     void ClearPendingCaptureLocked() noexcept;
     bool StagePendingPcm(const ConverterRegistrationSnapshot&, const ApplePcmFormatView&,
                          const ApplePcmBufferListView&, std::uint32_t) noexcept;
@@ -337,6 +392,26 @@ private:
         std::unique_lock<std::mutex> lock_;
     };
     void TryBindGraphLocked() noexcept;
+    void MeasureInitialPrefillLocked() noexcept;
+    void StageManualDepthLocked() noexcept;
+    void ResolveLateDepthLocked(bool playing, std::uint64_t item, ManualClockStatus* diagnostic) noexcept;
+    void StageEarlyTailLocked(std::uint64_t successor) noexcept;
+    bool MatchEarlyTailLocked(void* converter, std::uint64_t previousToken,
+                              std::uint64_t currentToken) const noexcept;
+    bool BridgeTailResetLocked(void* converter, AudioCoreConverterRegistry::TailReset previous,
+                               std::uint64_t nonce) noexcept;
+    void RememberLyricPauseLocked(std::uint64_t item) noexcept;
+    void AlignSeekLocked(std::uint64_t item, PlaybackProgress& result) noexcept;
+    void EndAlignmentLocked() noexcept {
+        alignment_.Stop();
+        pendingAlignment_ = {};
+    }
+    void RetireLyricSourceLocked(const ConverterRegistrationSnapshot&) noexcept;
+    void BindLyricSourceLocked(std::uint64_t generation) noexcept;
+    bool LyricDecoderMatchesLocked(const ConverterRegistrationSnapshot&) const noexcept;
+    enum class ProgressRead { Live, PauseCandidate };
+    bool ReadPlaybackProgressLocked(std::uint64_t revision, std::uint64_t item,
+                                    PlaybackProgress& result, ProgressRead read = ProgressRead::Live) const noexcept;
     void TryActivateLocked() noexcept;
     void TryResumePausedSinkLocked(bool requireFreshProducer = false, bool worker = false) noexcept;
     bool RetryEndpointLocked(HRESULT hr) noexcept;
@@ -344,6 +419,8 @@ private:
     bool RunningOutputLocked(bool requirePlayingItem = true) const noexcept;
     bool CanAttributePlaybackLocked() const noexcept;
     void ExtendSeekQuietPeriodLocked() noexcept;
+    void UpdateHandoffWindowLocked() const noexcept;
+    bool HandoffReadyLocked() noexcept;
     bool DirectSelectionPending() const noexcept;
     bool RetireDirectSelectionLocked() noexcept;
     bool BeginEndOfStreamDrainLocked(void* converter, bool requireShortTail) noexcept;
@@ -384,6 +461,12 @@ private:
         void* converter{};
         std::uint64_t registrationId{};
         PcmFormat format{};
+        // The old queue belongs to the control thread. A concurrent Fill
+        // writes only to queue, leaving room to prepend the unread blocks.
+        bool paused{};
+        std::size_t reservedBlocks{};
+        std::unique_ptr<PcmQueue> unread;
+        std::uint32_t firstOffset{};
         PcmQueue queue{256};
         std::uint64_t sequence{}, nextFrame{};
         std::atomic<bool> failed{};
@@ -412,6 +495,7 @@ private:
     bool userPauseIntent_{};
     GUID asioDriver_{};
     EndpointRetry endpointRetry_{};
+    ULONGLONG handoffPollUntil_{};
     ULONGLONG resetWindow_{};
     unsigned resetAttempts_{};
     bool resumePrebufferPending_{};
@@ -430,8 +514,77 @@ private:
     std::uint64_t latestSeekEpoch_{};
     ULONGLONG seekFenceReleaseTick_{};
     struct SeekQueueBaseline final {
-        std::uint64_t epoch{}, generation{}, registration{};
+        std::uint64_t epoch{}, generation{}, registration{}, item{};
+        std::uint64_t prefill{};
+        std::uint32_t rate{}, packet{};
+        InitialDepthStatus initialStatus{};
     } seekQueueBaseline_{};
+    // Control-only witness for either a first sink or a seek's immediate
+    // rebind. Neither counter is part of the endpoint submission timeline.
+    struct SeekOrigin final {
+        std::uint64_t epoch{}, generation{}, registration{}, item{}, frames{};
+        std::uint32_t rate{};
+        bool initial{};
+        std::uint64_t priorPrefill{};
+        std::optional<std::uint32_t> trim{};
+    } seekOrigin_{};
+    SeekAlignment alignment_;
+    struct PendingAlignment {
+        std::uint64_t epoch{}, item{}, generation{}, baseline{};
+        bool prefix{};
+    } pendingAlignment_{};
+    // Control-thread only. A late item can be timed independently of the
+    // original binding, which remains immutable for audio/format decisions.
+    struct LyricResume {
+        LyricSource source{};
+        std::uint64_t item{}, boundItem{}, registration{}, firstGeneration{};
+        std::uint64_t generation{}, seekEpoch{};
+        std::uint32_t rate{};
+        bool awaitingBind{};
+        std::uint64_t tailToken{}, usedTail{};
+    } lyricResume_{};
+    std::atomic<std::uint64_t> nextTailToken_{};
+    std::atomic<std::uint64_t> unstagedRegistration_{};
+    struct GaplessTail {
+        std::uint64_t token{}, generation{}, frame{}, predecessor{}, successor{};
+        bool resetBridged{}, early{};
+    } gaplessTail_{};
+    // An early Playing must still prove the original binding and survive
+    // uninterrupted until EOF. Repeated observations never extend its age.
+    struct EarlyTail {
+        std::uint64_t token{}, generation{}, registration{}, seekEpoch{}, captured{};
+        std::uint64_t predecessor{}, successor{};
+        std::uint32_t rate{}, packet{};
+        ULONGLONG observed{};
+    } earlyTail_{};
+    ManualClockStatus tailStatus_{}, tailReset_{};
+    // Queue depth is not a clock. A restore seek may retire a clean first
+    // queue before the driver has reported even one submitted buffer.
+    struct InitialDepth final {
+        std::uint64_t item{}, generation{}, frames{};
+        std::uint32_t rate{}, packet{};
+    } initialDepth_{};
+    std::uint32_t retiredSourceRate_{};
+    struct SkippedOutput final {
+        std::uint64_t epoch{}, item{};
+        std::uint32_t rate{};
+    } skippedOutput_{};
+    struct LateDepth final {
+        InitialDepth sample{}; // item is the predecessor until confirmation
+        std::uint64_t registration{};
+        void* unit{};
+        ULONGLONG opened{};
+        std::uint64_t manualEpoch{};
+        bool confirmed{};
+    } lateDepth_{};
+    std::uint64_t startupItem_{};
+    InitialDepthStatus startupStatus_{};
+    // A completed seek belongs to its original PQI. A new PQI arriving
+    // inside its quiet window must prove a decoder registered after commit.
+    struct StartupSeek final {
+        bool active{};
+        std::uint64_t item{}, registration{};
+    } startupSeek_{};
     struct SeekRebuild final {
         void* unit{};
         std::uint32_t sampleRate{};

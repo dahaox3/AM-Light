@@ -6,6 +6,10 @@ use super::*;
 mod resume;
 pub(super) use resume::PausedOutput;
 
+fn callback_lag(boundary: Instant, at: Instant, position: f64) -> f64 {
+    at.saturating_duration_since(boundary).as_secs_f64() - (position + 0.018)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum ClockSource {
     AwaitingProof,
@@ -107,6 +111,13 @@ impl SharedSnapshot {
             && self.uninterrupted()
             && (matches!(g.source, ClockSource::ContinuousOutput { .. })
                 || now.saturating_duration_since(g.detected) < AUDIO_ONSET_FALLBACK_TIMEOUT)
+    }
+
+    pub(super) fn lyric_boundary(&self, pid: u32, item: u64, now: Instant) -> Option<(u64, Instant)> {
+        let g = self.gapless?;
+        let ClockSource::ContinuousOutput { boundary, .. } = g.source else { return None };
+        (g.pid == pid && g.next == item && self.same_transition(g, now))
+            .then_some((g.output, boundary))
     }
 
     fn gapless_lyrics_output(&self, pid: u32) -> Option<(u64, u64)> {
@@ -257,8 +268,7 @@ impl SharedSnapshot {
             ..
         } = &mut g.source
         {
-            let expected = now.saturating_duration_since(*boundary).as_secs_f64();
-            let lag = expected - (t + 0.018);
+            let lag = callback_lag(*boundary, now, t);
             // A duplicated nonzero callback must not manufacture a second
             // discontinuity. Bound the hold from the original observation.
             if last_late.is_some_and(|(at, value)| {

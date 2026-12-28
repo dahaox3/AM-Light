@@ -41,7 +41,7 @@ struct NativeAudioCallbacks final {
     void (*onInitialize)(void* context, void* client, const wchar_t* endpoint,
                          AUDCLNT_SHAREMODE shareMode, DWORD flags,
                          const WAVEFORMATEX* format, HRESULT result) noexcept{};
-    void (*onStart)(void* context, void* client, HRESULT result) noexcept{};
+    void (*onStart)(void* context, void* client, HRESULT result, UINT32 initialPadding) noexcept{};
     bool (*beforeStop)(void* context, void* client) noexcept{};
     void (*onStop)(void* context, void* client, HRESULT result) noexcept{};
     void (*onReset)(void* context, void* client, HRESULT result) noexcept{};
@@ -55,6 +55,7 @@ struct NativeAudioCallbacks final {
     void (*onService)(void* context, void* client, REFIID serviceIid,
                       HRESULT result) noexcept{};
     std::uint32_t (*pumpPeriodMs)(void* context) noexcept{};
+    void (*onSoftwareFrames)(void* context, void* client, const float* stereo, UINT32 frames) noexcept{};
 };
 
 class NativeRenderGateProxy;
@@ -189,6 +190,12 @@ public:
             // Failed releases retain the reservation so the caller can retry
             // or cancel. Clear under the same lock that handoff waits on.
             if (SUCCEEDED(result)) {
+                if (shadowAcquired_ && softwareBuffer_ && callbacks_.onSoftwareFrames &&
+                    acquiredData_ && frames && frames <= acquiredFrames_ && bytesPerFrame_ == 8) {
+                    const auto* stereo = (flags & AUDCLNT_BUFFERFLAGS_SILENT) ? nullptr
+                        : reinterpret_cast<const float*>(acquiredData_);
+                    callbacks_.onSoftwareFrames(callbacks_.context, clientIdentity_, stereo, frames);
+                }
                 acquiredData_ = nullptr;
                 acquiredFrames_ = 0;
                 shadowAcquired_ = false;

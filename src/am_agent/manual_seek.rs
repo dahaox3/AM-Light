@@ -6,6 +6,8 @@ use super::*;
 static NEXT_SEEK: AtomicU64 = AtomicU64::new(1);
 const UI_WAIT: Duration = Duration::from_millis(1600);
 const RPC_WAIT: Duration = Duration::from_millis(2400);
+#[cfg(target_os = "windows")]
+pub(super) const CONTROL_TIMEOUT: Duration = Duration::from_secs(15);
 const OLD_EVENT_WINDOW: Duration = Duration::from_millis(1200);
 const POSITION_SLOP: f64 = 0.35;
 
@@ -204,6 +206,7 @@ pub(super) struct ManualSeek {
     requested: Instant,
     expires: Instant,
     phase: Phase,
+    // The transport floor advances independently of the exact command echo.
     observed: Option<f64>,
     // Only accepted, continuously playing callbacks can repeat a PLL sample.
     // A target, an RPC acknowledgement or a paused time is not a sample.
@@ -225,8 +228,96 @@ fn same_playing_sample(a: f64, b: f64) -> bool {
     // A provider can echo one timestamp in single and double precision.
     // Avoid a millisecond-wide deadband that could eat genuine progress.
     let delta = (a - b).abs();
-    delta <= 1e-6
-        || (delta < 0.0001 && (a == f64::from(b as f32) || b == f64::from(a as f32)))
+    delta <= 1e-6 || (delta < 0.0001 && (a == f64::from(b as f32) || b == f64::from(a as f32)))
+}
+
+/// A successful, paired seek survives the short callback arbitration window.
+/// This is an identity and an observation, never a new transport position.
+#[cfg(target_os = "windows")]
+#[derive(Clone, Copy, Debug)]
+pub(super) struct LyricSeek {
+    song: Song,
+    pub(super) epoch: u64,
+    // A measured decoder trim is relative to the actual seek argument.
+    // Keep the accepted Apple echo separately for the legacy queue estimate.
+    pub(super) command_target: f64,
+    pub(super) target: f64,
+    pub(super) confirmed: Instant,
+}
+
+// The UI must stop quarantining events after RPC_WAIT even if the COM
+// call is still pending. Keep only the identity and the two independent
+// acknowledgements for lyrics. This never extends the UI or retry deadline.
+#[cfg(target_os = "windows")]
+#[derive(Clone, Copy, Debug)]
+pub(super) struct LyricPair {
+    id: u64,
+    ui_ordered: bool,
+    song: Song,
+    target: f64,
+    expires: Instant,
+    echo: Option<f64>,
+    reply: Option<(u64, Instant)>,
+}
+
+#[cfg(target_os = "windows")]
+impl SharedSnapshot {
+    fn take_lyric_pair(&mut self, now: Instant) -> Option<LyricPair> {
+        self.lyric_pair.take().filter(|p| {
+            now < p.expires
+                && (!p.ui_ordered || p.id == UI_ORDER.latest.load(Ordering::Acquire))
+                && p.song == Song::of(self)
+                && self.active && self.connected && self.desired_playing
+                && self.status == "Playing" && self.optimistic_pause_until.is_none()
+        })
+    }
+
+    fn pair_lyric_seek(&mut self, pair: LyricPair) {
+        if let (Some(target), Some((epoch, confirmed))) = (pair.echo, pair.reply) {
+            self.lyric_seek = Some(LyricSeek {
+                song: pair.song, epoch, command_target: pair.target, target, confirmed,
+            });
+        } else {
+            self.lyric_pair = Some(pair);
+        }
+    }
+
+    pub(super) fn bind_lyric_seek(&mut self, id: u64, epoch: u64, now: Instant) {
+        if epoch == 0
+            || !self.lyric_pair.is_some_and(|p| p.id == id && p.reply.is_none())
+            || self.manual_seek.is_some_and(|s| s.id != id || s.phase != Phase::Confirmed)
+        {
+            return;
+        }
+        let Some(mut pair) = self.take_lyric_pair(now) else { return };
+        pair.reply = Some((epoch, now));
+        pair.expires = now + OLD_EVENT_WINDOW;
+        self.pair_lyric_seek(pair);
+    }
+
+    fn observe_lyric_echo(&mut self, t: f64, now: Instant) {
+        let Some(mut pair) = self.take_lyric_pair(now) else { return };
+        if pair.reply.is_some_and(|(_, confirmed)| now < confirmed) {
+            self.lyric_pair = Some(pair);
+            return;
+        }
+        // After the UI has stopped filtering old packets, never accept an
+        // unrelated jump as part of this command, or keep a superseded echo.
+        if self.manual_seek.is_none() {
+            let elapsed = pair.reply.map_or(0.0, |(_, at)| now.duration_since(at).as_secs_f64());
+            if !(pair.target - POSITION_SLOP..=pair.target + elapsed + POSITION_SLOP).contains(&t) {
+                return;
+            }
+        }
+        if (t - pair.target).abs() <= 0.010 {
+            pair.echo = Some(t);
+        }
+        self.pair_lyric_seek(pair);
+    }
+
+    pub(super) fn current_lyric_seek(&self) -> Option<LyricSeek> {
+        self.lyric_seek.filter(|s| s.song == Song::of(self))
+    }
 }
 
 impl ManualSeek {
@@ -274,6 +365,8 @@ impl SharedSnapshot {
         #[cfg(target_os = "windows")]
         {
             self.paused_output = None;
+            self.lyric_pair = None;
+            self.lyric_seek = None;
         }
         self.expire_manual_seek(now);
         let advancing =
@@ -416,6 +509,15 @@ impl SharedSnapshot {
         }
         s.phase = Phase::Sent;
         s.expires = now + grace + RPC_WAIT;
+        #[cfg(target_os = "windows")]
+        {
+            // Match the outer playback-control timeout. Repeated echoes
+            // cannot renew it. A paused or unidentifiable seek never arms it.
+            self.lyric_pair = (s.advancing && s.song.identified()).then_some(LyricPair {
+                id, ui_ordered: s.ui_ordered, song: s.song, target: s.target,
+                expires: now + CONTROL_TIMEOUT, echo: None, reply: None,
+            });
+        }
         self.manual_seek = Some(s);
         self.optimistic_seek_target = Some((s.target, s.expires));
         true
@@ -446,6 +548,14 @@ impl SharedSnapshot {
     }
 
     pub(super) fn finish_manual_seek(&mut self, id: u64, ok: bool, now: Instant) {
+        #[cfg(target_os = "windows")]
+        if !ok && self.lyric_pair.is_some_and(|p| p.id == id) {
+            self.lyric_pair = None;
+        }
+        self.finish_seek_ui(id, ok, now);
+    }
+
+    fn finish_seek_ui(&mut self, id: u64, ok: bool, now: Instant) {
         let Some(mut s) = self
             .manual_seek
             .filter(|s| s.id == id && s.phase != Phase::Confirmed)
@@ -495,9 +605,14 @@ impl SharedSnapshot {
             return false;
         };
         if !s.same_item(self) || !matches!(self.status.as_str(), "Playing" | "Paused") {
+            #[cfg(target_os = "windows")]
+            { self.lyric_pair = None; }
             self.clear_manual_seek();
         } else if now >= s.expires {
-            self.abandon_manual_seek(now);
+            // UI timeout alone does not establish whether an in-flight RPC
+            // succeeded. In particular it must not discard an exact echo.
+            self.finish_seek_ui(s.id, false, now);
+            self.clear_manual_seek();
             return s.phase != Phase::Confirmed;
         }
         false
@@ -541,7 +656,9 @@ impl SharedSnapshot {
     /// Called for status-only events as well. A pause, a buffering indication
     /// or the first packet after a resume breaks sample continuity.
     pub(super) fn continuing_seek_playback(&mut self, controls_ready: bool, now: Instant) -> bool {
-        let Some(s) = self.manual_seek else { return false };
+        let Some(s) = self.manual_seek else {
+            return false;
+        };
         let continuous = controls_ready
             && s.phase == Phase::Confirmed
             && s.latest()
@@ -579,7 +696,9 @@ impl SharedSnapshot {
     ) -> Option<SeekClockNote> {
         // An external jump accepted by reject_stale_seek_time clears this seek.
         let s = self.manual_seek.as_mut()?;
-        let repeated = s.last_playing_sample.is_some_and(|last| same_playing_sample(last, t));
+        let repeated = s
+            .last_playing_sample
+            .is_some_and(|last| same_playing_sample(last, t));
         if !repeated {
             s.last_playing_sample = Some(t);
         }
@@ -620,6 +739,10 @@ impl SharedSnapshot {
                 }
                 self.optimistic_seek_target = None;
             }
+            #[cfg(target_os = "windows")]
+            if self.lyric_pair.is_some() && t.is_finite() && t >= 0.0 {
+                self.observe_lyric_echo(t, now);
+            }
             return false;
         };
         if !t.is_finite() || t < 0.0 {
@@ -641,6 +764,8 @@ impl SharedSnapshot {
             }
             s.observed = Some(t);
             self.manual_seek = Some(s);
+            #[cfg(target_os = "windows")]
+            self.observe_lyric_echo(t, now);
             return false;
         }
         if s.phase != Phase::Confirmed
@@ -653,6 +778,11 @@ impl SharedSnapshot {
             return true;
         }
         // An unrelated discontinuity (e.g. an external seek) takes over now.
+        #[cfg(target_os = "windows")]
+        {
+            self.lyric_pair = None;
+            self.lyric_seek = None;
+        }
         self.clear_manual_seek();
         false
     }
@@ -692,6 +822,210 @@ mod tests {
         s
     }
 
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn lyric_cursor_slow_confirmation_keeps_evidence_without_extending_ui_or_retry() {
+        let t = Instant::now();
+        let reply = t + Duration::from_millis(2631);
+        for early_echo in [true, false] {
+            for early_timeout in [true, false] {
+                let mut s = playing(t);
+                s.desired_playing = true;
+                let id = start(&mut s, 176.812, t);
+                if early_echo {
+                    assert!(!s.reject_stale_seek_time(176.8121, t + Duration::from_millis(2300)));
+                }
+                assert!(!s.manual_seek_current(id, t + RPC_WAIT));
+                if early_timeout {
+                    assert!(s.expire_manual_seek(t + RPC_WAIT));
+                    assert!(s.manual_seek.is_none());
+                    assert!(s.optimistic_seek_target.is_none());
+                    assert_eq!(s.seeking_in_flight, 0);
+                }
+                s.finish_manual_seek(id, true, reply);
+                let before = (s.anchor_pos_sec, s.anchor_instant);
+                s.bind_lyric_seek(id, 45, reply);
+                if !early_echo {
+                    assert!(s.current_lyric_seek().is_none());
+                    assert!(!s.reject_stale_seek_time(176.8121, reply + Duration::from_millis(22)));
+                }
+                let bound = s.current_lyric_seek().unwrap();
+                assert_eq!((bound.command_target, bound.epoch, bound.confirmed), (176.812, 45, reply));
+                assert_eq!((s.anchor_pos_sec, s.anchor_instant), before);
+                assert!(s.manual_seek.is_none());
+                assert!(s.optimistic_seek_target.is_none());
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn lyric_cursor_late_confirmation_cannot_resurrect_a_failed_or_replaced_seek() {
+        let t = Instant::now();
+        let reply = t + Duration::from_millis(2631);
+        let mut initial = playing(t);
+        initial.desired_playing = true;
+        let id = start(&mut initial, 176.812, t);
+        assert!(!initial.reject_stale_seek_time(176.812, t + Duration::from_millis(2234)));
+        initial.bind_lyric_seek(id, 44, t + Duration::from_millis(2250));
+        assert!(initial.current_lyric_seek().is_none());
+        initial.expire_manual_seek(t + RPC_WAIT);
+        for case in 0..8 {
+            let mut s = initial.clone();
+            let when = if case == 0 { t + CONTROL_TIMEOUT } else { reply };
+            match case {
+                1 => s.pqi_id = Some(12),
+                2 => s.status = "Paused".into(),
+                3 => s.agent_pid = Some(100),
+                4 => s.finish_manual_seek(id, false, when),
+                5 => { start(&mut s, 176.812, when); }
+                6 => assert!(!s.reject_stale_seek_time(42., when)),
+                7 => s.cmd_epoch += 1,
+                _ => {}
+            }
+            s.finish_manual_seek(id, true, when);
+            s.bind_lyric_seek(id, 45, when);
+            assert!(s.current_lyric_seek().is_none(), "case {case}");
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn lyric_cursor_requires_echo_and_success_for_the_latest_playing_command() {
+        let t = Instant::now();
+        let mut s = playing(t);
+        s.desired_playing = true;
+        s.can_be_positioned = true;
+        let id = start(&mut s, 29.5, t);
+        s.finish_manual_seek(id, true, t);
+        s.bind_lyric_seek(id, 1, t);
+        assert!(s.current_lyric_seek().is_none());
+        assert!(!s.reject_stale_seek_time(29.5001, t + Duration::from_millis(30)));
+        let late = s.current_lyric_seek().unwrap();
+        assert_eq!((late.confirmed, late.epoch), (t, 1));
+        assert_eq!((late.command_target, late.target), (29.5, 29.5001));
+        let t = t + Duration::from_millis(50);
+        let id = start(&mut s, 65.47959, t);
+        assert!(s.current_lyric_seek().is_none());
+        assert!(!s.reject_stale_seek_time(65.479591, t));
+        s.finish_manual_seek(id, true, t);
+        s.bind_lyric_seek(id, 2, t);
+        let confirmed = s.current_lyric_seek().unwrap();
+        assert_eq!(confirmed.epoch, 2);
+        assert_eq!(confirmed.command_target, 65.47959);
+        assert_eq!(confirmed.target, 65.479591);
+        s.expire_manual_seek(t + Duration::from_secs(3));
+        assert_eq!(s.current_lyric_seek().unwrap().epoch, 2);
+        s.pqi_id = Some(100);
+        assert!(s.current_lyric_seek().is_none());
+        s.pqi_id = Some(3);
+        let next = start(&mut s, 25.0, t + Duration::from_secs(4));
+        s.bind_lyric_seek(id, 2, t);
+        assert!(s.current_lyric_seek().is_none());
+        s.finish_manual_seek(next, false, t + Duration::from_secs(4));
+        s.bind_lyric_seek(next, 3, t + Duration::from_secs(4));
+        assert!(s.current_lyric_seek().is_none());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn lyric_cursor_echo_survives_progress_before_the_seek_reply() {
+        let t = Instant::now();
+        let mut s = playing(t);
+        s.desired_playing = true;
+        let id = start(&mut s, 65.0, t);
+        assert!(!s.reject_stale_seek_time(65.001, t + Duration::from_millis(10)));
+        assert!(!s.reject_stale_seek_time(65.040, t + Duration::from_millis(50)));
+        assert!(s.current_lyric_seek().is_none());
+        let reply = t + Duration::from_millis(70);
+        s.finish_manual_seek(id, true, reply);
+        s.bind_lyric_seek(id, 41, reply);
+        let seek = s.current_lyric_seek().unwrap();
+        assert_eq!((seek.epoch, seek.confirmed), (41, reply));
+        assert_eq!((seek.command_target, seek.target), (65.0, 65.001));
+        assert_eq!(s.manual_seek.unwrap().observed, Some(65.040));
+        assert!(s.reject_stale_seek_time(65.001, reply));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn lyric_cursor_weak_observation_cannot_consume_the_pending_echo() {
+        let t = Instant::now();
+        for before_reply in [true, false] {
+            let mut s = playing(t);
+            s.desired_playing = true;
+            let id = start(&mut s, 65.0, t);
+            if before_reply {
+                assert!(!s.reject_stale_seek_time(64.9, t));
+            }
+            let reply = t + Duration::from_millis(20);
+            s.finish_manual_seek(id, true, reply);
+            s.bind_lyric_seek(id, 42, reply);
+            if !before_reply {
+                assert!(!s.reject_stale_seek_time(64.9, reply));
+            }
+            assert!(s.current_lyric_seek().is_none());
+            assert_eq!(s.manual_seek.unwrap().observed, Some(64.9));
+            let echo = reply + Duration::from_millis(30);
+            assert!(!s.reject_stale_seek_time(65.0, echo));
+            let seek = s.current_lyric_seek().unwrap();
+            assert_eq!((seek.epoch, seek.confirmed, seek.target), (42, reply, 65.0));
+            assert_eq!(s.manual_seek.unwrap().expires, reply + OLD_EVENT_WINDOW);
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn lyric_cursor_echo_must_belong_to_a_live_dispatched_command() {
+        let t = Instant::now();
+        let mut s = playing(t);
+        s.desired_playing = true;
+        let id = s.queue_manual_seek(65.0, t).unwrap();
+        assert!(!s.reject_stale_seek_time(65.0, t));
+        assert!(s.begin_manual_seek(id, t, Duration::ZERO));
+        s.finish_manual_seek(id, true, t);
+        s.bind_lyric_seek(id, 43, t);
+        assert!(s.current_lyric_seek().is_none());
+        assert!(!s.reject_stale_seek_time(65.0, t + OLD_EVENT_WINDOW));
+        assert!(s.current_lyric_seek().is_none());
+
+        let later = t + Duration::from_secs(3);
+        let id = start(&mut s, 65.0, later);
+        s.finish_manual_seek(id, true, later);
+        s.bind_lyric_seek(id, 44, later);
+        assert!(!s.reject_stale_seek_time(64.9, later));
+        s.pqi_id = Some(99);
+        assert!(!s.reject_stale_seek_time(65.0, later));
+        assert!(s.current_lyric_seek().is_none());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn lyric_cursor_sq4_keeps_only_the_current_echoed_command_through_pause() {
+        let t = Instant::now();
+        let mut s = playing(t);
+        s.desired_playing = true;
+        let target = 323.923083;
+        for (epoch, echo, accepted) in [(1, target + 0.009, true), (2, target + 0.011, false)] {
+            let id = start(&mut s, target, t);
+            assert!(s.current_lyric_seek().is_none());
+            assert!(!s.reject_stale_seek_time(echo, t));
+            s.finish_manual_seek(id, true, t);
+            s.bind_lyric_seek(id, epoch, t);
+            assert_eq!(s.current_lyric_seek().is_some(), accepted);
+            if accepted {
+                s.status = "Paused".into();
+                s.desired_playing = false;
+                s.expire_manual_seek(t + Duration::from_secs(45));
+                s.status = "Playing".into();
+                s.desired_playing = true;
+                let resumed = s.current_lyric_seek().unwrap();
+                assert_eq!((resumed.epoch, resumed.command_target), (epoch, target));
+                assert_eq!(resumed.target, echo);
+            }
+        }
+    }
+
     // Use a synthetic Instant and projection. No callbacks, timers or devices.
     fn playing_packet(
         s: &mut SharedSnapshot,
@@ -721,7 +1055,10 @@ mod tests {
             // A synthetic replay, not an assertion about the source of any
             // particular observed discrepancy. The old PLL rewinds by 942 ms.
             let projected = target + 0.960;
-            assert_eq!(compute_playing_pll_position(projected, target + 0.018, false), Some(target + 0.018));
+            assert_eq!(
+                compute_playing_pll_position(projected, target + 0.018, false),
+                Some(target + 0.018)
+            );
             let (pll, note) = playing_packet(&mut s, target, ms(960), projected);
             assert!(pll.is_none());
             let note = note.unwrap();
@@ -767,7 +1104,11 @@ mod tests {
             let mut interrupted = s.clone();
             interrupt(&mut interrupted);
             assert!(!interrupted.continuing_seek_playback(true, later));
-            assert!(interrupted.manual_seek.unwrap().last_playing_sample.is_none());
+            assert!(interrupted
+                .manual_seek
+                .unwrap()
+                .last_playing_sample
+                .is_none());
         }
         assert!(!s.continuing_seek_playback(false, later));
         let (pll, note) = playing_packet(&mut s, 12.0, later, 12.5);

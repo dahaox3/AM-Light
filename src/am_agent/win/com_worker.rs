@@ -962,6 +962,7 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                             prev_title,
                             prev_artist,
                             prev_pos,
+                            settled_playing,
                             has_shared_queue,
                             mut shared_queue_backup,
                         ) = {
@@ -983,6 +984,13 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                                         s.title.clone(),
                                         s.artist.clone(),
                                         s.current_position_sec(),
+                                        s.active
+                                            && s.status == "Playing"
+                                            && !s.awaiting_audio_onset
+                                            && !s.pending_play_tracks
+                                            && !s.cmd_in_flight
+                                            && s.seeking_in_flight == 0
+                                            && s.transition_from_pqi.is_none(),
                                         !s.queue_tracks.is_empty(),
                                         if needs_shared_queue {
                                             s.queue_tracks.clone()
@@ -1003,6 +1011,7 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                                         String::new(),
                                         String::new(),
                                         0.0,
+                                        false,
                                         false,
                                         Vec::new(),
                                     )
@@ -1202,9 +1211,10 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                                     ) {
                                         sess.last_queue_pos = live_pos;
                                     }
-                                    match resolve_manual_prev_route(
+                                    let route = resolve_manual_prev_route(
                                         repeat_mode,
                                         prev_pos,
+                                        settled_playing,
                                         sess.started_via_library_params,
                                         sess.loaded_queue_prefix_offset,
                                         sess.loaded_queue_initial_end_offset,
@@ -1218,7 +1228,14 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                                         &prev_title,
                                         &prev_artist,
                                         &sess.cloud_lib_id_cache,
-                                    ) {
+                                    );
+                                    crate::logger::info("AMAgent", &format!(
+                                        "previous epoch={cmd_ep} settled={settled_playing} pos={} prefix={} explicit={}",
+                                        sess.last_queue_pos,
+                                        sess.loaded_queue_prefix_offset,
+                                        matches!(route, ManualSkipRoute::ExplicitStart { .. }),
+                                    ));
+                                    match route {
                                         ManualSkipRoute::ExplicitStart {
                                             window,
                                             rel_selected,
@@ -1861,10 +1878,14 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                                 snap.finish_output_command(effective_action == "play", ok);
                             }
                         }
+                        let mut confirmed_seek_epoch = None;
                         if effective_action == "seek" {
-                            crate::am_exclusive::notify_transport(
+                            let epoch = crate::am_exclusive::notify_transport_epoch(
                                 crate::am_exclusive::ExclusiveTransportEvent::SeekCommit,
                             );
+                            if !reconnected_fresh && sent_cmd_name == "SetPositionWithConfirmation" {
+                                confirmed_seek_epoch = epoch;
+                            }
                             if let Some(started) = seek_started {
                                 seek_trace::record_result(
                                     started, value.unwrap_or(0.0).max(0.0), sent_cmd_name,
@@ -2042,7 +2063,11 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                                         }
                                         "seek" => {
                                             if let Some(id) = seek_id {
-                                                snap.finish_manual_seek(id, true, Instant::now());
+                                                let now = Instant::now();
+                                                snap.finish_manual_seek(id, true, now);
+                                                if let Some(epoch) = confirmed_seek_epoch {
+                                                    snap.bind_lyric_seek(id, epoch, now);
+                                                }
                                             }
                                         }
                                         "volume" => {

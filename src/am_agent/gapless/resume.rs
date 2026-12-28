@@ -13,6 +13,7 @@ pub(in crate::am_agent) struct PausedOutput {
     late_by: f64,
     paused: Instant,
     resumed: Option<Instant>,
+    resumed_time: Option<(Instant, f64)>,
     acknowledged: bool,
     playing: bool,
 }
@@ -72,6 +73,7 @@ impl SharedSnapshot {
             late_by,
             paused: now,
             resumed: None,
+            resumed_time: None,
             acknowledged: false,
             playing: false,
         };
@@ -125,6 +127,12 @@ impl SharedSnapshot {
             if !t.is_finite() || (!near(saved.frozen) && !near(delay)) {
                 return value;
             }
+            if saved.playing && self.status == "Playing" && self.desired_playing
+                && saved.resumed.is_some_and(|start| now >= start)
+                && t > AUDIO_ONSET_MIN_ADVANCE_SEC
+            {
+                saved.resumed_time = Some((now, t));
+            }
             // Protect only a local pause acknowledgement in the existing
             // optimistic window. With no new device proof, normal callbacks
             // still drive the resumed position.
@@ -159,10 +167,23 @@ impl SharedSnapshot {
         let Some((epoch,boundary)) = lookup(saved.proof, start, now) else {return false};
         self.paused_output = None;
         let Some(progress) = now.checked_duration_since(boundary) else {return false};
+        let elapsed = now.duration_since(start).as_secs_f64();
+        let advanced = progress.as_secs_f64() - saved.frozen;
         if epoch == 0 || epoch == saved.original.output
-            || (progress.as_secs_f64() - saved.frozen - now.duration_since(start).as_secs_f64()).abs() > 0.14
+            || advanced < -0.14 || advanced > elapsed + 0.14
             || progress.as_secs_f64() > self.duration_sec
         {return false;}
+        // Apple may count from the Play command while the device is still
+        // opening. Only remeasure a known delay if a matching callback saw
+        // that exact head start. The frame proof remains the sole origin.
+        let startup = elapsed - advanced;
+        let late_by = saved.resumed_time
+            .map(|(at, t)| callback_lag(boundary, at, t))
+            .filter(|&lag| {
+                startup > 0.14 && lag >= 0.14
+                    && (lag - (saved.late_by - startup)).abs() < 0.14
+            })
+            .unwrap_or(saved.late_by);
         self.post_resume_resync_until = None;
         self.gapless = Some(GaplessStart {
             output: epoch,
@@ -170,7 +191,7 @@ impl SharedSnapshot {
             source: ClockSource::ContinuousOutput {
                 boundary,
                 verified: now,
-                late_by: Some(saved.late_by),
+                late_by: Some(late_by),
                 last_late: None,
                 aligned: None,
                 anchored_to_output: true,
@@ -261,6 +282,52 @@ mod tests {
         assert_eq!(s.gapless_event_time(Some(12.1),at),Some(12.1));
         assert_eq!(s.gapless_lyrics_output(31),None);
     }
+
+    #[test]
+    fn gapless_resume_slow_device_remeasures_only_a_correlated_playing_callback() {
+        let start = Instant::now() - Duration::from_secs(1);
+        let at = start + Duration::from_millis(750);
+        // 450 ms of startup, then 300 ms of real output on the same media.
+        let boundary = at - Duration::from_millis(30_300);
+        for (callback, delay_ms) in [
+            (Some(29.682), 550), // Apple started at the Play command
+            (Some(29.232), 1000), // Apple waited for the device too
+            (Some(29.432), 1000), // does not match the measured head start
+            (None, 1000),
+        ] {
+            let mut s = paused(start - Duration::from_secs(600));
+            s.begin_output_resume(start);
+            s.finish_output_command(true, true);
+            s.status = "Playing".into();
+            s.desired_playing = true;
+            s.post_resume_resync_until = Some(start + POST_RESUME_RESYNC_WINDOW);
+            let sample = start + Duration::from_millis(700);
+            assert_eq!(s.observe_output_resume(callback, Some("Playing"), sample), callback);
+            assert!(s.restore_output(at, |_, _, _| Some((12, boundary))));
+            assert_eq!(s.anchor_instant, Some(boundary));
+            assert_eq!(s.gapless_delay_ms(), Some(delay_ms));
+            let tick = start + Duration::from_secs(1);
+            let position = 30.55 - delay_ms as f64 / 1000.0 - 0.018;
+            assert_eq!(s.gapless_event_time(Some(position), tick), None);
+            assert_eq!(s.gapless_lyrics_output(31), Some((805, 12)));
+            assert_eq!(s.gapless_event_time(Some(12.1), tick), Some(12.1));
+            assert_eq!(s.gapless_lyrics_output(31), None);
+        }
+    }
+
+    #[test]
+    fn gapless_resume_slow_device_never_loses_pre_pause_time_or_invents_progress() {
+        let start = Instant::now();
+        let at = start + Duration::from_millis(750);
+        for millis in [29_850, 30_900] {
+            let mut s = playing(start);
+            let boundary = at - Duration::from_millis(millis);
+            assert!(!s.restore_output(at, |_, _, _| Some((12, boundary))));
+            assert_eq!(s.anchor_pos_sec, 29.3);
+            assert_eq!(s.gapless_lyrics_output(31), None);
+        }
+    }
+
     #[test]
     fn gapless_resume_rejects_bad_or_stale_runs_and_callbacks() {
         let start=Instant::now();

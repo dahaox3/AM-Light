@@ -26,6 +26,11 @@ struct ConverterRegistration final {
     std::uint32_t appleChannelsPerFrame{};
 };
 
+// The long-lived Apple decoder can be initialized through its ALAC
+// configuration without an exported AudioConverterNew. A plain description
+// query on the same handle has no such timing significance.
+enum class ConverterDiscovery { Created, Description, AlacConfigured };
+
 struct ConverterRegistrationSnapshot final {
     std::size_t slot{};
     std::uint64_t registrationId{};
@@ -48,7 +53,8 @@ public:
     AudioCoreConverterRegistry& operator=(const AudioCoreConverterRegistry&) = delete;
 
     bool Register(const ConverterRegistration& registration,
-                  bool descriptorRefresh = false) noexcept {
+                  ConverterDiscovery discovery = ConverterDiscovery::Created, std::uint32_t sourceRate = 0,
+                  std::uint32_t sourcePacketFrames = 0) noexcept {
         if (!registration.converter || registration.mediaGeneration == 0 ||
             !IsValidFormat(registration.outputFormat) ||
             (registration.sourceBitDepth != 0 &&
@@ -57,6 +63,9 @@ public:
             return false;
         }
         Slot* slot = FindSlot(registration.converter);
+        const bool descriptorRefresh = discovery != ConverterDiscovery::Created;
+        const bool initialConfig = !slot && discovery == ConverterDiscovery::AlacConfigured &&
+            sourceRate == registration.outputFormat.sampleRate && sourcePacketFrames > 1;
         // A property query describes the same decoder lifetime. Preserve its
         // frame cursor, binding and pending PCM when only precision/observation
         // metadata becomes available. Actual creation always mints a new ID.
@@ -70,6 +79,16 @@ public:
             slot->appleBytesPerFrame.load(std::memory_order_acquire) == registration.appleBytesPerFrame &&
             (registration.sourceBitDepth == 0 || slot->sourceBitDepth.load(std::memory_order_acquire) == 0 ||
              slot->sourceBitDepth.load(std::memory_order_acquire) == registration.sourceBitDepth)) {
+            const auto previousRate = slot->encodedRate.load(std::memory_order_relaxed);
+            const auto previousPacket = slot->encodedPacketFrames.load(std::memory_order_relaxed);
+            if ((previousRate && sourceRate && previousRate != sourceRate) ||
+                (previousPacket && sourcePacketFrames && previousPacket != sourcePacketFrames)) {
+                slot->prefixInterrupted.store(true, std::memory_order_release);
+                slot->tailToken.store(0, std::memory_order_release);
+            }
+            if (sourceRate) slot->encodedRate.store(sourceRate, std::memory_order_relaxed);
+            if (sourcePacketFrames)
+                slot->encodedPacketFrames.store(sourcePacketFrames, std::memory_order_relaxed);
             slot->observationId.store(registration.observationId, std::memory_order_release);
             if (registration.sourceBitDepth != 0) {
                 UpdateSourcePrecision(registration.converter, registration.sourceBitDepth,
@@ -96,6 +115,13 @@ public:
         // released with release semantics.
         slot->key.store(kReservedKey, std::memory_order_release);
         slot->registrationId.store(++nextRegistrationId_, std::memory_order_release);
+        // A descriptor query alone cannot prove the beginning of a decoder.
+        slot->prefixInterrupted.store(descriptorRefresh && !initialConfig, std::memory_order_relaxed);
+        slot->knownDecoder.store(!descriptorRefresh || initialConfig, std::memory_order_relaxed);
+        slot->tailToken.store(0, std::memory_order_relaxed);
+        slot->encodedRate.store(sourceRate, std::memory_order_relaxed);
+        slot->encodedPacketFrames.store(sourcePacketFrames, std::memory_order_relaxed);
+        slot->firstBoundGeneration.store(0, std::memory_order_relaxed);
         slot->rate.store(registration.outputFormat.sampleRate, std::memory_order_relaxed);
         slot->channels.store(registration.outputFormat.channels, std::memory_order_relaxed);
         slot->validBits.store(registration.outputFormat.validBits, std::memory_order_relaxed);
@@ -191,6 +217,8 @@ public:
                 slot->sourceBitDepth.load(std::memory_order_acquire)))) {
             return false;
         }
+        if (!slot->firstBoundGeneration.load(std::memory_order_relaxed))
+            slot->firstBoundGeneration.store(mediaGeneration, std::memory_order_relaxed);
         slot->nextFrame.store(0, std::memory_order_release);
         slot->discontinuity.store(true, std::memory_order_release);
         slot->bound.store(true, std::memory_order_release);
@@ -253,6 +281,75 @@ public:
 
     // Read under the same Runtime control lock that serializes Register.
     std::uint64_t LatestRegistrationId() const noexcept { return nextRegistrationId_; }
+
+    // Control-thread timing evidence only. Keep these fields out of the hot
+    // PCM snapshot and leave the queue's own discontinuity rules unchanged.
+    bool SameRateDecoder(const ConverterRegistrationSnapshot& snapshot,
+                         std::uint32_t* packetFrames) const noexcept {
+        if (!snapshot.bound || snapshot.slot >= slots_.size()) return false;
+        const auto& slot = slots_[snapshot.slot];
+        if (slot.registrationId.load(std::memory_order_acquire) != snapshot.registrationId ||
+            slot.encodedRate.load(std::memory_order_relaxed) != snapshot.registration.outputFormat.sampleRate)
+            return false;
+        if (packetFrames) *packetFrames = slot.encodedPacketFrames.load(std::memory_order_relaxed);
+        return true;
+    }
+
+    bool SeekPrefixIntact(const ConverterRegistrationSnapshot& snapshot,
+                          std::uint64_t firstGeneration, std::uint32_t* packetFrames = nullptr) const noexcept {
+        if (!firstGeneration || snapshot.slot >= slots_.size()) return false;
+        const auto& slot = slots_[snapshot.slot];
+        return slot.firstBoundGeneration.load(std::memory_order_relaxed) == firstGeneration &&
+            !slot.prefixInterrupted.load(std::memory_order_acquire) && SameRateDecoder(snapshot, packetFrames);
+    }
+
+    // Read only after a failed control-thread rebind. Diagnostic values
+    // cannot establish continuity or replace a failed proof.
+    struct RebindEvidence {
+        std::uint64_t firstGeneration{}, tailToken{};
+        bool interrupted{}, known{};
+    };
+    RebindEvidence InspectRebind(const ConverterRegistrationSnapshot& d) const noexcept {
+        if (d.slot >= slots_.size()) return {};
+        const auto& slot = slots_[d.slot];
+        if (slot.registrationId.load(std::memory_order_acquire) != d.registrationId) return {};
+        return {slot.firstBoundGeneration.load(std::memory_order_relaxed),
+                slot.tailToken.load(std::memory_order_acquire),
+                slot.prefixInterrupted.load(std::memory_order_acquire),
+                slot.knownDecoder.load(std::memory_order_acquire)};
+    }
+
+    // EOF always terminates a seek proof. Only the natural continuation
+    // of that specific EOF can keep a separate tail-relative clock alive.
+    bool TailIntact(const ConverterRegistrationSnapshot& snapshot, std::uint64_t token,
+                    std::uint32_t* packetFrames) const noexcept {
+        if (!token || snapshot.slot >= slots_.size()) return false;
+        const auto& slot = slots_[snapshot.slot];
+        return slot.knownDecoder.load(std::memory_order_acquire) &&
+            slot.tailToken.load(std::memory_order_acquire) == token &&
+            SameRateDecoder(snapshot, packetFrames);
+    }
+
+    // A Playing change can precede the actual decoder EOF. Do not terminate
+    // a seek origin, or overwrite an existing tail proof, on that hint.
+    bool ArmEarlyTail(const ConverterRegistrationSnapshot& snapshot, std::uint64_t token) noexcept {
+        if (!token || !SameRateDecoder(snapshot, nullptr)) return false;
+        auto& slot = slots_[snapshot.slot];
+        std::uint64_t empty{};
+        return slot.knownDecoder.load(std::memory_order_acquire) &&
+            slot.tailToken.compare_exchange_strong(empty, token, std::memory_order_acq_rel);
+    }
+
+    std::uint64_t InterruptSeekPrefix(void* converter, std::uint64_t tailToken = 0) noexcept {
+        if (converter) {
+            if (auto* slot = FindSlot(converter)) {
+                slot->prefixInterrupted.store(true, std::memory_order_release);
+                if (tailToken) return slot->tailToken.exchange(tailToken, std::memory_order_acq_rel);
+                slot->tailToken.store(0, std::memory_order_release);
+            }
+        }
+        return 0;
+    }
 
     // Same lookup as FindCandidate, but used when AudioUnit stream-format
     // metadata has no source precision.  The caller receives the precision
@@ -323,8 +420,28 @@ public:
         }
     }
 
-    void Reset(void* converter) noexcept {
+    // A native Reset between zero-packet EOF and the first new block must
+    // still reset the real cursor and invalidate every seek origin. Exchange
+    // the old tail witness for an untrusted nonce *before* taking the runtime
+    // lock. No reader can accept it until control validates the old cursor.
+    struct TailReset {
+        std::uint64_t prior{}, frames{};
+    };
+    TailReset ResetAtEof(void* converter, std::uint64_t nonce) noexcept {
         if (auto* slot = FindSlot(converter)) {
+            slot->prefixInterrupted.store(true, std::memory_order_release);
+            const auto prior = slot->tailToken.exchange(nonce, std::memory_order_acq_rel);
+            const auto frames = slot->nextFrame.exchange(0, std::memory_order_acq_rel);
+            if (!slot->discontinuity.exchange(true, std::memory_order_acq_rel))
+                return {prior, frames};
+        }
+        return {};
+    }
+
+    void Reset(void* converter, bool continuingEof = false) noexcept {
+        if (auto* slot = FindSlot(converter)) {
+            slot->prefixInterrupted.store(true, std::memory_order_release);
+            if (!continuingEof) slot->tailToken.store(0, std::memory_order_release);
             slot->nextFrame.store(0, std::memory_order_release);
             slot->discontinuity.store(true, std::memory_order_release);
         }
@@ -434,6 +551,11 @@ private:
         std::atomic<std::uint64_t> nextFrame{};
         std::atomic<bool> discontinuity{};
         std::atomic<bool> bound{};
+        std::atomic<bool> prefixInterrupted{};
+        std::atomic<bool> knownDecoder{};
+        std::atomic<std::uint64_t> tailToken{};
+        std::atomic<std::uint32_t> encodedRate{}, encodedPacketFrames{};
+        std::atomic<std::uint64_t> firstBoundGeneration{};
     };
 
     static constexpr std::uintptr_t kReservedKey = 1;

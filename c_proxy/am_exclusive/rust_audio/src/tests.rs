@@ -163,6 +163,7 @@ unsafe extern "C" fn read(ctx:Handle,pcm:*mut i32,n:u32,w:*mut u32,end:*mut u32)
         2=>{*w=3;*end=1;}
         3=>return 1,
         4=>{*w=n+1;return OK;}
+        6=>{*w=2;return WOULD_BLOCK;}
         5=>{
             f.entered.store(true,Release);
             while !f.release.load(Acquire) {thread::yield_now();}
@@ -233,6 +234,136 @@ fn native_first_strict_then_explicit_compatibility() {
     t.f.kind[0].store(16,Release);
     assert_eq!(t.open(48000,24,0).unwrap_err(),UNSUPPORTED);
     assert_eq!(t.open(48000,24,1).unwrap().valid_bits,16);
+}
+
+#[test]
+fn submission_clock_never_pairs_different_publications() {
+    let clock = SubmissionClock::default();
+    assert_eq!(clock.sample(), (0, 0));
+    clock.publish(1, 107);
+    assert_eq!(clock.sample(), (1, 107));
+    // Stop a publication between its frame and timestamp stores.
+    clock.version.store(3, Relaxed);
+    clock.frames.store(2, Release);
+    assert_eq!(clock.sample(), (2, 0));
+    clock.qpc.store(207, Release);
+    assert_eq!(clock.sample(), (2, 0));
+    clock.version.store(4, Release);
+    assert_eq!(clock.sample(), (2, 207));
+
+    thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            for frames in 3..=100_000 {
+                if frames % 1000 == 0 { clock.publish(0, 0); }
+                clock.publish(frames, frames * 100 + 7);
+            }
+        });
+        while !writer.is_finished() {
+            let (frames, qpc) = clock.sample();
+            if qpc != 0 { assert_eq!(qpc, frames * 100 + 7); }
+        }
+    });
+    assert_eq!(clock.sample(), (100_000, 10_000_007));
+}
+
+#[test]
+fn submission_clock_ignores_empty_periods_and_restarts_cleanly() {
+    let f = Feed::default();
+    let t = Trial::new();
+    let stamp = || {
+        let s = t.status();
+        (s.submitted_frames, s.submitted_qpc)
+    };
+    unsafe {
+        t.open(48000, 24, 0).unwrap();
+        assert_eq!(aml_asio_start(t.sink, f.ctx(), Some(read)), OK);
+        let sw = t.cb().switch;
+        assert_eq!(stamp(), (0, 0));
+        let mut before = 0;
+        let mut after = 0;
+        assert_ne!(QueryPerformanceCounter(&mut before), 0);
+        sw(0, 0);
+        assert_ne!(QueryPerformanceCounter(&mut after), 0);
+        let first = stamp();
+        assert_eq!(first.0, FRAMES as u64);
+        assert!(first.1 != 0 && (before as u64..=after as u64).contains(&first.1));
+
+        aml_asio_set_blocked(t.sink, 1);
+        sw(1, 0);
+        aml_asio_set_blocked(t.sink, 0);
+        f.mode.store(1, Release);
+        sw(0, 0);
+        assert_eq!(stamp(), first);
+        assert_eq!(aml_asio_stop(t.sink, 0), OK);
+        assert_eq!(aml_asio_start(t.sink, f.ctx(), Some(read)), OK);
+        assert_eq!(stamp(), (first.0, 0));
+        f.mode.store(0, Release);
+        (t.cb().time)(null_mut(), 1, 0);
+        let second = stamp();
+        assert_eq!(second.0, 2 * FRAMES as u64);
+        assert!(second.1 >= first.1);
+
+        let handle = t.sink as usize;
+        let closing = thread::spawn(move || aml_asio_close(handle as *mut AmlAsio, 1));
+        until(|| (*t.sink).drain.load(Acquire));
+        sw(0, 0);
+        sw(1, 0);
+        sw(0, 0);
+        assert_eq!(closing.join().unwrap(), OK);
+        assert_eq!(stamp(), second);
+
+        t.open(48000, 24, 0).unwrap();
+        assert_eq!(stamp(), (0, 0));
+        assert_eq!(aml_asio_start(t.sink, f.ctx(), Some(read)), OK);
+        sw(1, 0); // stale callback from the previous session
+        assert_eq!(stamp(), (0, 0));
+        f.mode.store(2, Release);
+        (t.cb().switch)(0, 0); // partial terminal buffer with three real frames
+        let last = stamp();
+        assert_eq!(last.0, 3);
+        assert!(last.1 >= second.1);
+        (t.cb().switch)(1, 0);
+        assert_eq!(stamp(), last);
+        assert_eq!(aml_asio_close(t.sink, 0), OK);
+    }
+}
+
+#[test]
+fn waits_need_fresh_media_and_only_zero_read_silence() {
+    let f = Feed::default();
+    let t = Trial::new();
+    unsafe {
+        for failure in [0, 1, 2] {
+            t.open(48000, 24, 0).unwrap();
+            assert_eq!(aml_asio_start(t.sink, f.ctx(), Some(read)), OK);
+            let sw = t.cb().switch;
+            f.mode.store(0, Release);
+            sw(0, 0);
+            let before = t.status();
+            assert_eq!(before.wait_recovered, 0);
+            f.mode.store(if failure == 1 { 6 } else { 1 }, Release);
+            sw(1, 0);
+            f.mode.store(1, Release);
+            aml_asio_set_blocked(t.sink, (failure == 2) as u32);
+            sw(0, 0);
+            aml_asio_set_blocked(t.sink, 0);
+            sw(1, 0);
+            let waiting = t.status();
+            assert_eq!((waiting.source_waits, waiting.silence_frames, waiting.wait_recovered), (1, 24, 0));
+            assert_eq!((waiting.submitted_frames, waiting.submitted_qpc),
+                       (before.submitted_frames, before.submitted_qpc));
+            f.mode.store(0, Release);
+            sw(0, 0);
+            sw(1, 0);
+            let after = t.status();
+            assert_eq!(after.submitted_frames, 24);
+            assert_eq!(after.wait_recovered, (failure == 0) as u32);
+            f.mode.store(2, Release);
+            sw(0, 0);
+            assert_eq!(t.status().wait_recovered, 0);
+            assert_eq!(aml_asio_close(t.sink, 0), OK);
+        }
+    }
 }
 
 #[test]

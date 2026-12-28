@@ -1108,6 +1108,12 @@ impl AppUi {
         secret_present: HashMap<(String, String), bool>,
         announce: bool,
     ) {
+        // A directory may now contain a new version under the very same ID.
+        // Never wake code from an old plugin snapshot after a rescan.
+        if self.lyrics_webview_host.is_parked() {
+            self.unmount_lyrics_webview();
+        }
+        self.folia_session = Default::default();
         self.plugins_ui.scanning = false;
         let count = plugins.len();
         self.plugins_ui
