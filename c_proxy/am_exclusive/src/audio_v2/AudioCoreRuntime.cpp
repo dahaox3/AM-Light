@@ -1,4 +1,5 @@
 #include "AudioCoreRuntime.h"
+#include "OutputVisualizer.h"
 #include "../AudioErrors.h"
 #include "../AudioFormatPolicy.h"
 
@@ -86,6 +87,7 @@ bool AudioCoreRuntime::Start(const AudioCoreRuntimeCallbacks& callbacks) noexcep
     observedPlaybackItem_ = pausedPlaybackItem_ = pausedPlaybackGeneration_ = 0;
     seekFence_ = false;
     seekRebuild_ = {};
+    seekQueueBaseline_ = {};
     latestSeekEpoch_ = 0;
     seekFenceReleaseTick_ = 0;
     streamingProducerDrainPending_ = false;
@@ -97,6 +99,7 @@ bool AudioCoreRuntime::Start(const AudioCoreRuntimeCallbacks& callbacks) noexcep
     directSelectionArmGeneration_.store(0, std::memory_order_release);
     transportSkipArmEpoch_.store(0, std::memory_order_release);
     transportSkipArmGeneration_.store(0, std::memory_order_release);
+    transportSkipMeterDeadlineTick_.store(0, std::memory_order_release);
     directSelectionSkipEpoch_.store(0, std::memory_order_release);
     directSelectionArmDeadlineTick_.store(0, std::memory_order_release);
     pendingLocalSuccessor_ = nullptr;
@@ -173,11 +176,13 @@ void AudioCoreRuntime::ResetTransportSession() noexcept {
     resumeProducerFrames_ = 0;
     seekFence_ = false;
     seekRebuild_ = {};
+    seekQueueBaseline_ = {};
     latestSeekEpoch_ = seekFenceReleaseTick_ = 0;
     directSelectionArmEpoch_.store(0, std::memory_order_release);
     directSelectionArmGeneration_.store(0, std::memory_order_release);
     transportSkipArmEpoch_.store(0, std::memory_order_release);
     transportSkipArmGeneration_.store(0, std::memory_order_release);
+    transportSkipMeterDeadlineTick_.store(0, std::memory_order_release);
     directSelectionSkipEpoch_.store(0, std::memory_order_release);
     directSelectionArmDeadlineTick_.store(0, std::memory_order_release);
 }
@@ -254,10 +259,12 @@ void AudioCoreRuntime::SetUiEnabled(bool enabled, bool notifyOff, bool acknowled
     directSelectionArmGeneration_.store(0, std::memory_order_release);
     transportSkipArmEpoch_.store(0, std::memory_order_release);
     transportSkipArmGeneration_.store(0, std::memory_order_release);
+    transportSkipMeterDeadlineTick_.store(0, std::memory_order_release);
     directSelectionSkipEpoch_.store(0, std::memory_order_release);
     directSelectionArmDeadlineTick_.store(0, std::memory_order_release);
     pendingLocalSuccessor_ = nullptr;
     pendingLocalRebindConverter_.store(nullptr, std::memory_order_release);
+    seekQueueBaseline_ = {};
     latestSeekEpoch_ = 0;
     seekFenceReleaseTick_ = 0;
     nativeInitialized_ = false;
@@ -339,6 +346,8 @@ void AudioCoreRuntime::OnTransportPlaybackState(std::uint64_t revision, bool pla
     ControlScope lock(*this);
     if (revision <= latestPlaybackStateRevision_) return;
     latestPlaybackStateRevision_ = revision;
+    if (!playing || !observedPlaybackPlaying_ || queueItem != observedPlaybackItem_)
+        outputVisualizer.Break();
     playbackStateAvailable_ = true;
     observedPlaybackPlaying_ = playing;
     observedPlaybackItem_ = queueItem;
@@ -421,6 +430,9 @@ void AudioCoreRuntime::OnTransportSelectionArm(std::uint64_t epoch) noexcept {
 
 void AudioCoreRuntime::OnTransportSkipArm(std::uint64_t epoch) noexcept {
     if (!UiEnabled() || epoch == 0) return;
+    // A rejected Previous/Next sends no matching Skip. Give the meter the
+    // same guard interval as a row selection, without expiring the command.
+    transportSkipMeterDeadlineTick_.store(GetTickCount64() + 750, std::memory_order_release);
     transportSkipArmGeneration_.store(
         boundMediaGeneration_.load(std::memory_order_acquire), std::memory_order_release);
     transportSkipArmEpoch_.store(epoch, std::memory_order_release);
@@ -443,6 +455,7 @@ void AudioCoreRuntime::OnTransportSkip(std::uint64_t epoch) noexcept {
             transportSkipArmGeneration_.load(std::memory_order_acquire);
         transportSkipArmEpoch_.store(0, std::memory_order_release);
         transportSkipArmGeneration_.store(0, std::memory_order_release);
+        transportSkipMeterDeadlineTick_.store(0, std::memory_order_release);
         const auto currentGeneration = boundMediaGeneration_.load(std::memory_order_acquire);
         if (armedGeneration == 0 || currentGeneration != armedGeneration) {
             Wake();
@@ -518,6 +531,11 @@ void AudioCoreRuntime::OnTransportSeekBegin(std::uint64_t epoch) noexcept {
     ControlScope lock(*this);
     if (epoch < latestSeekEpoch_) return;
     AdvanceEventEpochLocked();
+    // A repeated begin leaves the original interval ambiguous. Preserve the
+    // existing transport behavior but invalidate its diagnostic pairing.
+    seekQueueBaseline_ = epoch > latestSeekEpoch_
+        ? SeekQueueBaseline{epoch, nextMediaGeneration_, registry_.LatestRegistrationId()}
+        : SeekQueueBaseline{};
     latestSeekEpoch_ = epoch;
     seekFence_ = true;
     seekFenceReleaseTick_ = 0;
@@ -535,20 +553,39 @@ void AudioCoreRuntime::OnTransportSeekBegin(std::uint64_t epoch) noexcept {
     Wake();
 }
 
-void AudioCoreRuntime::OnTransportSeekCommit(std::uint64_t epoch) noexcept {
-    if (!UiEnabled() || epoch == 0) return;
+AudioCoreRuntime::SeekQueueStats AudioCoreRuntime::OnTransportSeekCommit(std::uint64_t epoch) noexcept {
+    if (!UiEnabled() || epoch == 0) return {};
     ControlScope lock(*this);
-    if (epoch != latestSeekEpoch_) return;
+    if (epoch != latestSeekEpoch_) return {};
     AdvanceEventEpochLocked();
+    const auto baseline = seekQueueBaseline_;
+    seekQueueBaseline_ = {};
+    SeekQueueStats stats{};
+    stats.paired = baseline.epoch == epoch && seekFence_ && !seekFenceReleaseTick_;
+    const auto generation = boundMediaGeneration_.load(std::memory_order_acquire);
+    stats.multipleGenerations = stats.paired && nextMediaGeneration_ > baseline.generation &&
+        nextMediaGeneration_ - baseline.generation > 1;
+    ConverterRegistrationSnapshot before{};
+    const bool candidate = stats.paired && graphBound_ && generation > baseline.generation &&
+        generation == coordinator_.MediaGeneration() && graphConverter_ == BoundConverter() &&
+        !pendingGraphBind_.converter && !pendingCaptureOwner_ &&
+        registry_.Snapshot(graphConverter_, before) && before.bound &&
+        before.registration.mediaGeneration == generation;
+    stats.newRegistration = candidate && before.registrationId > baseline.registration;
     // Drop any transient generation accumulated during the drag, then require
     // a genuinely quiet control-plane window before endpoint activation. Any
     // subsequent Apple graph/client mutation extends this deadline, and a new
     // seek epoch cancels it entirely until that later epoch commits.
-    RetireCaptureLocked(true);
+    RetireCaptureLocked(true, false, candidate ? &stats : nullptr);
     TryBindGraphLocked();
     seekFence_ = true;
     seekFenceReleaseTick_ = GetTickCount64() + 500;
     Wake();
+    ConverterRegistrationSnapshot after{};
+    stats.sameRegistrationAfterCommit = candidate && graphBound_ &&
+        registry_.Snapshot(BoundConverter(), after) && after.bound &&
+        after.registrationId == before.registrationId;
+    return stats;
 }
 
 void AudioCoreRuntime::OnConverterCreated(void* converter,
@@ -1715,6 +1752,7 @@ void AudioCoreRuntime::WakeIfEventsPending() const noexcept {
 }
 
 void AudioCoreRuntime::AdvanceEventEpochLocked() noexcept {
+    outputVisualizer.Break();
     ++eventEpoch_;
     {
         std::lock_guard lock(pendingEventMutex_);
@@ -1774,10 +1812,44 @@ bool AudioCoreRuntime::ReadPlaybackProgress(std::uint64_t revision, std::uint64_
     return true;
 }
 
-bool AudioCoreRuntime::RunningOutputLocked() const noexcept {
+bool AudioCoreRuntime::TryVisualizerFormat(std::uint32_t& rate, std::uint32_t& outputBits,
+                                           std::uint32_t& sourceRate,
+                                           std::uint32_t& sourceBits) const noexcept {
+    rate = outputBits = sourceRate = sourceBits = 0;
+    // A contended control path wins. No analysis or IPC under this lock.
+    std::unique_lock lock(controlMutex_, std::try_to_lock);
+    if (!lock.owns_lock() || !RunningOutputLocked(false) || resumePrebufferPending_ ||
+        resumeProducerPending_ || coordinator_.Sink().WaitingForSource()) return false;
+    const auto& output = coordinator_.OutputFormat();
+    const auto& source = coordinator_.SourceFormat();
+    if (source.channels != 2 || output.channels != 2) return false;
+    rate = output.sampleRate;
+    outputBits = output.validBits;
+    // Subscription identity describes the listener, not ownership of the
+    // samples. An early Playing may still overlap the old item's tail. The
+    // meter follows the device, but only a provably bound item can claim
+    // source metadata. A shared gapless queue needs a new proof after EOF.
+    if (!streamingTailFrame_ && CanAttributePlaybackLocked() &&
+        source.sampleRate >= 8000 && source.sampleRate <= 768000) {
+        sourceRate = source.sampleRate;
+        // Float/AAC work widths do not establish source integer precision.
+        if (coordinator_.IsSourceMappingExact() &&
+            (source.sourceValidBits == 16 || source.sourceValidBits == 24 ||
+             source.sourceValidBits == 32)) {
+            sourceBits = source.sourceValidBits;
+        }
+    }
+    return rate && OutputVisualizer::IsOutputPrecision(outputBits);
+}
+
+bool AudioCoreRuntime::RunningOutputLocked(bool requirePlayingItem) const noexcept {
     const auto generation = boundMediaGeneration_.load(std::memory_order_acquire);
-    return UiEnabled() && graphBound_ && generation && playbackStateAvailable_ &&
-        observedPlaybackPlaying_ && latestPlaybackStateRevision_ && observedPlaybackItem_ &&
+    // The visualizer observes submitted output without attributing it to a
+    // queue item. A broker attaching mid-song may have no transport snapshot.
+    const bool playing = requirePlayingItem
+        ? playbackStateAvailable_ && observedPlaybackPlaying_ && latestPlaybackStateRevision_ && observedPlaybackItem_
+        : !playbackStateAvailable_ || observedPlaybackPlaying_;
+    return UiEnabled() && graphBound_ && generation && playing &&
         !userPauseIntent_ && !seekFence_ && !graphPaused_ && !graphControlPending_ &&
         !endOfStreamDrainPending_ && !streamingProducerDrainPending_ &&
         !streamingEofCandidateConverter_.load(std::memory_order_acquire) &&
@@ -1789,7 +1861,11 @@ bool AudioCoreRuntime::RunningOutputLocked() const noexcept {
         // dispose. Apply the same deadline as the graph's selection guard.
         (directSelectionArmGeneration_.load(std::memory_order_acquire) != generation ||
          GetTickCount64() > directSelectionArmDeadlineTick_.load(std::memory_order_acquire)) &&
-        transportSkipArmGeneration_.load(std::memory_order_acquire) != generation;
+        // Only an unattributed meter can resume on fresh device periods.
+        // Timing and source format still require a resolved transport.
+        (transportSkipArmGeneration_.load(std::memory_order_acquire) != generation ||
+         (!requirePlayingItem &&
+          GetTickCount64() > transportSkipMeterDeadlineTick_.load(std::memory_order_acquire)));
 }
 
 bool AudioCoreRuntime::EventCurrentLocked(const AudioCoreRuntimeEventSnapshot& event) const noexcept {
@@ -2432,7 +2508,8 @@ void AudioCoreRuntime::TryBindPendingGraphLocked() noexcept {
     }
 }
 
-void AudioCoreRuntime::RetireCaptureLocked(bool keepGraph, bool keepPendingCapture) noexcept {
+void AudioCoreRuntime::RetireCaptureLocked(bool keepGraph, bool keepPendingCapture,
+                                          SeekQueueStats* seekQueue) noexcept {
     endpointRetry_ = {};
     resetWindow_ = 0;
     resetAttempts_ = 0;
@@ -2469,6 +2546,23 @@ void AudioCoreRuntime::RetireCaptureLocked(bool keepGraph, bool keepPendingCaptu
             registry_.Unbind(converter);
         }
         while (callbackDepth_.load(std::memory_order_acquire) != 0) SwitchToThread();
+        // Both ends must be idle. Only the fenced, never-delivered source
+        // queue can be measured here. Clear() below is separate from a failed
+        // queue push and from the submitted-frame cursor used by the clock.
+        if (seekQueue && coordinator_.Phase() == AudioCoreGatePhase::Capturing &&
+            coordinator_.SinkState() == WasapiSinkState::Closed &&
+            coordinator_.IsSourceMappingExact() && !coordinator_.DeliveredSourceFrames() &&
+            SUCCEEDED(coordinator_.ProducerError()) && SUCCEEDED(coordinator_.ReleaseError())) {
+            const auto source = coordinator_.Stats();
+            const auto rate = coordinator_.SourceFormat().sampleRate;
+            if (rate && !source.droppedFrames && !source.source.mappingFailures &&
+                source.capturedFrames == coordinator_.PendingSourceFrames() &&
+                source.capturedFrames == coordinator_.BufferedFrames()) {
+                seekQueue->measured = true;
+                seekQueue->sampleRate = rate;
+                seekQueue->discardedFrames = source.capturedFrames;
+            }
+        }
         const auto release = coordinator_.Disable();
         retiredOutputGeneration_ = 0;
         if (FAILED(release)) {

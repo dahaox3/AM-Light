@@ -6899,6 +6899,7 @@ impl AppUi {
                     self.lyrics_canvas_host.reset_scroll();
                 }
                 if !matches!(engine, LyricsViewEngine::WebView { .. }) || changed {
+                    self.collect_folia_display();
                     self.lyrics_webview_host.unmount();
                     self.webview_fallback_notified = None;
                     self.webview_last_track_key.clear();
@@ -6908,6 +6909,7 @@ impl AppUi {
                     self.webview_last_audio_push = None;
                 }
                 self.settings.lyrics_view_engine = engine.clone();
+                self.update_viz_subscription();
                 invalidate_engine_list_cache();
                 self.plugins_ui.bump_rev();
                 self.backdrop_fp.valid = false;

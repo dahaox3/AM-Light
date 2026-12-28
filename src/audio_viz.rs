@@ -3723,6 +3723,7 @@ impl SharedSpectrumAnalyzer {
 #[derive(Clone, Copy)]
 struct SharedSpectrumState {
     seq: u64,
+    updated: Option<Instant>,
     raw_32: [f32; 32],
     raw_64: [f32; 64],
     raw_l_64: [f32; 64],
@@ -3730,10 +3731,18 @@ struct SharedSpectrumState {
     raw_120: [f32; 120],
 }
 
+impl SharedSpectrumState {
+    fn advance(&mut self) {
+        self.seq = self.seq.wrapping_add(1).max(1);
+        self.updated = Some(Instant::now());
+    }
+}
+
 impl Default for SharedSpectrumState {
     fn default() -> Self {
         Self {
             seq: 0,
+            updated: None,
             raw_32: [0.0; 32],
             raw_64: [0.0; 64],
             raw_l_64: [0.0; 64],
@@ -4121,6 +4130,8 @@ pub fn set_viz_target_override(device_id: Option<String>) {
 }
 
 pub fn trigger_inspector_reset() {
+    #[cfg(feature = "full-app")]
+    crate::am_exclusive::visualizer::reset();
     INSPECTOR_RESET.store(true, Ordering::Release);
     TEMPO_RESET.store(true, Ordering::Release);
     clear_forensic_summary();
@@ -4351,14 +4362,54 @@ pub fn is_amp_agent_audio_active() -> bool {
 }
 
 pub fn get_latest_viz_frame() -> AudioVizFrame {
-    ensure_loopback_worker();
-    rw_read_recover(&LATEST_VIZ, "LATEST_VIZ").clone()
+    #[cfg(feature = "full-app")]
+    if crate::am_exclusive::visualizer::selected() {
+        return crate::am_exclusive::visualizer::audio_frame();
+    }
+    // A lightweight lyrics subscription updates the canonical ring and the
+    // 32 musical bands, not the inspector metadata in LATEST_VIZ.
+    if !is_viz_subscribed() { return AudioVizFrame::default(); }
+    let spectrum = *rw_read_recover(&SHARED_SPECTRUM, "SHARED_SPECTRUM");
+    if spectrum.updated.is_none_or(|t| t.elapsed() > Duration::from_millis(300)) {
+        return AudioVizFrame::default();
+    }
+    let mut window = [[0.0f32; 2]; 256];
+    {
+        let ring = rw_read_recover(&RING_STATE, "RING_STATE");
+        if !ring.active_signal { return AudioVizFrame::default(); }
+        ring.canonical.copy_latest_stereo(&mut window);
+    }
+    let mut frame = rw_read_recover(&LATEST_VIZ, "LATEST_VIZ").clone();
+    frame.spectrum = spectrum.raw_32.to_vec();
+    let mut peak = [0.0_f32; 2];
+    let mut energy = 0.;
+    for lr in window {
+        for ch in 0..2 {
+            peak[ch] = peak[ch].max(lr[ch].abs());
+            energy += lr[ch] * lr[ch];
+        }
+    }
+    let db = |v:f32| 20. * v.clamp(1.0e-6,1.).log10();
+    frame.rms_db = db((energy / 512.).sqrt());
+    frame.peak_db_l = db(peak[0]);
+    frame.peak_db_r = db(peak[1]);
+    frame.crest_db = (frame.peak_db_l.max(frame.peak_db_r) - frame.rms_db).max(0.);
+    frame.active_signal = frame.rms_db > -90.;
+    for (i, dst) in frame.waveform.iter_mut().enumerate() {
+        let pair = window[(i * 256 / 96).min(255)];
+        *dst = (pair[0] + pair[1]) * 0.5;
+    }
+    frame
 }
 
 /// Ultra-lightweight zero-FFT UI rhythm sampler (<0.005ms CPU) for non-Visualizer pages
 /// (drives sidebar `可视化` rhythm icon, track-row equalizer bars, and Lyrics bass breathing).
 /// Reads precomputed spectrum bins produced on the loopback DSP thread (~30–60 Hz) and smooths per frame!
 pub fn sample_rhythm_levels_fast(dt_sec: f32) -> (bool, f32, f32, f32, f32, [f32; 32]) {
+    #[cfg(feature = "full-app")]
+    if crate::am_exclusive::visualizer::selected() {
+        return crate::am_exclusive::visualizer::rhythm();
+    }
     ensure_loopback_worker();
     let dt = dt_sec.clamp(1.0 / 360.0, 0.08);
     let mut sm = mutex_recover(&RENDER_SMOOTHER, "RENDER_SMOOTHER");
@@ -4434,6 +4485,21 @@ pub fn sample_live_visualizer_arc(dt_sec: f32) -> Arc<LiveVisualizerSnapshot> {
 /// The shared 4096-pt stereo+mono FFT runs at fixed ~60 Hz on the DSP thread (zero UI-thread FFT!),
 /// and Soundstage / forensic clones are strictly gated to `AudioInspector` mode.
 pub fn sample_live_visualizer(dt_sec: f32) -> LiveVisualizerSnapshot {
+    #[cfg(feature = "full-app")]
+    if crate::am_exclusive::visualizer::selected() {
+        if is_inspector_paused() {
+            let sm = mutex_recover(&RENDER_SMOOTHER, "RENDER_SMOOTHER");
+            if let Some(snap) = sm.frozen_snapshot.as_ref().filter(|s| s.device_id == "am-exclusive") {
+                let mut frozen = snap.clone();
+                frozen.paused = true;
+                frozen.auto_reset_silence = is_auto_reset_silence();
+                return frozen;
+            }
+        }
+        let mut live = crate::am_exclusive::visualizer::snapshot();
+        live.auto_reset_silence = is_auto_reset_silence();
+        return live;
+    }
     ensure_loopback_worker();
     let dt = dt_sec.clamp(1.0 / 360.0, 0.08);
     let paused = INSPECTOR_PAUSED.load(Ordering::Acquire);
@@ -4443,9 +4509,10 @@ pub fn sample_live_visualizer(dt_sec: f32) -> LiveVisualizerSnapshot {
     let mut sm = mutex_recover(&RENDER_SMOOTHER, "RENDER_SMOOTHER");
 
     if paused {
-        if let Some(ref frozen) = sm.frozen_snapshot {
+        if let Some(frozen) = sm.frozen_snapshot.as_ref().filter(|s| s.device_id != "am-exclusive") {
             let mut copy = frozen.clone();
             copy.paused = true;
+            copy.auto_reset_silence = is_auto_reset_silence();
             return copy;
         }
     }
@@ -6517,7 +6584,7 @@ mod win {
                             let bands = spec_analyzer.compute_canonical_stereo_4096(&spec_buf_4096);
                             last_spec_64 = bands.raw_64;
                             let mut sp = rw_write_recover(&SHARED_SPECTRUM, "SHARED_SPECTRUM");
-                            sp.seq = sp.seq.wrapping_add(1).max(1);
+                            sp.advance();
                             sp.raw_32 = bands.raw_32;
                             sp.raw_64 = bands.raw_64;
                             sp.raw_l_64 = bands.raw_l_64;
@@ -6528,7 +6595,7 @@ mod win {
                             let r32 = spec_analyzer
                                 .compute_canonical_32_fast(&spec_buf_4096[..2048]);
                             let mut sp = rw_write_recover(&SHARED_SPECTRUM, "SHARED_SPECTRUM");
-                            sp.seq = sp.seq.wrapping_add(1).max(1);
+                            sp.advance();
                             sp.raw_32 = r32;
                         } else if !is_live && was_live_prev {
                             last_spec_64 = [0.0; 64];
@@ -7070,7 +7137,7 @@ fn feed_audio_batch(
             if spectrum_due {
                 let r32 = spec_analyzer.compute_canonical_32_fast(&fft_stereo_4096[..2048]);
                 let mut sp = rw_write_recover(&SHARED_SPECTRUM, "SHARED_SPECTRUM");
-                sp.seq = sp.seq.wrapping_add(1).max(1);
+                sp.advance();
                 sp.raw_32 = r32;
             }
             return;
@@ -7079,7 +7146,7 @@ fn feed_audio_batch(
             let bands = spec_analyzer.compute_canonical_stereo_4096(fft_stereo_4096);
             *last_raw_64 = bands.raw_64;
             let mut sp = rw_write_recover(&SHARED_SPECTRUM, "SHARED_SPECTRUM");
-            sp.seq = sp.seq.wrapping_add(1).max(1);
+            sp.advance();
             sp.raw_32 = bands.raw_32;
             sp.raw_64 = bands.raw_64;
             sp.raw_l_64 = bands.raw_l_64;
@@ -7187,7 +7254,7 @@ fn feed_audio_batch(
         }
         clear_shared_chorus();
         let mut sp = rw_write_recover(&SHARED_SPECTRUM, "SHARED_SPECTRUM");
-        sp.seq = sp.seq.wrapping_add(1).max(1);
+        sp.advance();
         sp.raw_32 = [0.0; 32];
         sp.raw_64 = [0.0; 64];
         sp.raw_l_64 = [0.0; 64];
@@ -7292,7 +7359,7 @@ pub fn feed_synthetic_stereo_for_capture(
         } = *synth;
         let bands = spec_analyzer.compute_canonical_stereo_4096(fft_stereo_4096);
         let mut sp = rw_write_recover(&SHARED_SPECTRUM, "SHARED_SPECTRUM");
-        sp.seq = sp.seq.wrapping_add(1).max(1);
+        sp.advance();
         sp.raw_32 = bands.raw_32;
         sp.raw_64 = bands.raw_64;
         sp.raw_l_64 = bands.raw_l_64;

@@ -205,7 +205,28 @@ pub(super) struct ManualSeek {
     expires: Instant,
     phase: Phase,
     observed: Option<f64>,
+    // Only accepted, continuously playing callbacks can repeat a PLL sample.
+    // A target, an RPC acknowledgement or a paused time is not a sample.
+    last_playing_sample: Option<f64>,
+    logged_repeat: bool,
+    logged_progress: bool,
     ui_ordered: bool,
+}
+
+pub(super) struct SeekClockNote {
+    pub(super) kind: &'static str,
+    pub(super) current_ms: u64,
+    pub(super) after_confirm_ms: u128,
+    pub(super) target_delta_ms: i64,
+    pub(super) projected_delta_ms: i64,
+}
+
+fn same_playing_sample(a: f64, b: f64) -> bool {
+    // A provider can echo one timestamp in single and double precision.
+    // Avoid a millisecond-wide deadband that could eat genuine progress.
+    let delta = (a - b).abs();
+    delta <= 1e-6
+        || (delta < 0.0001 && (a == f64::from(b as f32) || b == f64::from(a as f32)))
 }
 
 impl ManualSeek {
@@ -285,6 +306,9 @@ impl SharedSnapshot {
             expires: now + UI_WAIT,
             phase: Phase::Staged,
             observed: None,
+            last_playing_sample: None,
+            logged_repeat: false,
+            logged_progress: false,
             ui_ordered: false,
         });
         self.anchor_pos_sec = target;
@@ -514,6 +538,75 @@ impl SharedSnapshot {
         false
     }
 
+    /// Called for status-only events as well. A pause, a buffering indication
+    /// or the first packet after a resume breaks sample continuity.
+    pub(super) fn continuing_seek_playback(&mut self, controls_ready: bool, now: Instant) -> bool {
+        let Some(s) = self.manual_seek else { return false };
+        let continuous = controls_ready
+            && s.phase == Phase::Confirmed
+            && s.latest()
+            && s.same_item(self)
+            && now < s.expires
+            && self.connected
+            && self.status == "Playing"
+            && self.desired_playing
+            && self.anchor_instant.is_some()
+            && !self.awaiting_audio_onset
+            && !self.scrubber_indeterminate
+            && self.optimistic_pause_until.is_none()
+            && self.post_resume_resync_until.is_none()
+            && self.seeking_in_flight == 0
+            && self.pending_reload_seek.is_none()
+            && !self.pending_play_tracks
+            && !self.cmd_in_flight
+            && self.transition_from_pqi.is_none();
+        if !continuous {
+            if let Some(s) = &mut self.manual_seek {
+                s.last_playing_sample = None;
+            }
+        }
+        continuous
+    }
+
+    /// Only suppress an actual backwards PLL correction from an exact replay.
+    /// Leave packet acceptance, status, transport and the original expiry alone.
+    pub(super) fn filter_repeated_seek_pll(
+        &mut self,
+        t: f64,
+        now: Instant,
+        projected: f64,
+        correction: &mut Option<f64>,
+    ) -> Option<SeekClockNote> {
+        // An external jump accepted by reject_stale_seek_time clears this seek.
+        let s = self.manual_seek.as_mut()?;
+        let repeated = s.last_playing_sample.is_some_and(|last| same_playing_sample(last, t));
+        if !repeated {
+            s.last_playing_sample = Some(t);
+        }
+        let kind = if repeated && correction.is_some_and(|position| position < projected) {
+            *correction = None;
+            if s.logged_repeat {
+                return None;
+            }
+            s.logged_repeat = true;
+            "repeated"
+        } else if !s.logged_progress && t - s.target > AUDIO_ONSET_MIN_ADVANCE_SEC {
+            s.logged_progress = true;
+            "progress"
+        } else {
+            return None;
+        };
+        Some(SeekClockNote {
+            kind,
+            current_ms: (t * 1000.0).round() as u64,
+            after_confirm_ms: OLD_EVENT_WINDOW
+                .saturating_sub(s.expires.saturating_duration_since(now))
+                .as_millis(),
+            target_delta_ms: ((t - s.target) * 1000.0).round() as i64,
+            projected_delta_ms: ((t - projected) * 1000.0).round() as i64,
+        })
+    }
+
     pub(super) fn reject_stale_seek_time(&mut self, t: f64, now: Instant) -> bool {
         self.expire_manual_seek(now);
         let Some(mut s) = self.manual_seek else {
@@ -588,6 +681,120 @@ mod tests {
         assert!(s.begin_manual_seek(id, at, Duration::ZERO));
         assert_eq!(s.seeking_in_flight, 1);
         id
+    }
+
+    fn confirmed_clock(at: Instant, target: f64) -> SharedSnapshot {
+        let mut s = playing(at);
+        s.desired_playing = true;
+        s.can_be_positioned = true;
+        let id = start(&mut s, target, at);
+        s.finish_manual_seek(id, true, at);
+        s
+    }
+
+    // Use a synthetic Instant and projection. No callbacks, timers or devices.
+    fn playing_packet(
+        s: &mut SharedSnapshot,
+        t: f64,
+        now: Instant,
+        projected: f64,
+    ) -> (Option<f64>, Option<SeekClockNote>) {
+        let continuous = s.continuing_seek_playback(true, now);
+        assert!(!s.reject_stale_seek_time(t, now));
+        let mut pll = compute_playing_pll_position(projected, t + 0.018, false);
+        let note = if continuous {
+            s.filter_repeated_seek_pll(t, now, projected, &mut pll)
+        } else {
+            None
+        };
+        (pll, note)
+    }
+
+    #[test]
+    fn manual_seek_repeated_playing_echo_cannot_rewind_in_either_direction() {
+        let at = Instant::now();
+        let ms = |n| at + Duration::from_millis(n);
+        for target in [47.844, 93.372, 81.797] {
+            let mut s = confirmed_clock(at, target);
+            let (pll, note) = playing_packet(&mut s, target, ms(13), target + 0.013);
+            assert!(pll.is_none() && note.is_none());
+            // A synthetic replay, not an assertion about the source of any
+            // particular observed discrepancy. The old PLL rewinds by 942 ms.
+            let projected = target + 0.960;
+            assert_eq!(compute_playing_pll_position(projected, target + 0.018, false), Some(target + 0.018));
+            let (pll, note) = playing_packet(&mut s, target, ms(960), projected);
+            assert!(pll.is_none());
+            let note = note.unwrap();
+            assert_eq!(note.kind, "repeated");
+            assert_eq!(note.after_confirm_ms, 960);
+            assert_eq!(note.projected_delta_ms, -960);
+            let (pll, note) = playing_packet(&mut s, target + 0.0000001, ms(990), target + 0.990);
+            assert!(pll.is_none() && note.is_none());
+            // A different sample takes over immediately even when it implies
+            // that real playback waited while the optimistic clock advanced.
+            let current = target + 0.25;
+            let (pll, note) = playing_packet(&mut s, current, ms(1000), target + 1.0);
+            assert_eq!(pll, Some(current + 0.018));
+            let note = note.unwrap();
+            assert_eq!(note.kind, "progress");
+            assert_eq!(note.target_delta_ms, 250);
+            assert_eq!(note.current_ms, (current * 1000.0).round() as u64);
+            let (pll, note) = playing_packet(&mut s, current + 0.05, ms(1050), current + 0.05);
+            assert!(pll.is_none() && note.is_none());
+            assert_eq!(s.manual_seek.unwrap().expires, at + OLD_EVENT_WINDOW);
+        }
+        assert!(same_playing_sample(81.797, f64::from(81.797_f32)));
+        assert!(!same_playing_sample(81.797, 81.7971));
+        assert!(!same_playing_sample(36_000.0, 36_000.001));
+    }
+
+    #[test]
+    fn manual_seek_repeated_playing_guard_restarts_after_buffering_pause_or_resume() {
+        let at = Instant::now();
+        let mut s = confirmed_clock(at, 12.0);
+        let _ = playing_packet(&mut s, 12.0, at, 12.0);
+        let later = at + Duration::from_millis(500);
+        for interrupt in [
+            |s: &mut SharedSnapshot| s.status = "Paused".into(),
+            |s: &mut SharedSnapshot| s.scrubber_indeterminate = true,
+            |s: &mut SharedSnapshot| s.awaiting_audio_onset = true,
+            |s: &mut SharedSnapshot| s.post_resume_resync_until = s.anchor_instant,
+            |s: &mut SharedSnapshot| s.optimistic_pause_until = s.anchor_instant,
+            |s: &mut SharedSnapshot| s.anchor_instant = None,
+            |s: &mut SharedSnapshot| s.pending_reload_seek = Some(12.0),
+            |s: &mut SharedSnapshot| s.pqi_id = Some(13),
+        ] {
+            let mut interrupted = s.clone();
+            interrupt(&mut interrupted);
+            assert!(!interrupted.continuing_seek_playback(true, later));
+            assert!(interrupted.manual_seek.unwrap().last_playing_sample.is_none());
+        }
+        assert!(!s.continuing_seek_playback(false, later));
+        let (pll, note) = playing_packet(&mut s, 12.0, later, 12.5);
+        assert_eq!(pll, Some(12.0 + 0.018));
+        assert!(note.is_none());
+    }
+
+    #[test]
+    fn manual_seek_repeated_playing_guard_expires_and_yields_to_new_or_external_seeks() {
+        let at = Instant::now();
+        let mut s = confirmed_clock(at, 12.0);
+        let _ = playing_packet(&mut s, 12.0, at, 12.0);
+        let later = at + Duration::from_millis(500);
+        let mut expired = s.clone();
+        let (pll, note) = playing_packet(&mut expired, 12.0, at + OLD_EVENT_WINDOW, 13.2);
+        assert_eq!(pll, Some(12.0 + 0.018));
+        assert!(note.is_none() && expired.manual_seek.is_none());
+        let mut external = s.clone();
+        let (pll, note) = playing_packet(&mut external, 43.0, later, 12.5);
+        assert_eq!(pll, Some(43.0 + 0.018));
+        assert!(note.is_none() && external.manual_seek.is_none());
+        let next = start(&mut s, 12.0, later);
+        assert!(!s.continuing_seek_playback(true, later));
+        s.finish_manual_seek(next, true, later);
+        let (pll, note) = playing_packet(&mut s, 12.0, later + Duration::from_millis(500), 12.5);
+        assert_eq!(pll, Some(12.0 + 0.018));
+        assert!(note.is_none());
     }
 
     #[test]

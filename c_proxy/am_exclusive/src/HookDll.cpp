@@ -18,6 +18,7 @@
 #include "BoundedLog.h"
 #include "IpcProtocol.h"
 #include "IpcTransport.h"
+#include "VisualizerSession.h"
 #include "AudioFormatPolicy.h"
 #include "ApplePrivateOffsets.h"
 #include "LosslessQualityLock.h"
@@ -26,6 +27,9 @@
 #include "audio_v2/AudioCoreGate.h"
 #include "audio_v2/AudioCoreRuntime.h"
 #include "audio_v2/NativeRenderGateProxy.h"
+
+extern "C" std::int32_t aml_viz_analyze(const std::int32_t*, std::uint32_t, std::uint32_t,
+                                        std::uint8_t*, std::uint32_t);
 
 #include <algorithm>
 #include <array>
@@ -3894,6 +3898,35 @@ void DisableExclusiveIntent(const std::wstring& reason, HRESULT hr,
                    true, endpoint, format, hr, category, reason);
 }
 
+bool IdleForVisualizer(HANDLE pipe) noexcept {
+    {
+        std::unique_lock lock(g_outboundMutex, std::try_to_lock);
+        if (!lock.owns_lock() || !g_outbound.empty()) return false;
+    }
+    DWORD incoming{};
+    return PeekNamedPipe(pipe, nullptr, 0, nullptr, &incoming, nullptr) && !incoming;
+}
+
+void TryVisualizerFrame(HANDLE pipe, const ammod::ipc::VisualizerSession& viz) noexcept {
+    if (!viz.Subscribed() || !g_ipcEnabled.load(std::memory_order_acquire) ||
+        !IdleForVisualizer(pipe)) return;
+    const auto ticket = ammod::audio_v2::outputVisualizer.Ticket();
+    std::uint32_t rate{}, outputBits{}, sourceRate{}, sourceBits{};
+    ammod::ipc::Message frame{};
+    if (!g_audioCoreRuntime.TryVisualizerFormat(rate, outputBits, sourceRate, sourceBits) ||
+        !viz.Frame(frame, ticket, rate, outputBits, sourceRate, sourceBits, aml_viz_analyze) ||
+        !IdleForVisualizer(pipe) || ticket != ammod::audio_v2::outputVisualizer.Ticket()) return;
+
+    // This thread is the sole writer. A message-mode nonblocking write
+    // transfers a whole packet or none. Never retry a stale frame or enqueue
+    // it behind control events. Restore the normal mode for the next event.
+    DWORD mode = PIPE_READMODE_MESSAGE | PIPE_NOWAIT;
+    if (!SetNamedPipeHandleState(pipe, &mode, nullptr, nullptr)) return;
+    ammod::ipc::WriteMessage(pipe, frame);
+    mode = PIPE_READMODE_MESSAGE;
+    SetNamedPipeHandleState(pipe, &mode, nullptr, nullptr);
+}
+
 DWORD WINAPI PipeClientLoop(void*) {
     using namespace ammod::ipc;
     const auto name = PipeName();
@@ -3929,6 +3962,7 @@ DWORD WINAPI PipeClientLoop(void*) {
             CopyText(hello.detail, kAudioContract);
             // Optional diagnostic capability. Older brokers ignore Hello.format.
             CopyText(hello.format, L"lc1");
+            CopyText(hello.endpointName, L"viz1");
             hello.agentPid = GetCurrentProcessId();
             if (!WriteMessage(pipe, hello)) g_ipcConnected.store(false);
         }
@@ -3939,11 +3973,13 @@ DWORD WINAPI PipeClientLoop(void*) {
         std::uint64_t lastStatusGeneration = 0;
         bool negotiated = false;
         bool routeRejected = false;
+        VisualizerSession viz;
         std::uint64_t progressItem{}, progressRevision{};
         ULONGLONG nextProgressAt{};
 
         Message incoming{};
         while (g_ipcConnected.load()) {
+            ammod::audio_v2::outputVisualizer.DiscardInactive();
             // Use the existing pipe loop, with no timer on an audio thread.
             // An Apple Playing event may precede the new audio by a period,
             // or never repeat. Sample again without replaying a transport action.
@@ -3968,8 +4004,11 @@ DWORD WINAPI PipeClientLoop(void*) {
                 g_ipcConnected.store(false);
                 break;
             }
-            if (!ReadMessageTimeout(pipe, incoming, 50)) {
-                if (GetLastError() == ERROR_TIMEOUT) continue;
+            if (!ReadMessageTimeout(pipe, incoming, viz.Subscribed() ? 25 : 50)) {
+                if (GetLastError() == ERROR_TIMEOUT) {
+                    TryVisualizerFrame(pipe, viz);
+                    continue;
+                }
                 break;
             }
             if (!IsAudioBrokerMessage(incoming, negotiated)) {
@@ -3978,6 +4017,7 @@ DWORD WINAPI PipeClientLoop(void*) {
             }
             if (incoming.type == MessageType::HelloAck) {
                 negotiated = true;
+                viz.Negotiate(incoming);
                 continue;
             }
             if (incoming.type == MessageType::StatusChanged) {
@@ -4006,6 +4046,7 @@ DWORD WINAPI PipeClientLoop(void*) {
                         // A missing or malformed ASIO selection is never an
                         // instruction to fall through to the default WASAPI device.
                         routeRejected = true;
+                        viz.Disarm();
                         g_ipcEnabled.store(false, std::memory_order_release);
                         g_audioCoreGate.SetUiEnabled(false);
                         g_audioCoreRuntime.SetUiEnabled(false, false);
@@ -4017,6 +4058,7 @@ DWORD WINAPI PipeClientLoop(void*) {
                         continue;
                     }
                 }
+                viz.Status(incoming);
                 const auto hardwareBufferMs = incoming.hardwareBufferMs
                     ? incoming.hardwareBufferMs : 20u;
                 g_audioCoreRuntime.SetHardwareBufferMilliseconds(hardwareBufferMs);
@@ -4032,8 +4074,11 @@ DWORD WINAPI PipeClientLoop(void*) {
                     std::to_wstring(static_cast<unsigned>(incoming.state)) +
                     L" hardwareBufferMs=" + std::to_wstring(hardwareBufferMs) +
                     L" allowResampling=" + std::to_wstring(incoming.allowResampling));
+            } else if (incoming.type == MessageType::VisualizerSubscription) {
+                viz.Subscribe(incoming);
             } else if (incoming.type == MessageType::TransportIntent) {
                 const auto playback = ammod::ui::ParsePlaybackSnapshot(incoming.detail);
+                if (!playback) ammod::audio_v2::outputVisualizer.Break();
                 // Seeking does not change queue identity. Keep observing the same
                 // declarative Playing revision without ever replaying that intent.
                 // The runtime excludes the fence and stamps the new seek epoch.
@@ -4075,14 +4120,22 @@ DWORD WINAPI PipeClientLoop(void*) {
                     Log(L"transport intent seek_begin epoch=" +
                         std::to_wstring(incoming.generation));
                 } else if (wcscmp(incoming.detail, L"seek_commit") == 0) {
-                    g_audioCoreRuntime.OnTransportSeekCommit(incoming.generation);
+                    const auto queue = g_audioCoreRuntime.OnTransportSeekCommit(incoming.generation);
                     Log(L"transport intent seek_commit epoch=" +
-                        std::to_wstring(incoming.generation));
+                        std::to_wstring(incoming.generation) +
+                        L" paired=" + std::to_wstring(queue.paired) +
+                        L" queueMeasured=" + std::to_wstring(queue.measured) +
+                        L" discardedAtCommitFrames=" + std::to_wstring(queue.discardedFrames) +
+                        L" sourceRate=" + std::to_wstring(queue.sampleRate) +
+                        L" multipleGenerations=" + std::to_wstring(queue.multipleGenerations) +
+                        L" newRegistration=" + std::to_wstring(queue.newRegistration) +
+                        L" sameRegistrationAfterCommit=" + std::to_wstring(queue.sameRegistrationAfterCommit));
                 }
             } else if (incoming.type == MessageType::Goodbye) {
                 break;
             }
         }
+        viz.Disarm();
         RetireEventConnection();
         {
             std::lock_guard lock(g_pipeMutex);
@@ -4093,6 +4146,7 @@ DWORD WINAPI PipeClientLoop(void*) {
             g_audioCoreRuntime.SetUiEnabled(false);
             if (g_pipe == pipe) g_pipe = INVALID_HANDLE_VALUE;
         }
+        ammod::audio_v2::outputVisualizer.DiscardInactive();
         CloseHandle(pipe);
         Log(L"broker IPC disconnected; local runtime retired while broker-owned intent is preserved");
         Sleep(1000);

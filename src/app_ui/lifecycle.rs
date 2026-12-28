@@ -434,6 +434,7 @@ impl AppUi {
             viz_state,
             immersive_viz_hud_alpha: 1.0,
             latest_viz_snap: LiveVisualizerSnapshot::default(),
+            frozen_inspector: None,
             lyrics_view,
             desktop_lyrics: crate::desktop_lyrics::DesktopLyricsBridge::default(),
             current_lyrics_key: String::new(),
@@ -574,6 +575,7 @@ impl AppUi {
             spinner_phase: 0.0,
             is_window_maximized: false,
             is_window_fullscreen: false,
+            fullscreen_geometry_pending: None,
             is_window_focused: true,
             is_window_minimized: false,
             current_monitor_hz: 60,
@@ -2565,27 +2567,89 @@ impl AppUi {
         });
     }
 
-    pub fn update_viz_subscription(&self) {
-        // 3-tier WASAPI loopback subscription:
-        // - FullVisualizer (2): on Visualizer page (full forensic FFT + TempoTracker + audio sessions).
-        // - MiniBars5 (1): playing on browsing pages with 5-bar spectrum icon enabled (ring buffer only, 90x-135x lighter!).
-        // - Off (0): paused or Lyrics overlay open (0% CPU Condvar sleep).
-        let on_viz = !self.is_window_minimized
+    fn inspector_identity(&self) -> u64 {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut h = DefaultHasher::new();
+        self.smtc.backend_mode.hash(&mut h);
+        self.smtc.agent_pid.hash(&mut h);
+        self.smtc.adam_id.hash(&mut h);
+        self.smtc.title.hash(&mut h);
+        self.smtc.artist.hash(&mut h);
+        self.am_exclusive_status.desired_enabled.hash(&mut h);
+        self.am_exclusive_status.connected_agent_pid.hash(&mut h);
+        self.settings.am_exclusive_endpoint.hash(&mut h);
+        self.settings.preferred_output_device_id.hash(&mut h);
+        audio_viz::output_device_epoch().hash(&mut h);
+        h.finish()
+    }
+
+    pub(super) fn toggle_inspector_freeze(&mut self) {
+        if self.frozen_inspector.take().is_none() {
+            // Preserve the exact frame the user saw before dropping the subscription.
+            let mut snap = Box::new(self.latest_viz_snap.clone());
+            snap.paused = true;
+            self.frozen_inspector = Some((self.inspector_identity(), snap));
+        }
+    }
+
+    pub(super) fn discard_stale_inspector_freeze(&mut self) -> bool {
+        if self.frozen_inspector.as_ref().is_some_and(|(id, _)| *id != self.inspector_identity()) {
+            self.frozen_inspector = None;
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn inspector_frozen(&self) -> bool {
+        self.viz_state.style == VizStyle::AudioInspector && self.frozen_inspector.is_some()
+    }
+
+    pub(super) fn visualizer_page_visible(&self) -> bool {
+        !self.is_window_minimized && !self.minimal_mode && !self.show_lyrics_overlay
             && self.route == PageRoute::Visualizer
-            && !self.show_lyrics_overlay;
-        let want_icon_fft = !self.is_window_minimized
-            && self.settings.live_eq_icon_spectrum
-            && !self.settings.reduce_motion
+    }
+
+    pub(super) fn wants_icon_fft(&self) -> bool {
+        !self.is_window_minimized && !self.minimal_mode && !self.show_lyrics_overlay
+            && self.settings.live_eq_icon_spectrum && !self.settings.reduce_motion
             && self.smtc.status == "Playing"
-            && !self.show_lyrics_overlay;
-        let mode = if on_viz {
-            audio_viz::VizSubMode::FullVisualizer
-        } else if want_icon_fft {
-            audio_viz::VizSubMode::MiniBars5
+            && (self.route != PageRoute::Visualizer
+                || (self.inspector_frozen() && !self.is_window_fullscreen
+                    && self.last_sidebar_eq_rect.is_some()))
+    }
+
+    fn visible_viz_mode(&self, folia_available: impl FnOnce() -> bool) -> audio_viz::VizSubMode {
+        use audio_viz::VizSubMode;
+        if self.is_window_minimized || self.minimal_mode {
+            return VizSubMode::Off;
+        }
+        if self.visualizer_page_visible() && !self.inspector_frozen() {
+            return VizSubMode::FullVisualizer;
+        }
+        let folia = self.show_lyrics_overlay && self.smtc.active && self.smtc.status == "Playing"
+            && !self.bili_video_stage.open && folia_available();
+        if self.wants_icon_fft() || folia {
+            VizSubMode::MiniBars5
         } else {
-            audio_viz::VizSubMode::Off
-        };
-        audio_viz::set_viz_sub_mode(mode);
+            VizSubMode::Off
+        }
+    }
+
+    pub fn update_viz_subscription(&self) {
+        // One source per visible consumer. Lyrics reuse the light meter;
+        // never analyze the unrelated shared Windows mix during exclusive playback.
+        let playing = self.smtc.active && self.smtc.status == "Playing";
+        let mode = self.visible_viz_mode(|| self.folia_bar_available());
+        let exclusive = self.am_exclusive_status.desired_enabled
+            && !self.am_exclusive_status.external_broker
+            && self.effective_playing_backend() == PlaybackBackend::AppleMusicNative;
+        let stream = playing && self.smtc.backend_mode == "agent"
+            && self.am_exclusive_status.phase == crate::am_exclusive::ExclusiveRuntimePhase::Active
+            && self.am_exclusive_status.connected_agent_pid.is_some()
+            && self.smtc.agent_pid == self.am_exclusive_status.connected_agent_pid
+            && mode != audio_viz::VizSubMode::Off;
+        crate::am_exclusive::visualizer::select(exclusive, self.smtc.agent_pid.filter(|_| stream));
+        audio_viz::set_viz_sub_mode(if exclusive { audio_viz::VizSubMode::Off } else { mode });
     }
 
     pub fn on_window_maximize_toggled(&mut self, going_maximized: bool) {
@@ -5486,8 +5550,13 @@ impl AppUi {
         if self.library_page_anim_active() {
             return true;
         }
-        if (self.route == PageRoute::Visualizer && !self.show_lyrics_overlay)
-            || self.show_lyrics_overlay
+        if self.show_lyrics_overlay
+            || (self.visualizer_page_visible()
+                && (!self.inspector_frozen()
+                    || (self.viz_switcher_in_view() && self.viz_state.has_switcher_motion())
+                    || (self.is_window_fullscreen
+                        && self.immersive_viz_hud_alpha > 0.004
+                        && self.immersive_viz_hud_alpha < 0.996)))
         {
             return true;
         }
@@ -5641,7 +5710,7 @@ impl AppUi {
             }
             return focused;
         }
-        if self.route == PageRoute::Visualizer {
+        if self.visualizer_page_visible() && !self.inspector_frozen() {
             let pure_silent_ambient = !audio_viz::is_audio_currently_active()
                 && self.smtc.status != "Playing"
                 && !self.viz_state.has_settling_motion()
@@ -5987,8 +6056,7 @@ impl AppUi {
         if !self.show_lyrics_overlay && self.has_active_mini_player_marquee() {
             return true;
         }
-        if self.route == PageRoute::Visualizer
-            && !self.show_lyrics_overlay
+        if self.visualizer_page_visible()
             && (!self.viz_state.style.is_instrument() || self.is_window_fullscreen)
         {
             let idle_limit = if self.is_window_fullscreen { 6.4 } else { 3.2 };
@@ -6004,10 +6072,7 @@ impl AppUi {
         if self.viz_switcher_in_view() && self.viz_state.has_switcher_motion() {
             return true;
         }
-        if self.route == PageRoute::Visualizer
-            && !self.show_lyrics_overlay
-            && !audio_viz::is_inspector_paused()
-        {
+        if self.visualizer_page_visible() && !self.inspector_frozen() {
             if audio_viz::is_audio_currently_active() || self.smtc.status == "Playing" {
                 return true;
             }
@@ -6300,6 +6365,76 @@ pub(in crate::app_ui) fn should_prewarm_am_playlists(
     playlists_recently_fetched: bool,
 ) -> bool {
     !sync_in_flight_for_backend && !playlists_recently_fetched
+}
+
+#[cfg(test)]
+mod viz_subscription_tests {
+    use super::*;
+    use audio_viz::VizSubMode::{FullVisualizer, MiniBars5, Off};
+
+    fn inspector() -> AppUi {
+        let mut ui = AppUi::new(0);
+        ui.route = PageRoute::Visualizer;
+        ui.viz_state.style = VizStyle::AudioInspector;
+        ui.settings.live_eq_icon_spectrum = true;
+        ui.settings.reduce_motion = false;
+        ui.smtc.active = true;
+        ui.smtc.status = "Playing".into();
+        ui.latest_viz_snap.audio_seq = 49;
+        ui
+    }
+
+    #[test]
+    fn minimal_mode_drops_hidden_visualizer_and_icon() {
+        let mut ui = inspector();
+        assert_eq!(ui.visible_viz_mode(|| false), FullVisualizer);
+        ui.minimal_mode = true;
+        assert_eq!(ui.visible_viz_mode(|| unreachable!()), Off);
+        ui.route = PageRoute::Home;
+        assert_eq!(ui.visible_viz_mode(|| false), Off);
+        ui.minimal_mode = false;
+        assert_eq!(ui.visible_viz_mode(|| false), MiniBars5);
+        ui.is_window_minimized = true;
+        assert_eq!(ui.visible_viz_mode(|| false), Off);
+    }
+
+    #[test]
+    fn frozen_inspector_keeps_frame_and_visible_consumers() {
+        let mut ui = inspector();
+        ui.toggle_inspector_freeze();
+        assert_eq!(ui.visible_viz_mode(|| false), Off);
+        ui.last_sidebar_eq_rect = Some(RectF::new(8., 8., 20., 20.));
+        assert_eq!(ui.visible_viz_mode(|| false), MiniBars5);
+        ui.is_window_fullscreen = true;
+        assert_eq!(ui.visible_viz_mode(|| false), Off);
+        ui.show_lyrics_overlay = true;
+        assert_eq!(ui.visible_viz_mode(|| true), MiniBars5);
+        assert_eq!(ui.visible_viz_mode(|| false), Off);
+        ui.smtc.status = "Paused".into();
+        assert_eq!(ui.visible_viz_mode(|| unreachable!()), Off);
+        ui.show_lyrics_overlay = false;
+        ui.viz_state.style = VizStyle::SoundfieldLab;
+        assert_eq!(ui.visible_viz_mode(|| false), FullVisualizer);
+        ui.latest_viz_snap.audio_seq = 68;
+        ui.viz_state.style = VizStyle::AudioInspector;
+        let (_, frozen) = ui.frozen_inspector.as_ref().unwrap();
+        assert!(frozen.paused && frozen.audio_seq == 49);
+        assert_eq!(ui.visible_viz_mode(|| false), Off);
+        ui.toggle_inspector_freeze();
+        assert_eq!(ui.visible_viz_mode(|| false), FullVisualizer);
+    }
+
+    #[test]
+    fn frozen_inspector_expires_on_track_or_output_change() {
+        let mut ui = inspector();
+        ui.toggle_inspector_freeze();
+        ui.smtc.adam_id = Some("102".into());
+        assert!(ui.discard_stale_inspector_freeze());
+        ui.toggle_inspector_freeze();
+        ui.settings.am_exclusive_endpoint = "mock-output".into();
+        assert!(ui.discard_stale_inspector_freeze());
+        assert_eq!(ui.visible_viz_mode(|| false), FullVisualizer);
+    }
 }
 
 #[cfg(test)]

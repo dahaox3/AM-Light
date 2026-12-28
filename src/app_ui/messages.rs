@@ -162,6 +162,7 @@ impl AppUi {
             let next_ex = crate::am_exclusive::status_snapshot();
             if next_ex != self.am_exclusive_status {
                 self.am_exclusive_status = next_ex;
+                self.update_viz_subscription();
                 changed = true;
             }
         }
@@ -2134,7 +2135,7 @@ impl AppUi {
                 }
                 AsyncMsg::WebViewCoverBytes { url, bytes } => {
                     if self.lyrics_webview_host.is_mounted()
-                        && self.smtc.artwork_url.as_deref() == Some(url.as_str())
+                        && self.webview_last_cover_url == url
                     {
                         self.lyrics_webview_host.set_cover(bytes, "image/jpeg");
                     }

@@ -1,0 +1,462 @@
+{
+  "local-folia-display-2": {
+    "mode": ["classic","partita","tilt","monet","lumiere","claddagh","cappella","sonnet","pendolo","diorama","tempera","hanabi","still","metaphor","machi","tune","cadenza","fume","miro","nebbia"],
+    "scale": [0.65,1.4],
+    "sub": ["both","translation","romanization","none"],
+    "offset": [-2000,2000],
+    "opts": {
+      "quality": ["adaptive","native","economy"],
+      "bg": ["latent","common","monet","nomand","sora"],
+      "theme": {
+        "name": ["Midnight Default","Daylight Default"],
+        "backgroundColor": "color",
+        "primaryColor": "color",
+        "accentColor": "color",
+        "secondaryColor": "color",
+        "fontStyle": ["sans","serif","mono"],
+        "fontFamily": ["Microsoft YaHei","SimSun","KaiTi","FangSong","Arial","Georgia"],
+        "fontWeight": [100,200,300,400,500,600,700,800,900],
+        "animationIntensity": ["calm","normal","chaotic"]
+      },
+      "harmony": "bool",
+      "background": "bool",
+      "static": "bool",
+      "subBg": "bool",
+      "harmonyBg": "bool",
+      "upcoming": "bool",
+      "day": "bool",
+      "anim": "bool",
+      "coverColor": "bool",
+      "subtitle": [0.4,1.5],
+      "subOpacity": [0,1],
+      "overlay": ["auto","current","current+translation","current+next","translation|only","romanization+translation|only","current+romanization+translation","current+next+next"]
+    }
+  },
+  "background_opacity": [0,1],
+  "visualizer_opacity": [0.2,1],
+  "disable_visualizer_vignette": "bool",
+  "disable_visualizer_geometric_background": "bool",
+  "visualizer_glow_blur_quantize": "bool",
+  "lyric_render_quality": {
+    "scale": [0.5,0.75,1,1.5,2],
+    "antialias": ["auto","on","off"]
+  },
+  "classic_tuning": {
+    "enableWordRotation": "bool",
+    "useLegacyLayout": "bool",
+    "avoidOverlap": "bool",
+    "breathingFloatMultiplier": [0,2],
+    "wordSpacing": [0,2]
+  },
+  "partita_tuning": {
+    "showGuideLines": "bool",
+    "useSemanticLayout": "bool",
+    "avoidOverlap": "bool",
+    "handwriting": "bool",
+    "staggerMin": [0,180],
+    "staggerMax": [0,180]
+  },
+  "tilt_tuning": {
+    "splitProbability": [0,1],
+    "tiltStyleProbability": [0,1],
+    "colorScheme": ["default","swap","accentAll","primaryAll"]
+  },
+  "monet_tuning": {
+    "render": {
+      "scale": ["global",0.5,0.75,1,1.5,2],
+      "antialias": ["global","on","off"]
+    },
+    "keywordColoringEnabled": "bool",
+    "showDescription": "bool",
+    "showAudioVisualization": "bool",
+    "showPortraitDragHanger": "bool",
+    "mirrorLayout": "bool",
+    "descriptionVisibility": ["auto","always","hidden"],
+    "audioStyle": ["bar","line"],
+    "fontScale": [0.7,1.5],
+    "portraitSource": ["cover","none","custom"],
+    "portraitOffsetX": [-150,0],
+    "portraitStyle": ["square","rectangular"],
+    "portraitHangerVisibility": ["auto","always","hidden"]
+  },
+  "lumiere_tuning": {
+    "render": {
+      "scale": ["global",0.5,0.75,1,1.5,2],
+      "antialias": ["global","on","off"]
+    },
+    "lightIntensity": [0.3,2],
+    "audioResponse": [0,2],
+    "fogDensity": [0,2],
+    "darkField": [0,1],
+    "moteAmount": [0,2],
+    "bloom": [0,2],
+    "textBloom": [0,2],
+    "unlitOpacity": [0.05,0.6],
+    "windowNeighbors": [1,2],
+    "decay": [0,2],
+    "echo": [0,2],
+    "fogOctaves": [2,3,4,5,6],
+    "lineArt": "bool",
+    "frontBokeh": "bool",
+    "trails": "bool",
+    "hideTrails": "bool",
+    "seamlessTransitions": "bool",
+    "overlayFrame": "bool",
+    "textOnly": "bool",
+    "keywordColors": "bool",
+    "themeIcons": "bool",
+    "themeColorMix": [0,1],
+    "renderQuality": ["full","balanced","low"]
+  },
+  "claddagh_tuning": {
+    "focusScaleRatio": [0,1.5],
+    "radiusScale": [0.5,1.5],
+    "ellipseTiltDeg": [0,60],
+    "showAxisLine": "bool",
+    "letterSpacingOffset": [-5,20],
+    "positionX": [-40,40],
+    "positionY": [-40,40],
+    "showTranslation": "bool",
+    "translationScale": [0.5,2],
+    "translationLetterSpacingOffset": [-5,20]
+  },
+  "cappella_tuning": {
+    "showEmoMessages": "bool",
+    "emojiPackSource": ["builtin","custom"],
+    "avatarSource": ["cover","builtin","color","custom"]
+  },
+  "sonnet_tuning": {
+    "render": {
+      "scale": ["global",0.5,0.75,1,1.5,2],
+      "antialias": ["global","on","off"]
+    },
+    "cameraIntensity": [0,2],
+    "typographyMotion": [0,2],
+    "mgDensity": [0,2],
+    "showOnlyText": "bool",
+    "showGuide": "bool",
+    "showBackgroundMg": "bool",
+    "showFixedGeo": "bool",
+    "showGiantDecorativeText": "bool",
+    "showBackgroundDecor": "bool",
+    "enableTransitions": "bool",
+    "outerFrameMode": ["none","frame","full"],
+    "textureResolution": [0.5,4],
+    "postProcessEnabled": "bool",
+    "postProcessGrain": [0,1],
+    "postProcessContrast": [0,1],
+    "postProcessRgbShift": [0,1],
+    "postProcessVignette": [0,2],
+    "postProcessLensDistortion": [0,2],
+    "postProcessHalftone": [0,1],
+    "postProcessLensDispersion": [0,1]
+  },
+  "pendolo_tuning": {
+    "render": {
+      "scale": ["global",0.5,0.75,1,1.5,2],
+      "antialias": ["global","on","off"]
+    },
+    "arcRadius": [0.25,0.8],
+    "arcAngleDeg": [40,160],
+    "wheelCenterX": [-0.3,0.5],
+    "wheelCenterY": [0.2,0.8],
+    "tickSnappiness": [0.5,2],
+    "activeScale": [1,1.6],
+    "showGearDecor": ["none","subtle","full"],
+    "showCenterGradient": "bool",
+    "showCoverOnWatchFace": "bool",
+    "enableLineGlow": "bool",
+    "mirrorLayout": "bool",
+    "hubView": "bool",
+    "tiltDeg": [-70,70],
+    "tiltAxisDeg": [-90,90],
+    "parallaxDepth": [0,2],
+    "hubViewHeight": [0.4,3],
+    "hubViewBack": [0.2,3]
+  },
+  "diorama_tuning": {
+    "render": {
+      "scale": ["global",0.5,0.75,1,1.5,2],
+      "antialias": ["global","on","off"]
+    },
+    "cameraSpeed": [0.55,1.85],
+    "motionAmount": [0.4,1.6],
+    "audioReactivity": [0,1.5],
+    "geometryVisibility": {
+      "mode": ["clouds","corridor"],
+      "enabled": "bool",
+      "strands": "bool",
+      "blobs": "bool",
+      "ribbons": "bool",
+      "rings": "bool"
+    },
+    "particleDensity": [96,1536],
+    "particleScale": [0.65,1.6],
+    "particleGlowEnabled": "bool",
+    "particleGlowIntensity": [0.1,1.5],
+    "showParticles": "bool",
+    "backgroundParticleCircumference": [4,48],
+    "backgroundParticleRadial": [1,2,3,4],
+    "glowEnabled": "bool",
+    "soulEnabled": "bool",
+    "soulActiveEnabled": "bool",
+    "gradientEnabled": "bool",
+    "keywordColoringEnabled": "bool",
+    "glowIntensity": [0.1,1.5],
+    "soulIntensity": [0.1,1.5],
+    "gradientIntensity": [0.1,1.5]
+  },
+  "tempera_tuning": {
+    "render": {
+      "scale": ["global",0.5,0.75,1,1.5,2],
+      "antialias": ["global","on","off"]
+    },
+    "cameraIntensity": [0,2],
+    "glyphMotion": [0,2],
+    "wholeLineLyrics": "bool",
+    "glyphSettleStretch": [0,1],
+    "depthOfField": [0,2],
+    "depthPan": [0,2],
+    "glyphDepth": [0,2],
+    "colorMode": ["duo","mono","gradient"],
+    "showBlocks": "bool",
+    "showDecor": "bool",
+    "showCornerMarks": "bool",
+    "textInversion": "bool",
+    "enableTransitions": "bool",
+    "postProcessTextureCompression": "bool",
+    "layerImageDepth": ["back","front"],
+    "layerImageFrequency": [0,1],
+    "textureResolution": [0.5,4],
+    "postProcessEnabled": "bool",
+    "postProcessGrain": [0,1],
+    "postProcessContrast": [0,1],
+    "postProcessRgbShift": [0,1],
+    "postProcessVignette": [0,2],
+    "postProcessLensDistortion": [0,2]
+  },
+  "hanabi_tuning": {
+    "render": {
+      "scale": ["global",0.5,0.75,1,1.5,2],
+      "antialias": ["global","on","off"]
+    },
+    "colorMode": ["theme","vivid","mixed"],
+    "sparkAmount": [0,2],
+    "ornamentAmount": [0,2],
+    "textMotion": [0,2],
+    "blockOpacity": [0,1],
+    "riseSpeed": [0,2],
+    "spin": [0,2],
+    "ambient": [0,2],
+    "glow": [0,2],
+    "bloom": [0,2],
+    "chorusBloom": [0,2],
+    "launches": "bool",
+    "overlayFrame": "bool",
+    "textOnly": "bool",
+    "sky": [0,1],
+    "collage": [0,2],
+    "renderQuality": ["full","balanced","low"]
+  },
+  "metaphor_tuning": {
+    "render": {
+      "scale": ["global",0.5,0.75,1,1.5,2],
+      "antialias": ["global","on","off"]
+    },
+    "cutPace": [0.4,2],
+    "cameraMotion": [0,2],
+    "flow": [0,2],
+    "blobs": [0,2],
+    "halftone": [0.5,2.5],
+    "grain": [0,2],
+    "negative": "bool",
+    "flip": "bool",
+    "keywordColors": "bool",
+    "transitions": "bool"
+  },
+  "machi_tuning": {
+    "scene": ["auto","konbini","station","kowloon"],
+    "timeOfDay": ["auto","day","dusk","night"],
+    "weather": ["auto","clear","rain","snow","fog"],
+    "camera": ["default","custom"],
+    "views": {
+      "konbini": {
+        "azimuth": [-75,75],
+        "elevation": [-12,40],
+        "zoom": [0.5,2.8],
+        "panX": [-5,5],
+        "panZ": [-5,5]
+      },
+      "station": {
+        "azimuth": [-75,75],
+        "elevation": [-12,40],
+        "zoom": [0.5,2.8],
+        "panX": [-5,5],
+        "panZ": [-5,5]
+      },
+      "kowloon": {
+        "azimuth": [-75,75],
+        "elevation": [-12,40],
+        "zoom": [0.5,2.8],
+        "panX": [-5,5],
+        "panZ": [-5,5]
+      }
+    },
+    "motion": "bool",
+    "motionSpeed": [0.25,3],
+    "aperture": [1.4,2,2.8,4,5.6,8,11,16],
+    "dof": [0,2],
+    "dofRange": [0.3,3],
+    "tiltShift": [0,1],
+    "focus": ["center","lyrics","manual"],
+    "focusOffset": [-10,10],
+    "simulatedBeat": "bool",
+    "quality": {
+      "renderScale": ["global",1,0.75,0.5],
+      "antialias": ["global","off","fxaa","smaa","ssaa"],
+      "shadows": ["off","low","high"],
+      "reflections": ["off","low","high"],
+      "glow": "bool",
+      "adaptive": "bool",
+      "revision": [2]
+    }
+  },
+  "tune_tuning": {
+    "character": ["original","chatgpt","claude","deepseek","gemini","folia","kimi","glm"],
+    "scene": ["auto","flight","hills","room","snow"],
+    "keywordColors": "bool"
+  },
+  "cadenza_tuning": {
+    "render": {
+      "scale": ["global",0.5,0.75,1,1.5,2],
+      "antialias": ["global","on","off"]
+    },
+    "handwriting": "bool"
+  },
+  "fume_tuning": {
+    "render": {
+      "scale": ["global",0.5,0.75,1,1.5,2],
+      "antialias": ["global","on","off"]
+    },
+    "hidePrintSymbols": "bool",
+    "disableGeometricBackground": "bool",
+    "handwriting": "bool",
+    "backgroundObjectOpacity": [0,1],
+    "textHoldRatio": [0,1],
+    "cameraTrackingMode": ["stepped","smooth"],
+    "cameraSpeed": [0.55,1.85],
+    "glowIntensity": [0,1.8],
+    "heroScale": [0.82,1.32]
+  },
+  "miro_tuning": {
+    "snowNight": "bool",
+    "swapTranslation": "bool",
+    "transparent": "bool",
+    "keywordColors": "bool",
+    "themeColorMix": [0,1]
+  },
+  "nebbia_tuning": {
+    "render": {
+      "scale": ["global",0.5,0.75,1,1.5,2],
+      "antialias": ["global","on","off"]
+    },
+    "appear": [["write","fade","breath"]],
+    "fade": [["fog","fingers"]],
+    "layouts": [["ribbon","lines2","lines3","cross","pillar","header","badge","columns","orbit"]],
+    "behind": ["night","snowNight","aquarium","backdrop"],
+    "glass": ["rain","dew","snow"],
+    "scenery": [["spot","buildings","lights","cars","road"]],
+    "rain": ["slant","straight","off"],
+    "directWrite": "bool",
+    "credits": "bool",
+    "jitter": [0,1.5],
+    "warp": [0,1.5],
+    "mist": [0.2,1],
+    "hold": [0,6],
+    "refog": [0.5,12],
+    "strokeWidth": [0.04,0.16],
+    "writeSpeed": [0.4,2.5],
+    "doodle": [0,1],
+    "busSpeed": [0,3],
+    "neon": [0,2],
+    "spot": [0,2],
+    "spotX": [0,1],
+    "rainHit": [0,3],
+    "rainBig": [0,2],
+    "bump": [0,2.5],
+    "jellies": [0,24],
+    "jellySize": [0.5,1.8],
+    "bubbles": [0,1],
+    "dew": [0,1.5],
+    "dewSize": [0.5,2],
+    "dewGlint": [0,2],
+    "snow": [0,3],
+    "snowSize": [0.5,2],
+    "snowMelt": [0.25,3],
+    "snowGroundMelt": [0.2,3],
+    "snowGroundLight": [0,1]
+  },
+  "latent_background_tuning": {
+    "displayMode": ["dithering","mesh","both"],
+    "colorSource": ["cover-theme","cover-only"],
+    "dynamicOnlyInPlayer": "bool",
+    "enhancedBeatResponse": "bool",
+    "ditheringSpeed": [0,2],
+    "ditheringAudioSpeed": [0,2],
+    "ditheringSize": [0.5,8],
+    "ditheringOpacity": [0,1],
+    "meshSpeed": [0,2],
+    "meshAudioSpeed": [0,2],
+    "meshDistortion": [0,2],
+    "meshSwirl": [0,1],
+    "overlayEnabled": "bool",
+    "overlayOpacity": [0,1]
+  },
+  "monet_background_tuning": {
+    "backgroundSource": ["cover-derived","uploaded-global"],
+    "backgroundLayout": ["full-overlay","half-pane-gradient"],
+    "backgroundBlurPx": [0,60],
+    "backgroundOverlayOpacity": [0,1],
+    "backgroundGrayscale": [0,1],
+    "backgroundSaturation": [0,2],
+    "backgroundWash": [0,1],
+    "backgroundHalfPaneOffsetX": [-40,40],
+    "backgroundWashColorMode": ["theme","custom"],
+    "backgroundWashCustomColor": "color",
+    "backgroundDriftEnabled": "bool",
+    "backgroundDriftStrength": [0,1],
+    "backgroundStreaksEnabled": "bool"
+  },
+  "nomand_background_tuning": {
+    "imageSource": ["cover-derived","uploaded-global"],
+    "effect": ["dithering","fluted-glass","paper-texture","halftone-dots","lens-distortion","ascii"],
+    "ditheringType": ["2x2","4x4","8x8"],
+    "size": [0.5,20],
+    "colorSteps": [1,2,3,4,5,6,7],
+    "originalColors": "bool",
+    "inverted": "bool",
+    "flutedGlassSize": [0.1,1],
+    "flutedGlassDistortion": [0,1],
+    "flutedGlassBlur": [0,1],
+    "paperTextureContrast": [0,1],
+    "paperTextureRoughness": [0,1],
+    "paperTextureFiber": [0,1],
+    "halftoneDotsSize": [0.1,1],
+    "halftoneDotsRadius": [0.1,2],
+    "halftoneDotsContrast": [0,1],
+    "halftoneDotsOriginalColors": "bool",
+    "halftoneDotsInverted": "bool",
+    "lensDistortionSpread": [0,1],
+    "lensDistortionBulge": [-1,1],
+    "lensDistortionDispersion": [0,1],
+    "asciiScale": [1,4],
+    "asciiMotion": [0,1.5],
+    "asciiOriginalColors": "bool",
+    "asciiInverted": "bool",
+    "overlayEnabled": "bool",
+    "overlayOpacity": [0,1]
+  },
+  "sora_background_tuning": {
+    "blank": "bool"
+  }
+}

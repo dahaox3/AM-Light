@@ -1956,6 +1956,9 @@ impl InspectorAudio {
         )?;
         let decode = current.decode.map(|sp| {
             inspector_format(sp.sample_rate_hz, sp.bit_depth, sp.codec.unwrap_or(""))
+        }).or_else(|| {
+            crate::am_exclusive::visualizer::source_for(pid, current.pqi_id, current.track_started_at)
+                .map(|(rate, bits)| inspector_format(rate, bits, "PCM"))
         });
         let output = crate::am_exclusive::live_output_for_agent(
             pid, current.pqi_id, current.track_started_at,
@@ -4946,10 +4949,15 @@ impl VisualizerState {
         let auto_btn = RectF::new(frz_btn.x - 59.0, det_card.y + 7.0, 56.0, 24.0);
 
         let hdr_avail_w = inspector_detected_header_avail_w(det_card.w);
-        let status_hdr = if snap.paused {
+        let exclusive_meter = snap.device_id == "am-exclusive";
+        let status_hdr = if snap.paused && exclusive_meter {
+            "已冻结".to_string()
+        } else if snap.paused {
             "估计已冻结".to_string()
         } else if !snap.active_signal {
             "暂无信号".to_string()
+        } else if exclusive_meter {
+            snap.device_name.clone()
         } else if hdr_avail_w >= 92.0 {
             format!("频谱估计 · {}%", snap.confidence_pct)
         } else if hdr_avail_w >= 65.0 {
@@ -5019,7 +5027,12 @@ impl VisualizerState {
 
         // Frequency roll-off can suggest a tier. It cannot certify losslessness or
         // supply the source sample rate, especially with an unrelated loopback stream.
-        let det_title = if snap.active_signal || snap.paused {
+        let direct_format;
+        let has_meter = exclusive_meter && snap.audio_seq > 0 && (snap.active_signal || snap.paused);
+        let det_title = if has_meter {
+            direct_format = inspector_format(snap.sample_rate, Some(snap.bit_depth), "PCM");
+            &direct_format
+        } else if snap.active_signal || snap.paused {
             snap.verdict_title.as_str()
         } else {
             "等待音频"
@@ -5038,7 +5051,9 @@ impl VisualizerState {
         } else {
             "--".to_string()
         };
-        let det_spec = if snap.active_signal || snap.paused {
+        let det_spec = if has_meter {
+            format!("L {:.1} dBFS   R {:.1} dBFS", snap.peak_db_l, snap.peak_db_r)
+        } else if snap.active_signal || snap.paused {
             format!(
                 "截止 {cut_str} · {} · {}",
                 snap.detected_bit_grid, snap.estimated_bitrate
@@ -5055,7 +5070,9 @@ impl VisualizerState {
             Theme::TEXT_SECONDARY,
         );
 
-        let det_foot = if snap.active_signal || snap.paused {
+        let det_foot = if has_meter {
+            format!("RMS {:.1} dBFS  ·  ρ {:+.2}", snap.rms_db, snap.phase_correlation)
+        } else if snap.active_signal || snap.paused {
             format!(
                 "落差 {:.1} dB · 空洞 {:.1}% · {:.1} dBFS",
                 snap.brickwall_drop_db, snap.mdct_hole_pct, snap.rms_db
@@ -5574,12 +5591,18 @@ impl VisualizerState {
         snap: &LiveVisualizerSnapshot,
     ) {
         draw_viz_card(r, panel, "频谱与示波", panel.w - 150.0);
+        let peak = snap.peak_db_l.max(snap.peak_db_r);
+        let reading = if snap.device_id == "am-exclusive" {
+            if snap.audio_seq == 0 {
+                String::new()
+            } else {
+                format!("峰值 {peak:.1} dBFS")
+            }
+        } else {
+            format!("峰值 {peak:.1} · 动态范围 {:.1} dB", snap.dynamic_range_db)
+        };
         r.draw_mono_text(
-            &format!(
-                "峰值 {:.1} · 动态范围 {:.1} dB",
-                snap.peak_db_l.max(snap.peak_db_r),
-                snap.dynamic_range_db
-            ),
+            &reading,
             RectF::new(panel.right() - 150.0, panel.y + 7.0, 136.0, 20.0),
             10.5,
             500,
@@ -6925,18 +6948,40 @@ impl VisualizerState {
         );
 
         // Column header hints: Phase Correlation (-1..+1) | Width (%)
-        let lbl_w = 44.0;
-        let num_corr_w = 38.0;
-        let num_wid_w = 34.0;
-        let col_gap = 8.0;
-        let bars_avail = (inner.w - lbl_w - num_corr_w - num_wid_w - col_gap * 3.0).max(40.0);
-        let corr_bar_w = (bars_avail * 0.56).max(22.0);
-        let wid_bar_w = (bars_avail - corr_bar_w).max(18.0);
-
+        // Reserve both readings first. On small windows omit the tracks
+        // before sacrificing the sign of the phase or the trailing percent.
+        let compact = inner.w < 180.0;
+        let tracks = inner.w >= 144.0;
+        let col_gap = if compact { 4.0 } else { 8.0 };
+        let pad = if !tracks {
+            0.0
+        } else if compact {
+            2.0
+        } else {
+            4.0
+        };
+        let num_corr_w = if compact { 32.0 } else { 38.0 };
+        let num_wid_w = if compact { 27.0 } else { 34.0 };
+        let lbl_w = if tracks {
+            if compact {
+                40.0
+            } else {
+                44.0
+            }
+        } else {
+            (inner.w - num_corr_w - num_wid_w - 2.0 * col_gap).max(12.0)
+        };
+        let available = inner.w - lbl_w - num_corr_w - num_wid_w - 2.0 * (col_gap + pad);
+        let corr_bar_w = if tracks {
+            (available * 0.56).round()
+        } else {
+            0.0
+        };
+        let wid_bar_w = if tracks { available - corr_bar_w } else { 0.0 };
         let corr_x = inner.x + lbl_w + col_gap;
-        let corr_num_x = corr_x + corr_bar_w + 4.0;
+        let corr_num_x = corr_x + corr_bar_w + pad;
         let wid_x = corr_num_x + num_corr_w + col_gap;
-        let wid_num_x = wid_x + wid_bar_w + 4.0;
+        let wid_num_x = inner.right() - num_wid_w;
 
         let corr_hdr = if corr_bar_w < 54.0 {
             "相位"
@@ -6945,7 +6990,7 @@ impl VisualizerState {
         };
         r.draw_mono_text(
             corr_hdr,
-            RectF::new(corr_x - 8.0, inner.y, corr_bar_w + 16.0, 12.0),
+            RectF::new(corr_x, inner.y, corr_bar_w + pad + num_corr_w, 12.0),
             10.0,
             500,
             Theme::TEXT_MUTED,
@@ -6954,7 +6999,7 @@ impl VisualizerState {
         );
         r.draw_mono_text(
             "声宽",
-            RectF::new(wid_x, inner.y, wid_bar_w + num_wid_w, 12.0),
+            RectF::new(wid_x, inner.y, wid_bar_w + pad + num_wid_w, 12.0),
             10.0,
             500,
             Theme::TEXT_MUTED,
@@ -6989,27 +7034,29 @@ impl VisualizerState {
             );
 
             // Bipolar phase correlation bar (-1..0..+1)
-            let c_track = RectF::new(corr_x, mid_y - 3.5, corr_bar_w, 7.0);
-            r.fill_rounded_rect(c_track, 3.5, Color::rgba(255, 255, 255, 0.07));
-            let c_mid = c_track.center_x();
-            r.fill_rect(
-                RectF::new(c_mid - 0.5, c_track.y - 1.5, 1.0, c_track.h + 3.0),
-                Color::rgba(255, 255, 255, 0.28),
-            );
-            if active_band && corr.abs() > 0.01 {
-                let half = c_track.w * 0.5;
-                if corr >= 0.0 {
-                    let fw = (corr * half).clamp(2.0, half);
-                    let col = Theme::SIGNAL_CYAN.lerp(Theme::SIGNAL_GREEN, corr);
-                    r.fill_rounded_rect(RectF::new(c_mid, c_track.y, fw, c_track.h), 3.0, col);
-                } else {
-                    let fw = (-corr * half).clamp(2.0, half);
-                    let col = Color::rgb(236, 86, 98);
-                    r.fill_rounded_rect(
-                        RectF::new(c_mid - fw, c_track.y, fw, c_track.h),
-                        3.0,
-                        col,
-                    );
+            if tracks {
+                let c_track = RectF::new(corr_x, mid_y - 3.5, corr_bar_w, 7.0);
+                r.fill_rounded_rect(c_track, 3.5, Color::rgba(255, 255, 255, 0.07));
+                let c_mid = c_track.center_x();
+                r.fill_rect(
+                    RectF::new(c_mid - 0.5, c_track.y - 1.5, 1.0, c_track.h + 3.0),
+                    Color::rgba(255, 255, 255, 0.28),
+                );
+                if active_band && corr.abs() > 0.01 {
+                    let half = c_track.w * 0.5;
+                    if corr >= 0.0 {
+                        let fw = (corr * half).clamp(2.0, half);
+                        let col = Theme::SIGNAL_CYAN.lerp(Theme::SIGNAL_GREEN, corr);
+                        r.fill_rounded_rect(RectF::new(c_mid, c_track.y, fw, c_track.h), 3.0, col);
+                    } else {
+                        let fw = (-corr * half).clamp(2.0, half);
+                        let col = Color::rgb(236, 86, 98);
+                        r.fill_rounded_rect(
+                            RectF::new(c_mid - fw, c_track.y, fw, c_track.h),
+                            3.0,
+                            col,
+                        );
+                    }
                 }
             }
             let corr_txt = if active_band {
@@ -7034,15 +7081,17 @@ impl VisualizerState {
             );
 
             // Stereo width bar (0..100%)
-            let w_track = RectF::new(wid_x, mid_y - 3.5, wid_bar_w, 7.0);
-            r.fill_rounded_rect(w_track, 3.5, Color::rgba(255, 255, 255, 0.07));
-            if active_band && width > 1.0 {
-                let fw = ((width / 100.0) * w_track.w).clamp(2.0, w_track.w);
-                r.fill_rounded_rect(
-                    RectF::new(w_track.x, w_track.y, fw, w_track.h),
-                    3.0,
-                    band_col.with_alpha(0.86),
-                );
+            if tracks {
+                let w_track = RectF::new(wid_x, mid_y - 3.5, wid_bar_w, 7.0);
+                r.fill_rounded_rect(w_track, 3.5, Color::rgba(255, 255, 255, 0.07));
+                if active_band && width > 1.0 {
+                    let fw = ((width / 100.0) * w_track.w).clamp(2.0, w_track.w);
+                    r.fill_rounded_rect(
+                        RectF::new(w_track.x, w_track.y, fw, w_track.h),
+                        3.0,
+                        band_col.with_alpha(0.86),
+                    );
+                }
             }
             let wid_txt = if active_band {
                 format!("{width:.0}%")

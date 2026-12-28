@@ -3845,6 +3845,9 @@ impl AppUi {
         match act {
             VizHitAction::SelectStyle(st) => {
                 self.settings.viz_default_style = st;
+                if self.frozen_inspector.is_some() {
+                    self.update_viz_subscription();
+                }
                 self.immersive_viz_hud_alpha = 1.0;
                 self.last_mouse_move_at = Instant::now();
                 self.save_settings();
@@ -3871,12 +3874,15 @@ impl AppUi {
                 audio_viz::trigger_inspector_reset();
             }
             VizHitAction::InspectorTogglePause => {
-                let next = !audio_viz::is_inspector_paused();
-                audio_viz::set_inspector_paused(next);
+                self.toggle_inspector_freeze();
+                self.update_viz_subscription();
             }
             VizHitAction::InspectorToggleAutoReset => {
                 let next = !audio_viz::is_auto_reset_silence();
                 audio_viz::set_auto_reset_silence(next);
+                if let Some((_, snap)) = &mut self.frozen_inspector {
+                    snap.auto_reset_silence = next;
+                }
             }
             VizHitAction::SwitchQualityTier(q, lossless, atmos) => {
                 let mut next = self.audio_prefs.clone();

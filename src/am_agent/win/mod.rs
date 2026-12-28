@@ -634,6 +634,7 @@ pub(in crate::am_agent::win) fn handle_incoming_playback_event(plist: &PlistValu
     let mut exclusive_pb_event: Option<(bool, u64)> = None;
     let mut check_gapless = false;
     let mut seek_update = None;
+    let mut seek_clock_note = None;
     let mut late_ms = None;
     if let Ok(mut snap) = SHARED.write() {
         // Roll back before capturing the old clock. A status-only packet
@@ -1240,6 +1241,14 @@ pub(in crate::am_agent::win) fn handle_incoming_playback_event(plist: &PlistValu
         if !already_late {
             late_ms = snap.gapless_delay_ms();
         }
+        // A seek confirmation may be followed by several copies of the same
+        // timestamp. Require uninterrupted playback across both observations.
+        let continuing_seek = snap.continuing_seek_playback(
+            was_advancing && !just_switched_pqi && !optimistic_pause_active
+                && !scrubber_is_indet_pkt && !is_authoritative_paused_pkt
+                && cbp_opt != Some(false) && (time_d.is_none() || cbp_opt == Some(true)),
+            now_inst,
+        );
         if let Some(t) = cur_time_opt {
             let suppress_zero = snap
                 .pending_reload_seek
@@ -1328,11 +1337,17 @@ pub(in crate::am_agent::win) fn handle_incoming_playback_event(plist: &PlistValu
                     && !just_switched_pqi
                     && snap.seeking_in_flight == 0
                 {
-                    if let Some(next_pos) = compute_playing_pll_position(
+                    let mut next_pos = compute_playing_pll_position(
                         cur_pos_before,
                         effective_t,
                         post_resume_resync_active,
-                    ) {
+                    );
+                    if continuing_seek {
+                        seek_clock_note = snap.filter_repeated_seek_pll(
+                            t, now_inst, cur_pos_before, &mut next_pos,
+                        );
+                    }
+                    if let Some(next_pos) = next_pos {
                         snap.anchor_pos_sec = next_pos;
                         snap.anchor_instant = Some(now_inst);
                         changed = true;
@@ -1479,6 +1494,12 @@ pub(in crate::am_agent::win) fn handle_incoming_playback_event(plist: &PlistValu
     if let Some((position, elapsed)) = seek_update {
         crate::logger::info("audio-clock", &format!(
             "seek first current_ms={position} after_commit_ms={elapsed}"
+        ));
+    }
+    if let Some(note) = seek_clock_note {
+        crate::logger::info("audio-clock", &format!(
+            "seek {} current_ms={} after_confirm_ms={} target_delta_ms={} projected_delta_ms={}",
+            note.kind, note.current_ms, note.after_confirm_ms, note.target_delta_ms, note.projected_delta_ms
         ));
     }
     if let Some(delay) = late_ms {

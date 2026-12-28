@@ -47,6 +47,18 @@ pub(in crate::app_ui) fn fit_player_bar(room: f32, widths: [f32; 4]) -> BarFit {
     fit
 }
 
+pub(in crate::app_ui) struct HomeBarMetrics {
+    layout: std::sync::Arc<crate::plugins::ui_layout::ResolvedUiLayout>,
+    fit: BarFit,
+    wants_volume: bool,
+    volume_expanded: bool,
+    sleep_badge_opt: Option<String>,
+    sleep_badge_w: f32,
+    show_bili_video_pill: bool,
+    bili_video_pill_w: f32,
+    extra_pills_w: f32,
+}
+
 /// Minimal Mode floating Now Playing glass capsule metrics (concentric with 40 DIP cover & ring).
 pub(crate) const MINIMAL_PILL_HEIGHT: f32 = 54.0;
 pub(crate) const MINIMAL_PILL_MARGIN_X: f32 = 8.0;
@@ -1988,12 +2000,14 @@ impl AppUi {
                 let hw = windows::Win32::Foundation::HWND(
                     self.wake_hwnd as *mut std::ffi::c_void,
                 );
-                let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                if windows::Win32::UI::WindowsAndMessaging::PostMessageW(
                     Some(hw),
                     WM_APP_SYNC_FULLSCREEN_WINDOW,
                     windows::Win32::Foundation::WPARAM(usize::from(enable)),
                     windows::Win32::Foundation::LPARAM(0),
-                );
+                ).is_ok() {
+                    self.fullscreen_geometry_pending = Some(Instant::now());
+                }
             }
         }
         true
@@ -2031,6 +2045,8 @@ impl AppUi {
         self.minimal_mode = enable;
         if enable {
             self.show_lyrics_overlay = false;
+            self.last_sidebar_eq_rect = None;
+            self.eq_bars_smooth = [0.0; 5];
             self.lyrics_open_spring.snap(0.0);
             self.show_queue_popover = false;
             self.show_more_popover = false;
@@ -2069,6 +2085,7 @@ impl AppUi {
                 self.nav_history.pop();
             }
         }
+        self.update_viz_subscription();
         if self.wake_hwnd != 0 {
             unsafe {
                 let hw = windows::Win32::Foundation::HWND(
@@ -5357,47 +5374,13 @@ impl AppUi {
         }
     }
 
-    // ========================================================================
-    // Bottom Center Floating Liquid Glass MiniPlayer Capsule (1:1 with Screenshot!)
-    // ========================================================================
-    pub(in crate::app_ui) fn draw_floating_mini_player(&mut self, r: &mut D2DRenderer, area: RectF) {
+    pub(in crate::app_ui) fn home_bar_metrics(
+        &self, r: &mut D2DRenderer, pill: RectF,
+    ) -> HomeBarMetrics {
         use crate::plugins::ui_layout::ResolvedSlot;
-        let pill_w = (area.w - 48.0).clamp(380.0, Theme::MINI_PLAYER_MAX_WIDTH);
-        let pill_h = Theme::MINI_PLAYER_HEIGHT;
-        let pill_x = area.center_x() - pill_w * 0.5;
-        let pill_y = area.bottom() - pill_h - Theme::MINI_PLAYER_BOTTOM_MARGIN;
-        let pill = RectF::new(pill_x, pill_y, pill_w, pill_h);
-        let outline = self.player_fx.place_bar(pill, 31.0);
-
-        // Swallow clicks on empty glass inside the floating MiniPlayer so they never click underlying track rows!
-        self.hit_regions.push(HitRegion {
-            rect: pill,
-            action: UiAction::SwallowClick,
-        });
-
-        // True GPU Liquid Glass / rebuilt FrostedGlass / opaque Solid MiniPlayer capsule!
-        // Exterior elevation shadow is rendered strictly outside the pill by `draw_liquid_glass_ex`
-        // so FrostedGlass keeps a pure blurred backdrop without dark bleed-through.
-        if let Some((glass, radius)) = outline {
-            r.draw_liquid_glass(
-                glass,
-                radius,
-                20.0,
-                Theme::glass_bar_fill(),
-                Theme::glass_rim_light(),
-                self.glass_off(),
-            );
-        }
-        let content = self.player_fx.bar_content();
-        let fades = content < 1.0 && r.push_opacity_layer(pill, content);
-        let pill_hov = pill.contains(self.mouse_pos.0, self.mouse_pos.1);
-        r.draw_surface_hover_border_highlight(pill, 31.0, pill_hov, false, self.mouse_pos);
-
         let layout = std::sync::Arc::clone(self.ui_layout.active(
             self.plugins_ui.effective_safe_mode().bypass_third_party_plugins,
         ));
-        let cy = pill.center_y();
-        let idle = self.smtc.title.is_empty() && !self.playback_loading;
 
         // What fits: the title keeps `MINI_META_MIN_W`, extras give way one after another.
         let sleep_badge_opt = self.sleep_timer.short_badge();
@@ -5464,6 +5447,378 @@ impl AppUi {
         } else {
             0.0
         });
+
+        HomeBarMetrics {
+            layout, fit, wants_volume, volume_expanded, sleep_badge_opt,
+            sleep_badge_w, show_bili_video_pill, bili_video_pill_w, extra_pills_w,
+        }
+    }
+
+    // Use the same right-to-left slot fitting for measurement and painting.
+    fn home_bar_right(
+        &mut self, r: &mut D2DRenderer, pill: RectF, meta_x: f32, m: &HomeBarMetrics,
+        paint: bool, detached_lyrics: bool,
+    ) -> (f32, Option<RectF>) {
+        use crate::plugins::ui_layout::ResolvedSlot;
+        let mut lyrics = None;
+        let layout = &m.layout;
+        let cy = pill.center_y();
+        let (wants_volume, fit, volume_expanded) = (m.wants_volume, m.fit, m.volume_expanded);
+        // Right Cluster (slot-ordered, right-aligned so `meta_rect` & progress bar flex cleanly)
+        let mut r_cursor = pill.right() - 18.0;
+        let mut right_count = 0usize;
+        let min_meta_right = meta_x + 76.0;
+        for slot in layout.player_bar.right.iter().rev() {
+            match slot {
+                ResolvedSlot::Builtin("volume") => {
+                    if wants_volume && fit.volume {
+                        let vr = if volume_expanded {
+                            RectF::new(
+                                r_cursor - MINI_VOLUME_SLOT_W,
+                                cy - 16.0,
+                                MINI_VOLUME_SLOT_W,
+                                32.0,
+                            )
+                        } else {
+                            RectF::new(r_cursor - 32.0, cy - 16.0, 32.0, 32.0)
+                        };
+                        if paint {
+                            self.draw_mini_player_volume(r, vr, volume_expanded);
+                            self.bar_volume_visible = true;
+                        }
+                        r_cursor = if volume_expanded { vr.x } else { vr.x - 4.0 };
+                        right_count += 1;
+                    }
+                }
+                ResolvedSlot::Builtin(id) => {
+                    let (btn_key, icon, active, act) = match *id {
+                        "more" => (
+                            "more",
+                            SfIcon::MoreDots,
+                            self.show_more_popover,
+                            UiAction::ToggleMorePopover,
+                        ),
+                        "desktop_lyrics" => (
+                            "dl",
+                            SfIcon::Monitor,
+                            self.settings.desktop_lyrics_enabled,
+                            UiAction::ToggleDesktopLyrics,
+                        ),
+                        "lyrics" => (
+                            "lyr",
+                            SfIcon::LyricsBubble,
+                            // The page covers the button, which would only flash on the way.
+                            false,
+                            UiAction::ToggleLyricsOverlay,
+                        ),
+                        "queue" => (
+                            "queue",
+                            SfIcon::QueueList,
+                            self.show_queue_popover,
+                            UiAction::ToggleQueuePopover,
+                        ),
+                        _ => continue,
+                    };
+                    let br = RectF::new(r_cursor - 32.0, cy - 16.0, 32.0, 32.0);
+                    r_cursor = br.x - 4.0;
+                    right_count += 1;
+                    if *id == "lyrics" {
+                        lyrics = Some(br);
+                        if detached_lyrics {
+                            continue;
+                        }
+                    }
+                    if !paint {
+                        continue;
+                    }
+                    if *id == "more" && self.more_popover_artists_only.is_empty() {
+                        self.more_popover_anchor = br;
+                    } else if *id == "queue" {
+                        self.queue_popover_anchor = br;
+                    }
+                    let hov_t = self.draw_bar_button_plate(
+                        r,
+                        br,
+                        btn_key,
+                        GlassBtnVariant::Subtle,
+                        0.0,
+                    );
+                    self.draw_bar_toggle_icon(
+                        r,
+                        icon,
+                        br.inset(7.5, 7.5),
+                        f32::from(active),
+                        hov_t,
+                        1.0,
+                    );
+                    if *id == "desktop_lyrics" && active && self.settings.desktop_lyrics_locked {
+                        r.fill_circle(br.right() - 6.0, br.y + 6.0, 2.8, Color::rgb(255, 159, 10));
+                    }
+                    self.hit_regions.push(HitRegion {
+                        rect: br,
+                        action: act,
+                    });
+                }
+                ResolvedSlot::Plugin(btn) => {
+                    if !self.is_layout_plugin_button_active(&btn.plugin_id) {
+                        continue;
+                    }
+                    let bw = Self::measure_slot_plugin_btn_w(r, btn, 32.0, 124.0);
+                    let pr = RectF::new(r_cursor - bw, cy - 16.0, bw, 32.0);
+                    if pr.x < min_meta_right {
+                        continue;
+                    }
+                    r_cursor = pr.x - 4.0;
+                    right_count += 1;
+                    if paint {
+                        self.draw_player_bar_plugin_btn(r, pr, btn);
+                    }
+                }
+            }
+        }
+
+        let right_cluster_start = if right_count > 0 {
+            r_cursor + 4.0
+        } else {
+            pill.right() - 16.0
+        };
+        (right_cluster_start, lyrics)
+    }
+
+    fn draw_home_bar_badges(
+        &mut self, r: &mut D2DRenderer, cy: f32, right_cluster_start: f32, m: &HomeBarMetrics,
+    ) {
+        let fit = m.fit;
+        let sleep_badge_opt = &m.sleep_badge_opt;
+        let sleep_badge_w = m.sleep_badge_w;
+        let (show_bili_video_pill, bili_video_pill_w) = (m.show_bili_video_pill, m.bili_video_pill_w);
+        // Optional subtle Sleep Timer countdown indicator pill right beside `•••`
+        let mut pill_cursor_right = right_cluster_start - 8.0;
+        if let Some(badge) = sleep_badge_opt {
+            let sr = RectF::new(
+                pill_cursor_right - sleep_badge_w,
+                cy - 12.0,
+                sleep_badge_w,
+                24.0,
+            );
+            let shov = sr.contains(self.mouse_pos.0, self.mouse_pos.1);
+            let shov_t = self.eval_hover_alpha(fnv1a_hover_key("mini_btn", "sleep"), shov);
+            let acc = Theme::accent();
+            r.fill_rounded_rect(
+                sr,
+                12.0,
+                acc.with_alpha(0.22 + 0.12 * shov_t),
+            );
+            r.stroke_rounded_rect(sr, 12.0, acc.with_alpha(0.55), 1.0);
+            if fit.sleep_label {
+                r.draw_mono_text(
+                    badge,
+                    sr.inset(4.0, 0.0),
+                    10.8,
+                    600,
+                    Theme::text_primary(),
+                    TextAlign::Center,
+                    true,
+                );
+            } else {
+                r.draw_icon(SfIcon::Clock, sr.inset(6.0, 5.0), Theme::text_primary());
+            }
+            self.hit_regions.push(HitRegion {
+                rect: sr,
+                action: UiAction::ToggleMorePopover,
+            });
+            pill_cursor_right = sr.x - 8.0;
+        }
+        // Bilibili Video + Danmaku Stage toggle pill when playing a Bilibili track
+        if show_bili_video_pill {
+            let vr = RectF::new(
+                pill_cursor_right - bili_video_pill_w,
+                cy - 13.0,
+                bili_video_pill_w,
+                26.0,
+            );
+            let vhov = vr.contains(self.mouse_pos.0, self.mouse_pos.1);
+            let vhov_t = self.eval_hover_alpha(fnv1a_hover_key("mini_btn", "bili_vid"), vhov);
+            let active = self.bili_video_stage.open;
+            let bili_pink = Color::rgb(251, 114, 153);
+            r.fill_rounded_rect(
+                vr,
+                13.0,
+                if active {
+                    bili_pink
+                } else {
+                    bili_pink.with_alpha(0.18 + 0.14 * vhov_t)
+                },
+            );
+            r.stroke_rounded_rect(
+                vr,
+                13.0,
+                bili_pink.with_alpha(if active { 0.90 } else { 0.52 }),
+                0.9,
+            );
+            let ink = if active {
+                Color::rgb(255, 255, 255)
+            } else {
+                Theme::text_primary()
+            };
+            if fit.video_label {
+                r.draw_text("视频", vr, 11.8, 600, ink, TextAlign::Center, true, false);
+            } else {
+                r.draw_icon(SfIcon::BiliTv, vr.inset(6.0, 4.0), ink);
+            }
+            self.hit_regions.push(HitRegion {
+                rect: vr,
+                action: UiAction::ToggleBiliVideoStage,
+            });
+        }
+    }
+
+    fn home_bar_times(
+        mut pb: RectF, meta_w: f32, duration: f64, enabled: bool,
+    ) -> (RectF, Option<(RectF, RectF)>) {
+        // Elapsed / remaining time on both ends (opt-in via Settings, OFF by default).
+        // Sized for the longest value so the line keeps its ends while time ticks.
+        let mut labels = None;
+        if enabled {
+            let left_w = format_dur(duration).len() as f32 * 5.8 + 4.0;
+            let right_w = left_w + 5.0;
+            if meta_w >= MINI_META_MIN_W && pb.w - left_w - right_w >= MINI_META_MIN_W
+            {
+                let time_y = pb.center_y() - 7.5;
+                labels = Some((
+                    RectF::new(pb.x, time_y, left_w, 14.0),
+                    RectF::new(pb.right() - right_w, time_y, right_w, 14.0),
+                ));
+                pb = RectF::new(pb.x + left_w, pb.y, pb.w - left_w - right_w, pb.h);
+            }
+        }
+        (pb, labels)
+    }
+
+    /// Collect the visible home slots in their configured order. Optional controls give
+    /// up space using exactly the same fit rules as the steady player.
+    pub(in crate::app_ui) fn home_bar_origin(
+        &mut self, r: &mut D2DRenderer, pill: RectF, m: &HomeBarMetrics,
+    ) -> crate::lyrics_view::BarOrigin {
+        use crate::plugins::ui_layout::ResolvedSlot;
+        let cy = pill.center_y();
+        let mut buttons = [None; 5];
+        let mut x = pill.x + 12.0;
+        let layout = &m.layout.player_bar;
+        for slot in &layout.left {
+            let (i, w) = match slot {
+                ResolvedSlot::Builtin("shuffle") if m.fit.play_modes => (0, 28.0),
+                ResolvedSlot::Builtin("prev") => (1, 32.0),
+                ResolvedSlot::Builtin("play_pause") => (2, 38.0),
+                ResolvedSlot::Builtin("next") => (3, 32.0),
+                ResolvedSlot::Builtin("repeat") if m.fit.play_modes => (4, 28.0),
+                ResolvedSlot::Plugin(btn) if self.is_layout_plugin_button_active(&btn.plugin_id) => {
+                    x += Self::measure_slot_plugin_btn_w(r, btn, 30.0, 120.0) + 4.0;
+                    continue;
+                }
+                _ => continue,
+            };
+            buttons[i] = Some(RectF::new(x, cy - w * 0.5, w, w));
+            x += w + 4.0;
+        }
+        let art_x = x + 4.0;
+        let cover = (!layout.hide_cover).then(|| RectF::new(art_x, cy - 21.0, 42.0, 42.0));
+        let meta_x = cover.map_or(art_x, |art| art.right() + 12.0);
+        let (right, lyrics) = self.home_bar_right(r, pill, meta_x, m, false, false);
+        let width = (right - m.extra_pills_w - meta_x - 6.0).max(60.0);
+        let pb = RectF::new(art_x, pill.bottom() - 6.0, right - art_x - 8.0, 3.0);
+        let duration = self.smtc.duration_sec;
+        let progress = !layout.hide_progress && pb.w > 40.0 && (duration > 0.5 || self.player_fx.loading_shown());
+        let (line, labels) = Self::home_bar_times(
+            pb, width, duration,
+            progress && self.settings.player_bar_show_progress_time && !self.player_fx.loading_shown(),
+        );
+        crate::lyrics_view::BarOrigin {
+            bar: pill, compact: false, buttons, lyrics, cover,
+            title: RectF::new(meta_x, pill.y + 11.0, width, 20.0),
+            artist: RectF::new(meta_x, pill.y + 30.0, width, 18.0),
+            progress: progress.then_some(line),
+            labels,
+        }
+    }
+
+    /// The outgoing controls are decorative once the sheet owns input. Do not leave
+    /// volume, popup, or plugin hit targets on the home page during the transition.
+    pub(in crate::app_ui) fn draw_outgoing_bar_controls(
+        &mut self, r: &mut D2DRenderer, m: &HomeBarMetrics, motion: &crate::lyrics_view::BarMotion,
+    ) {
+        if motion.outgoing <= 0.004 {
+            return;
+        }
+        let bar = motion.shell;
+        let cy = bar.center_y();
+        if !r.push_opacity_layer(bar, motion.outgoing) {
+            return;
+        }
+        let mouse = (self.mouse_pos, self.mouse_down);
+        let saved = (self.more_popover_anchor, self.queue_popover_anchor,
+            self.bar_volume_visible, self.player_fx.volume_slot, self.volume_popover_anchor);
+        (self.mouse_pos, self.mouse_down) = ((-9999.0, -9999.0), false);
+        let hits = self.hit_regions.len();
+        let meta_x = motion.from.title.x + bar.right() - motion.from.bar.right();
+        let (right, _) = self.home_bar_right(r, bar, meta_x, m, true, true);
+        self.draw_home_bar_badges(r, cy, right, m);
+        if let Some((mut left, mut right)) = motion.from.labels {
+            let line = self.lyrics_view.progress_bar_rect;
+            left.x = line.x - left.w;
+            right.x = line.right();
+            left.y = line.center_y() - 7.5;
+            right.y = left.y;
+            let pos = self.smtc.position_sec.clamp(0.0, self.smtc.duration_sec).floor();
+            let rem = format!("-{}", format_dur(self.smtc.duration_sec.floor() - pos));
+            for (label, rect, align) in [
+                (format_dur(pos), left, TextAlign::Left),
+                (rem, right, TextAlign::Right),
+            ] {
+                r.draw_mono_text_volatile(&label, rect, 9.5, 500, Theme::text_secondary(), align, true);
+            }
+        }
+        self.hit_regions.truncate(hits);
+        (self.more_popover_anchor, self.queue_popover_anchor,
+            self.bar_volume_visible, self.player_fx.volume_slot, self.volume_popover_anchor) = saved;
+        (self.mouse_pos, self.mouse_down) = mouse;
+        r.pop_layer();
+    }
+
+    // ========================================================================
+    // Bottom Center Floating Liquid Glass MiniPlayer Capsule (1:1 with Screenshot!)
+    // ========================================================================
+    pub(in crate::app_ui) fn draw_floating_mini_player(&mut self, r: &mut D2DRenderer, area: RectF) {
+        use crate::plugins::ui_layout::ResolvedSlot;
+        let pill_w = (area.w - 48.0).clamp(380.0, Theme::MINI_PLAYER_MAX_WIDTH);
+        let pill_h = Theme::MINI_PLAYER_HEIGHT;
+        let pill_x = area.center_x() - pill_w * 0.5;
+        let pill_y = area.bottom() - pill_h - Theme::MINI_PLAYER_BOTTOM_MARGIN;
+        let pill = RectF::new(pill_x, pill_y, pill_w, pill_h);
+        let outline = self.player_fx.place_bar(pill, 31.0);
+
+        // Swallow clicks on empty glass inside the floating MiniPlayer so they never click underlying track rows!
+        self.hit_regions.push(HitRegion {
+            rect: pill,
+            action: UiAction::SwallowClick,
+        });
+
+        // True GPU Liquid Glass / rebuilt FrostedGlass / opaque Solid MiniPlayer capsule!
+        // Exterior elevation shadow is rendered strictly outside the pill by `draw_liquid_glass_ex`
+        // so FrostedGlass keeps a pure blurred backdrop without dark bleed-through.
+        if let Some((glass, radius)) = outline {
+            r.draw_player_bar_glass(glass, radius, self.glass_off(), None);
+        }
+        let content = self.player_fx.bar_content();
+        let fades = content < 1.0 && r.push_opacity_layer(pill, content);
+        let pill_hov = pill.contains(self.mouse_pos.0, self.mouse_pos.1);
+        r.draw_surface_hover_border_highlight(pill, 31.0, pill_hov, false, self.mouse_pos);
+
+        let m = self.home_bar_metrics(r, pill);
+        let layout = &m.layout;
+        let fit = m.fit;
+        let cy = pill.center_y();
+        let idle = self.smtc.title.is_empty() && !self.playback_loading;
 
         // Left Transport Cluster (slot-ordered, 4 DIP gap preserves exact default 180 DIP span!)
         let mut left_x = pill.x + 12.0;
@@ -5548,124 +5903,13 @@ impl AppUi {
             let hov = art_rect.contains(self.mouse_pos.0, self.mouse_pos.1);
             let hov_t = self.eval_hover_alpha(fnv1a_hover_key("mini_btn", "cover"), hov);
             if hov_t > 0.005 && self.player_fx.cover_away.is_none() {
-                r.fill_rounded_rect(art_rect, 8.0, Color::rgba(0, 0, 0, 0.46 * hov_t));
-                r.draw_icon_transformed(
-                    SfIcon::FullscreenEnter,
-                    art_rect.inset(12.0, 12.0),
-                    Color::rgba(255, 255, 255, 0.96 * hov_t),
-                    0.0,
-                    0.8 + 0.2 * hov_t,
-                );
+                crate::lyrics_view::draw_cover_disclosure(r, art_rect, false, hov_t);
             }
             art_rect.right() + 12.0
         };
 
-        // Right Cluster (slot-ordered, right-aligned so `meta_rect` & progress bar flex cleanly)
-        let mut r_cursor = pill.right() - 18.0;
-        let mut right_count = 0usize;
-        let min_meta_right = meta_x + 76.0;
-        for slot in layout.player_bar.right.iter().rev() {
-            match slot {
-                ResolvedSlot::Builtin("volume") => {
-                    if wants_volume && fit.volume {
-                        let vr = if volume_expanded {
-                            RectF::new(
-                                r_cursor - MINI_VOLUME_SLOT_W,
-                                cy - 16.0,
-                                MINI_VOLUME_SLOT_W,
-                                32.0,
-                            )
-                        } else {
-                            RectF::new(r_cursor - 32.0, cy - 16.0, 32.0, 32.0)
-                        };
-                        self.draw_mini_player_volume(r, vr, volume_expanded);
-                        self.bar_volume_visible = true;
-                        r_cursor = if volume_expanded { vr.x } else { vr.x - 4.0 };
-                        right_count += 1;
-                    }
-                }
-                ResolvedSlot::Builtin(id) => {
-                    let (btn_key, icon, active, act) = match *id {
-                        "more" => (
-                            "more",
-                            SfIcon::MoreDots,
-                            self.show_more_popover,
-                            UiAction::ToggleMorePopover,
-                        ),
-                        "desktop_lyrics" => (
-                            "dl",
-                            SfIcon::Monitor,
-                            self.settings.desktop_lyrics_enabled,
-                            UiAction::ToggleDesktopLyrics,
-                        ),
-                        "lyrics" => (
-                            "lyr",
-                            SfIcon::LyricsBubble,
-                            // The page covers the button, which would only flash on the way.
-                            false,
-                            UiAction::ToggleLyricsOverlay,
-                        ),
-                        "queue" => (
-                            "queue",
-                            SfIcon::QueueList,
-                            self.show_queue_popover,
-                            UiAction::ToggleQueuePopover,
-                        ),
-                        _ => continue,
-                    };
-                    let br = RectF::new(r_cursor - 32.0, cy - 16.0, 32.0, 32.0);
-                    r_cursor = br.x - 4.0;
-                    right_count += 1;
-                    if *id == "more" && self.more_popover_artists_only.is_empty() {
-                        self.more_popover_anchor = br;
-                    } else if *id == "queue" {
-                        self.queue_popover_anchor = br;
-                    }
-                    let hov_t = self.draw_bar_button_plate(
-                        r,
-                        br,
-                        btn_key,
-                        GlassBtnVariant::Subtle,
-                        0.0,
-                    );
-                    self.draw_bar_toggle_icon(
-                        r,
-                        icon,
-                        br.inset(7.5, 7.5),
-                        f32::from(active),
-                        hov_t,
-                        1.0,
-                    );
-                    if *id == "desktop_lyrics" && active && self.settings.desktop_lyrics_locked {
-                        r.fill_circle(br.right() - 6.0, br.y + 6.0, 2.8, Color::rgb(255, 159, 10));
-                    }
-                    self.hit_regions.push(HitRegion {
-                        rect: br,
-                        action: act,
-                    });
-                }
-                ResolvedSlot::Plugin(btn) => {
-                    if !self.is_layout_plugin_button_active(&btn.plugin_id) {
-                        continue;
-                    }
-                    let bw = Self::measure_slot_plugin_btn_w(r, btn, 32.0, 124.0);
-                    let pr = RectF::new(r_cursor - bw, cy - 16.0, bw, 32.0);
-                    if pr.x < min_meta_right {
-                        continue;
-                    }
-                    r_cursor = pr.x - 4.0;
-                    right_count += 1;
-                    self.draw_player_bar_plugin_btn(r, pr, btn);
-                }
-            }
-        }
-
-        let right_cluster_start = if right_count > 0 {
-            r_cursor + 4.0
-        } else {
-            pill.right() - 16.0
-        };
-        let meta_right_limit = right_cluster_start - extra_pills_w;
+        let (right_cluster_start, _) = self.home_bar_right(r, pill, meta_x, &m, true, false);
+        let meta_right_limit = right_cluster_start - m.extra_pills_w;
         let meta_rect = RectF::new(
             meta_x,
             pill.y + 8.0,
@@ -5824,22 +6068,10 @@ impl AppUi {
                 );
                 r.fill_rounded_rect(seg_r, pb.h * 0.5, Theme::ink(seg_a));
             } else if self.smtc.duration_sec > 0.5 {
-                // Elapsed / remaining time on both ends (opt-in via Settings, OFF by default).
-                // Sized for the longest value so the line keeps its ends while time ticks.
-                let mut labels = None;
-                if self.settings.player_bar_show_progress_time {
-                    let left_w = format_dur(self.smtc.duration_sec).len() as f32 * 5.8 + 4.0;
-                    let right_w = left_w + 5.0;
-                    if meta_rect.w >= MINI_META_MIN_W && pb.w - left_w - right_w >= MINI_META_MIN_W
-                    {
-                        let time_y = pb.center_y() - 7.5;
-                        labels = Some((
-                            RectF::new(pb.x, time_y, left_w, 14.0),
-                            RectF::new(pb.right() - right_w, time_y, right_w, 14.0),
-                        ));
-                        pb = RectF::new(pb.x + left_w, pb.y, pb.w - left_w - right_w, pb.h);
-                    }
-                }
+                let (line_rect, labels) = Self::home_bar_times(
+                    pb, meta_rect.w, self.smtc.duration_sec, self.settings.player_bar_show_progress_time,
+                );
+                pb = line_rect;
                 let seek_hit = RectF::new(pb.x - 4.0, pill.bottom() - 15.0, pb.w + 8.0, 21.0);
                 let scrubbing = matches!(self.active_drag, Some(ActiveDrag::MiniPlayerSeek(_)));
                 let over = self.active_drag.is_none()
@@ -5875,85 +6107,7 @@ impl AppUi {
             }
         }
 
-        // Optional subtle Sleep Timer countdown indicator pill right beside `•••`
-        let mut pill_cursor_right = right_cluster_start - 8.0;
-        if let Some(ref badge) = sleep_badge_opt {
-            let sr = RectF::new(
-                pill_cursor_right - sleep_badge_w,
-                cy - 12.0,
-                sleep_badge_w,
-                24.0,
-            );
-            let shov = sr.contains(self.mouse_pos.0, self.mouse_pos.1);
-            let shov_t = self.eval_hover_alpha(fnv1a_hover_key("mini_btn", "sleep"), shov);
-            let acc = Theme::accent();
-            r.fill_rounded_rect(
-                sr,
-                12.0,
-                acc.with_alpha(0.22 + 0.12 * shov_t),
-            );
-            r.stroke_rounded_rect(sr, 12.0, acc.with_alpha(0.55), 1.0);
-            if fit.sleep_label {
-                r.draw_mono_text(
-                    badge,
-                    sr.inset(4.0, 0.0),
-                    10.8,
-                    600,
-                    Theme::text_primary(),
-                    TextAlign::Center,
-                    true,
-                );
-            } else {
-                r.draw_icon(SfIcon::Clock, sr.inset(6.0, 5.0), Theme::text_primary());
-            }
-            self.hit_regions.push(HitRegion {
-                rect: sr,
-                action: UiAction::ToggleMorePopover,
-            });
-            pill_cursor_right = sr.x - 8.0;
-        }
-        // Bilibili Video + Danmaku Stage toggle pill when playing a Bilibili track
-        if show_bili_video_pill {
-            let vr = RectF::new(
-                pill_cursor_right - bili_video_pill_w,
-                cy - 13.0,
-                bili_video_pill_w,
-                26.0,
-            );
-            let vhov = vr.contains(self.mouse_pos.0, self.mouse_pos.1);
-            let vhov_t = self.eval_hover_alpha(fnv1a_hover_key("mini_btn", "bili_vid"), vhov);
-            let active = self.bili_video_stage.open;
-            let bili_pink = Color::rgb(251, 114, 153);
-            r.fill_rounded_rect(
-                vr,
-                13.0,
-                if active {
-                    bili_pink
-                } else {
-                    bili_pink.with_alpha(0.18 + 0.14 * vhov_t)
-                },
-            );
-            r.stroke_rounded_rect(
-                vr,
-                13.0,
-                bili_pink.with_alpha(if active { 0.90 } else { 0.52 }),
-                0.9,
-            );
-            let ink = if active {
-                Color::rgb(255, 255, 255)
-            } else {
-                Theme::text_primary()
-            };
-            if fit.video_label {
-                r.draw_text("视频", vr, 11.8, 600, ink, TextAlign::Center, true, false);
-            } else {
-                r.draw_icon(SfIcon::BiliTv, vr.inset(6.0, 4.0), ink);
-            }
-            self.hit_regions.push(HitRegion {
-                rect: vr,
-                action: UiAction::ToggleBiliVideoStage,
-            });
-        }
+        self.draw_home_bar_badges(r, cy, right_cluster_start, &m);
         if let Some((time, x, bottom, alpha)) = seek_note {
             Self::draw_value_bubble(r, &time, x, bottom, (art_x, right_cluster_start), alpha);
         }

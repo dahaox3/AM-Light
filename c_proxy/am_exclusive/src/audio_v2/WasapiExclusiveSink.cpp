@@ -1,4 +1,5 @@
 #include "WasapiExclusiveSink.h"
+#include "OutputVisualizer.h"
 #include "NativeRenderGateProxy.h"
 #include "ResamplingPolicy.h"
 #include "../AudioErrors.h"
@@ -397,6 +398,7 @@ HRESULT WasapiExclusiveSink::RenderOneBuffer() noexcept {
         waitingForSource_.store(true, std::memory_order_release);
         prepared = source_->Prepare(bufferFrames_);
         if (prepared == kAudioSourceWouldBlock) {
+            outputVisualizer.Break();
             sourceWaits_.fetch_add(1, std::memory_order_relaxed);
             if (client_) {
                 const HRESULT stop = client_->Stop();
@@ -466,6 +468,7 @@ HRESULT WasapiExclusiveSink::RenderOneBuffer() noexcept {
     std::uint32_t written = 0;
     bool endOfStream = false;
     const bool silencePrime = silencePrimePending_;
+    const auto vizTicket = outputVisualizer.Ticket();
     DWORD flags = 0;
     const bool directInteger32 = config_.format.containerBits == 32 &&
         config_.format.encoding == PcmEncoding::SignedInteger;
@@ -479,6 +482,7 @@ HRESULT WasapiExclusiveSink::RenderOneBuffer() noexcept {
     } else {
         hr = source_->Fill(canonical, bufferFrames_, written, endOfStream);
     }
+    const auto mediaFrames = silencePrime ? 0u : written;
     if (!silencePrime && SUCCEEDED(hr) && written <= bufferFrames_ && !directInteger32) {
         const auto sampleCount = static_cast<std::size_t>(written) * config_.format.channels;
         if (!PackEndpointPcm32(canonical, data, sampleCount, config_.format)) {
@@ -511,7 +515,9 @@ HRESULT WasapiExclusiveSink::RenderOneBuffer() noexcept {
         }
     }
 
+    const auto analysis = outputVisualizer.Stage(vizTicket, canonical, mediaFrames);
     hr = render_->ReleaseBuffer(bufferFrames_, flags);
+    outputVisualizer.Finish(analysis, SUCCEEDED(hr));
     if (FAILED(hr)) {
         releaseBufferFailures_.fetch_add(1, std::memory_order_relaxed);
         RecordError(hr);

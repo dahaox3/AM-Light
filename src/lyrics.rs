@@ -8469,7 +8469,7 @@ static SIMP_ONLY_SET: Lazy<std::collections::HashSet<char>> =
     Lazy::new(|| SIMP_ONLY_HANZI.chars().collect());
 
 #[inline]
-fn is_hanzi_char(c: char) -> bool {
+pub(crate) fn is_hanzi_char(c: char) -> bool {
     matches!(
         c as u32,
         0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x2FA1F
@@ -8477,7 +8477,7 @@ fn is_hanzi_char(c: char) -> bool {
 }
 
 #[inline]
-fn is_kana_char(c: char) -> bool {
+pub(crate) fn is_kana_char(c: char) -> bool {
     matches!(
         c as u32,
         0x3040..=0x30FF | 0x31F0..=0x31FF | 0xFF65..=0xFF9F
@@ -8485,7 +8485,7 @@ fn is_kana_char(c: char) -> bool {
 }
 
 #[inline]
-fn is_hangul_char(c: char) -> bool {
+pub(crate) fn is_hangul_char(c: char) -> bool {
     matches!(
         c as u32,
         0x1100..=0x11FF | 0x3130..=0x318F | 0xA960..=0xA97F | 0xAC00..=0xD7FF
@@ -8506,7 +8506,7 @@ fn is_trad_zh_lang_tag(lang: &str) -> bool {
         || norm.starts_with("yue-hant-")
 }
 
-fn is_ja_or_ko_lang_tag(lang: &str) -> bool {
+pub(crate) fn is_ja_or_ko_lang_tag(lang: &str) -> bool {
     let norm = lang.trim().to_ascii_lowercase().replace('_', "-");
     norm == "ja"
         || norm.starts_with("ja-")

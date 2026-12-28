@@ -937,32 +937,64 @@ impl AppUi {
             .unwrap_or(LIBRARY_TAB)
     }
 
-    pub(super) fn draw_compact_dock(&mut self, r: &mut D2DRenderer, win: RectF) {
+    fn compact_player_rect(win: RectF) -> RectF {
+        RectF::new(14.0, win.bottom() - DOCK_HEIGHT + 5.0, win.w - 28.0, 56.0)
+    }
+
+    pub(super) fn compact_bar_origin(&self, win: RectF) -> crate::lyrics_view::BarOrigin {
+        crate::lyrics_view::BarOrigin::compact(
+            Self::compact_player_rect(win),
+            self.smtc.artist.is_empty() && !self.player_fx.loading_shown(),
+            self.smtc.duration_sec > 0.5,
+            self.folia_bar_available(),
+        )
+    }
+
+    pub(super) fn draw_compact_dock(&mut self, r: &mut D2DRenderer, win: RectF, detach_player: bool) {
         if self.route == PageRoute::Search {
             self.draw_music_search_box(r, RectF::new(16.0, 60.0, win.w - 32.0, 36.0));
         }
-        let now = RectF::new(14.0, win.bottom() - DOCK_HEIGHT + 5.0, win.w - 28.0, 56.0);
-        let outline = self.player_fx.place_bar(now, now.h * 0.5);
-        // The growing player pushes the tabs out of the window.
-        let pushed = outline.map_or(DOCK_HEIGHT, |(glass, _)| glass.bottom() - now.bottom());
+        let now = Self::compact_player_rect(win);
+        let outline = if detach_player {
+            None
+        } else {
+            self.player_fx.place_bar(now, now.h * 0.5)
+        };
+        // The independent player moves down with the tabs leaving below it.
+        let pushed = if detach_player {
+            self.player_fx.grown * DOCK_HEIGHT
+        } else {
+            outline.map_or(DOCK_HEIGHT, |(glass, _)| glass.bottom() - now.bottom())
+        };
         let tabs = RectF::new(14.0, now.bottom() + 7.0 + pushed, now.w, 56.0);
         for (rect, radius) in outline.into_iter().chain([(tabs, tabs.h * 0.5)]) {
-            r.draw_liquid_glass(
-                rect,
-                radius,
-                20.0,
-                Theme::glass_bar_fill(),
-                Theme::glass_rim_light(),
-                self.glass_off(),
-            );
+            r.draw_player_bar_glass(rect, radius, self.glass_off(), None);
         }
+        if !detach_player {
+            self.draw_compact_player(r, win);
+        }
+        self.draw_compact_tabs(r, win, tabs);
+    }
+
+    fn draw_compact_player(&mut self, r: &mut D2DRenderer, win: RectF) {
+        let origin = self.compact_bar_origin(win);
+        let now = origin.bar;
         let content = self.player_fx.bar_content();
         let fades = content < 1.0 && r.push_opacity_layer(now, content);
         self.hit_regions.push(HitRegion {
             rect: now,
             action: UiAction::ToggleLyricsOverlay,
         });
-        self.draw_player_cover(r, RectF::new(now.x + 10.0, now.y + 8.0, 40.0, 40.0), 8.0);
+        if let Some(cover) = origin.cover {
+            self.draw_player_cover(r, cover, 8.0);
+            if origin.lyrics.is_some() && self.player_fx.cover_away.is_none() {
+                let hover = self.eval_hover_alpha(
+                    fnv1a_hover_key("mini_btn", "cover"),
+                    cover.contains(self.mouse_pos.0, self.mouse_pos.1),
+                );
+                crate::lyrics_view::draw_cover_disclosure(r, cover, false, hover);
+            }
+        }
         let idle = self.smtc.title.is_empty() && !self.playback_loading;
         let title = if self.smtc.title.is_empty() {
             "未在播放".to_string()
@@ -974,11 +1006,9 @@ impl AppUi {
         } else {
             self.smtc.artist.clone()
         };
-        let texts = RectF::new(now.x + 60.0, now.y, now.w - 198.0, now.h);
-        let title_y = if artist.is_empty() { 17.0 } else { 7.0 };
-        let title_rect = RectF::new(texts.x, texts.y + title_y, texts.w, 22.0);
-        let artist_rect = RectF::new(texts.x, texts.y + 28.0, texts.w, 20.0);
-        r.push_clip(RectF::new(texts.x - 4.0, texts.y, texts.w + 8.0, texts.h));
+        let title_rect = origin.title;
+        let artist_rect = origin.artist;
+        r.push_clip(RectF::new(title_rect.x - 4.0, now.y, title_rect.w + 8.0, now.h));
         let (dx, alpha) = self.draw_leaving_song(
             r,
             (&title, title_rect, 14.0, 600),
@@ -1009,12 +1039,7 @@ impl AppUi {
         .into_iter()
         .enumerate()
         {
-            let rect = RectF::new(
-                now.right() - 132.0 + i as f32 * 40.0,
-                now.y + 8.0,
-                40.0,
-                40.0,
-            );
+            let Some(rect) = origin.buttons[i + 1] else { continue };
             let hov = rect.contains(self.mouse_pos.0, self.mouse_pos.1);
             let hov_t = self.eval_hover_alpha(fnv1a_hover_key("compact_dock", "btn") ^ i as u64, hov);
             let fill = Theme::control_fill_hover();
@@ -1037,8 +1062,15 @@ impl AppUi {
             }
             self.hit_regions.push(HitRegion { rect, action });
         }
-        if self.smtc.duration_sec > 0.5 {
-            let line = RectF::new(now.x + 24.0, now.bottom() - 4.0, now.w - 48.0, 2.0);
+        if let Some(rect) = origin.lyrics {
+            let hovered = rect.contains(self.mouse_pos.0, self.mouse_pos.1);
+            let hover = self.eval_hover_alpha(fnv1a_hover_key("mini_btn", "lyr"), hovered);
+            let fill = Theme::control_fill_hover();
+            r.fill_rounded_rect(rect, 16.0, fill.with_alpha(fill.a * hover));
+            r.draw_icon(SfIcon::LyricsBubble, rect.inset(7.5, 7.5), Theme::ink(0.56 + 0.30 * hover));
+            self.hit_regions.push(HitRegion { rect, action: UiAction::ToggleLyricsOverlay });
+        }
+        if let Some(line) = origin.progress {
             r.fill_rounded_rect(line, 1.0, Theme::ink(0.12));
             let frac = (self.smtc.position_sec / self.smtc.duration_sec).clamp(0.0, 1.0) as f32;
             crate::lyrics_view::draw_smooth_progress_fill(r, line, frac, Theme::ink(0.72));
@@ -1046,6 +1078,9 @@ impl AppUi {
         if fades {
             r.pop_layer();
         }
+    }
+
+    fn draw_compact_tabs(&mut self, r: &mut D2DRenderer, win: RectF, tabs: RectF) {
         self.hit_regions.push(HitRegion {
             rect: tabs,
             action: UiAction::SwallowClick,

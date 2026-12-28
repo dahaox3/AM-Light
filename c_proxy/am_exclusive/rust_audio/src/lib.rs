@@ -5,6 +5,8 @@
 #[cfg(not(all(windows, target_arch = "x86_64", target_env = "msvc")))]
 compile_error!("aml_asio requires x86_64-pc-windows-msvc");
 
+mod analysis;
+mod viz_packet;
 mod driver;
 mod pcm;
 mod render;

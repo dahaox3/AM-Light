@@ -4,13 +4,15 @@
 use super::WebViewBounds;
 use crate::theme::RectF;
 use windows::core::w;
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::Graphics::Gdi::{
     CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, SetWindowRgn, RGN_DIFF, RGN_ERROR,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, GetForegroundWindow, IsChild, SetWindowPos, ShowWindow,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetForegroundWindow, IsChild, RegisterClassExW,
+    SetWindowPos, ShowWindow, WNDCLASSEXW,
     SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOWNA, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
 };
 
@@ -54,14 +56,36 @@ pub(super) struct StageWindow {
     applied: Option<(WebViewBounds, MenuShapes)>,
 }
 
+unsafe extern "system" fn stage_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    unsafe { DefWindowProcW(hwnd, msg, w, l) }
+}
+
 impl StageWindow {
     pub(super) fn create(owner: isize, bounds: WebViewBounds) -> Result<Self, String> {
         // A dedicated parent avoids depending on Edge's private HWND names or
         // disabling unrelated controls. It stays hidden until the controller is ready.
+        // A STATIC control erases newly exposed pixels with the Windows
+        // control color before Edge catches up. Use a brushless clipping
+        // parent. The player always paints an opaque stage underneath it.
+        static CLASS: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+        let name = w!("AMLightLyricsStageWindow");
+        let instance = unsafe { GetModuleHandleW(None) }.map_err(|e| e.to_string())?;
+        if *CLASS.get_or_init(|| unsafe {
+            RegisterClassExW(&WNDCLASSEXW {
+                cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(stage_proc),
+                hInstance: instance.into(),
+                lpszClassName: name,
+                ..Default::default()
+            })
+        }) == 0 {
+            let error = windows::core::Error::from_thread();
+            return Err(format!("创建 WebView2 歌词舞台窗口失败: {error}"));
+        }
         let hwnd = unsafe {
             CreateWindowExW(
                 Default::default(),
-                w!("STATIC"),
+                name,
                 w!(""),
                 WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
                 bounds.x,
@@ -70,7 +94,7 @@ impl StageWindow {
                 bounds.height.max(0),
                 Some(HWND(owner as _)),
                 None,
-                None,
+                Some(instance.into()),
                 None,
             )
         }.map_err(|e| format!("创建 WebView2 歌词舞台窗口失败: {e}"))?;
@@ -237,6 +261,27 @@ mod tests {
             unsafe {
                 let _ = DestroyWindow(self.0);
                 CoUninitialize();
+            }
+        }
+    }
+
+    #[test]
+    fn webview_overlay_stage_keeps_one_brushless_window_across_fullscreen() {
+        use windows::Win32::UI::WindowsAndMessaging::{GetClassLongPtrW, GCLP_HBRBACKGROUND};
+        let parent = HiddenPlayer::new();
+        let normal = WebViewBounds::new(0, 131, 3105, 1494);
+        let full = WebViewBounds::new(0, 0, 3840, 2160);
+        let mut stage = StageWindow::create(parent.0.0 as isize, normal).unwrap();
+        stage.show(true);
+        let original = stage.hwnd();
+        for bounds in [full, normal, full, normal] {
+            assert!(stage.set_bounds(bounds));
+            assert_eq!(original, stage.hwnd());
+            assert!(stage.visible);
+            unsafe {
+                let child = HWND(original as _);
+                assert_eq!(GetClassLongPtrW(child, GCLP_HBRBACKGROUND), 0);
+                assert_ne!(GetWindowLongPtrW(child, GWL_STYLE) & WS_VISIBLE.0 as isize, 0);
             }
         }
     }

@@ -379,10 +379,14 @@ impl AppUi {
             self.viz_state.set_inspector_agent_track(
                 (self.effective_playing_backend() == PlaybackBackend::AppleMusicNative).then_some(&self.smtc),
             );
+            // Only the graph is frozen. The quality card above always validates the current track.
+            let meter = self.frozen_inspector.as_ref()
+                .filter(|_| self.viz_state.style == VizStyle::AudioInspector)
+                .map_or(&self.latest_viz_snap, |(_, snap)| snap.as_ref());
             self.viz_state.draw(
                 r,
                 viz_area,
-                &self.latest_viz_snap,
+                meter,
                 &viz_track,
                 self.smtc.stream_specs.as_ref(),
                 self.smtc.audio_quality.as_deref(),

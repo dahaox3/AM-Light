@@ -835,7 +835,7 @@ mod win_app {
         IsWindowVisible, IsZoomed, KillTimer, LoadCursorW, LoadIconW,
         MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW,
         RegisterWindowMessageW, SetCursor, SetForegroundWindow, SetMenuDefaultItem, SetTimer,
-        SetWindowLongPtrW, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage,
+        SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage,
         WindowFromPoint, GWL_EXSTYLE,
         GWL_STYLE, HCURSOR, HICON,
         HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTMAXBUTTON, HTRIGHT,
@@ -906,7 +906,7 @@ mod win_app {
         /// Saved normal desktop window rect `(left, top, width, height, was_maximized)` before entering Minimal Mode.
         saved_normal_window: Option<(i32, i32, i32, i32, bool)>,
         /// Saved pre-fullscreen window style & desktop placement before entering borderless fullscreen.
-        saved_fullscreen_window: Option<crate::SavedFullscreenWindow>,
+        saved_fullscreen_window: Option<(crate::SavedFullscreenWindow, Option<WINDOWPLACEMENT>)>,
         /// Last settled visible window rect in DIPs (anchors DirectComposition Maximize/Unmaximize transforms).
         last_window_rect_dip: Option<crate::window_transition::WindowRectDip>,
         /// Internal re-entry bypass flag so deferred `ShowWindow(SW_MINIMIZE)` never loops.
@@ -3526,7 +3526,7 @@ mod win_app {
             WM_APP_SYNC_FULLSCREEN_WINDOW => {
                 enum FsSyncAction {
                     Enter { already_saved: bool },
-                    Exit(Option<crate::SavedFullscreenWindow>),
+                    Exit(Option<(crate::SavedFullscreenWindow, Option<WINDOWPLACEMENT>)>),
                 }
 
                 let mut action: Option<FsSyncAction> = None;
@@ -3534,7 +3534,15 @@ mod win_app {
                     if let Ok(mut borrow) = cell.try_borrow_mut() {
                         if let Some(ctx) = borrow.as_mut() {
                             let _ = cancel_pending_minimize_in_ctx(ctx);
+                            // Discard any transform inherited from a still running
+                            // maximize/restore before changing swap-chain size.
+                            let _ = ctx.ui.cancel_window_transition();
+                            if ctx.ui.window_transition.take_needs_dcomp_reset() {
+                                ctx.renderer.clear_window_transition_dcomp();
+                            }
                             ctx.suppress_maximize_transition = true;
+                            // The next synchronous WM_SIZE already carries the final bounds.
+                            ctx.ui.fullscreen_geometry_pending = None;
                             if ctx.ui.is_window_fullscreen {
                                 action = Some(FsSyncAction::Enter {
                                     already_saved: ctx.saved_fullscreen_window.is_some(),
@@ -3568,11 +3576,10 @@ mod win_app {
                                     ..Default::default()
                                 };
                                 let has_wp = GetWindowPlacement(hwnd, &mut wp).is_ok();
-                                if was_maximized {
-                                    // Restore BEFORE stripping WS_THICKFRAME so normal placement stays valid
-                                    // and `saved_style` carries the clean non-maximized window style bits.
-                                    let _ = ShowWindow(hwnd, SW_RESTORE);
-                                }
+                                // A visible SW_RESTORE would submit an extra small frame, resize
+                                // the live lyrics surface twice, and reveal the desktop. Keep the
+                                // exact workspace placement separately from the screen-space rect.
+                                let placement = (was_maximized && has_wp).then_some(wp);
                                 let raw_style = GetWindowLongPtrW(hwnd, GWL_STYLE);
                                 let saved_style = raw_style & !(WS_MAXIMIZE.0 as isize);
                                 let saved_ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
@@ -3599,7 +3606,7 @@ mod win_app {
                                 WIN_CTX.with(|cell| {
                                     if let Ok(mut borrow) = cell.try_borrow_mut() {
                                         if let Some(ctx) = borrow.as_mut() {
-                                            ctx.saved_fullscreen_window = Some(saved);
+                                            ctx.saved_fullscreen_window = Some((saved, placement));
                                         }
                                     }
                                 });
@@ -3622,7 +3629,7 @@ mod win_app {
                             }
                         }
                         FsSyncAction::Exit(saved_opt) => {
-                            if saved_opt.is_some() {
+                            if let Some((saved, placement)) = saved_opt {
                                 let mon_work = has_mon.then_some((
                                     mi.rcWork.left,
                                     mi.rcWork.top,
@@ -3630,7 +3637,7 @@ mod win_app {
                                     mi.rcWork.bottom,
                                 ));
                                 let plan = crate::compute_fullscreen_restore_plan(
-                                    saved_opt,
+                                    Some(saved),
                                     mon_work,
                                     scale,
                                 );
@@ -3640,17 +3647,26 @@ mod win_app {
                                 if let Some(ex) = plan.ex_style {
                                     let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
                                 }
-                                let _ = SetWindowPos(
-                                    hwnd,
-                                    None,
-                                    plan.left,
-                                    plan.top,
-                                    plan.width,
-                                    plan.height,
-                                    SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
-                                );
                                 if plan.show_maximized {
-                                    let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+                                    // Restore in one operation. rcNormalPosition belongs to
+                                    // WINDOWPLACEMENT and must not be passed to SetWindowPos.
+                                    let restored = placement.is_some_and(|mut wp| {
+                                        wp.showCmd = SW_MAXIMIZE.0 as u32;
+                                        SetWindowPlacement(hwnd, &wp).is_ok()
+                                    });
+                                    if !restored {
+                                        let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+                                    }
+                                } else {
+                                    let _ = SetWindowPos(
+                                        hwnd,
+                                        None,
+                                        plan.left,
+                                        plan.top,
+                                        plan.width,
+                                        plan.height,
+                                        SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
+                                    );
                                 }
                             }
                         }

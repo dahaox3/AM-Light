@@ -1036,6 +1036,8 @@ pub struct AppSettings {
     /// Persisted by AM-Light because the local WebView2 profile is ephemeral.
     #[serde(default)]
     pub folia_handwriting: bool,
+    #[serde(default, skip_serializing_if = "crate::plugins::lyrics_webview::FoliaDisplay::is_empty")]
+    pub folia_display: crate::plugins::lyrics_webview::FoliaDisplay,
     #[serde(default)]
     pub language: AppLanguage,
     /// Application appearance mode (`Dark` / `Light` / `System`). Defaults to `Dark` for legacy compatibility.
@@ -1476,6 +1478,7 @@ impl Default for AppSettings {
             lyrics_font_style: d2d_renderer::LyricsFontStyle::default(),
             lyrics_view_engine: crate::plugins::lyrics_canvas::LyricsViewEngine::Builtin,
             folia_handwriting: false,
+            folia_display: Default::default(),
             language: AppLanguage::Auto,
             theme_mode: AppThemeMode::Dark,
             custom_accent_rgb: None,

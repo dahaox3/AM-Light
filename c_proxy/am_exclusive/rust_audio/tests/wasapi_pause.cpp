@@ -16,7 +16,8 @@ struct Endpoint final : IMMDeviceEnumerator, IMMDevice, IAudioClient, IAudioRend
     HANDLE event{};
     alignas(4) BYTE storage[kTestFrames * 2 * 4]{};
     unsigned inits{}, leases{};
-    HRESULT initResult{}, clockResult{}, stopResult{};
+    HRESULT initResult{}, clockResult{}, stopResult{}, releaseResult{};
+    bool checkBuffer{};
     bool align{};
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void**) override { return E_NOINTERFACE; }
@@ -93,8 +94,14 @@ struct Endpoint final : IMMDeviceEnumerator, IMMDevice, IAudioClient, IAudioRend
     }
     HRESULT STDMETHODCALLTYPE ReleaseBuffer(UINT32 n, DWORD) override {
         assert(n == kTestFrames);
+        if (checkBuffer) {
+            for (auto i = 0u; i < n * 2; ++i)
+                assert(reinterpret_cast<const std::int32_t*>(storage)[i] == 0x12345600);
+            // A driver may immediately reuse the memory, even on success.
+            std::memset(storage, 0xcc, sizeof(storage));
+        }
         ++writes;
-        return S_OK;
+        return releaseResult;
     }
     HRESULT STDMETHODCALLTYPE GetFrequency(UINT64* f) override { *f = 48000; return S_OK; }
     HRESULT STDMETHODCALLTYPE GetPosition(UINT64* p, UINT64*) override {
@@ -160,6 +167,40 @@ void AssertReleased(WasapiExclusiveSink& sink) {
     assert(!endpoint.refs && !endpoint.leases);
     assert(sink.State() == WasapiSinkState::Closed);
 }
+
+void CheckVisualizer(WasapiSinkConfig config) {
+    constexpr auto prefix = 2048u - kTestFrames;
+    std::array<std::int32_t, prefix * 2> prior{};
+    std::uint8_t features[1600]{};
+    const auto inspect = [](const std::int32_t* lr, std::uint32_t frames, std::uint32_t rate,
+                            std::uint8_t*, std::uint32_t) {
+        assert(frames == 2048 && rate == 48000);
+        for (auto i = 0u; i < frames * 2; ++i)
+            assert(lr[i] == (i < prefix * 2 ? 0 : 0x12345600));
+        return 1;
+    };
+    endpoint.checkBuffer = true;
+    for (auto result : {S_OK, E_FAIL}) {
+        WasapiExclusiveSink sink;
+        Source source;
+        endpoint.releaseResult = result;
+        endpoint.position = 0;
+        assert(sink.Open(config) == S_OK);
+        outputVisualizer.Subscribe(true);
+        auto ticket = outputVisualizer.Ticket();
+        outputVisualizer.Finish(outputVisualizer.Stage(ticket, prior.data(), prefix), true);
+        assert(sink.Start(source) == result);
+        assert(source.reads == 1);
+        assert(outputVisualizer.AnalyzeLatest(outputVisualizer.Ticket(), 48000, inspect,
+               features, sizeof(features)) == SUCCEEDED(result));
+        outputVisualizer.Subscribe(false);
+        sink.Close();
+        AssertReleased(sink);
+    }
+    endpoint.checkBuffer = false;
+    endpoint.releaseResult = S_OK;
+}
+
 void Run() {
     WasapiSinkConfig config{};
     config.format = {48000, 2, 24, 32};
@@ -238,6 +279,7 @@ void Run() {
     AssertReleased(sink);
 
     config.sourceReadyEvent = nullptr;
+    CheckVisualizer(config);
     source.reads = 0;
     endpoint.stopResult = E_FAIL;
     assert(sink.Open(config) == S_OK && sink.Start(source) == S_OK);

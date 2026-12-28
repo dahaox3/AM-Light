@@ -20,6 +20,9 @@ use crate::smtc::SmtcState;
 use crate::theme::{Color, RectF, Theme};
 use windows_numerics::Matrix3x2;
 
+mod bar_motion;
+pub(crate) use bar_motion::{BarMotion, BarOrigin};
+
 /// Minimum word duration (seconds) required to enable weak staggered per-character vertical
 /// floating on non-emphasized English / Latin words. Shorter normal English words stay steady.
 pub const LATIN_LONG_WORD_FLOAT_MIN_DUR_SEC: f64 = 0.80;
@@ -510,6 +513,23 @@ pub fn custom_bottom_bar_rect(win_rect: RectF) -> RectF {
 }
 
 pub(crate) const LYRICS_CONTROL_LABEL: Color = Color::rgb(246, 246, 247);
+
+/// A shared artwork affordance. Its direction describes what a click does,
+/// including while a partially closed sheet is on its way back to the player.
+pub(crate) fn draw_cover_disclosure(r: &D2DRenderer, rect: RectF, collapse: bool, alpha: f32) {
+    let a = alpha.clamp(0.0, 1.0);
+    if a <= 0.005 {
+        return;
+    }
+    r.fill_rounded_rect(rect, 8.0, Color::rgba(0, 0, 0, 0.46 * a));
+    r.draw_icon_transformed(
+        if collapse { SfIcon::FullscreenExit } else { SfIcon::FullscreenEnter },
+        rect.inset(12.0, 12.0),
+        Color::rgba(255, 255, 255, 0.96 * a),
+        0.0,
+        0.8 + 0.2 * a,
+    );
+}
 
 /// WebView pixels are on a different surface. Back the native lens with a local tint so
 /// even white web content stays behind dark, legible controls during the menu animation.
@@ -4217,8 +4237,9 @@ impl LyricsViewState {
         reduce_motion: bool,
         glass_off: bool,
         sheet_alpha: f32,
+        detached_bar: bool,
+        folia: bool,
     ) {
-        let sa = sheet_alpha.clamp(0.0, 1.0);
         let top_y = win_rect.y + self.top_bar_inset;
         let btn_h = Theme::TOP_BAR_H;
         let btn_r = Theme::TOP_BAR_RADIUS;
@@ -4241,7 +4262,7 @@ impl LyricsViewState {
         };
         let bar = custom_bottom_bar_rect(win_rect);
 
-        let use_glass_batch = !glass_off && !r.is_in_lyrics_transition_sheet();
+        let use_glass_batch = !glass_off && !r.is_in_lyrics_transition_sheet() && !detached_bar;
         if use_glass_batch {
             // Only the hovered top control needs a lens. Idle frames still capture just the bar.
             let top_lens = if a_tl > 0.02 && close_btn.contains(hovered_pt.0, hovered_pt.1) {
@@ -4395,15 +4416,55 @@ impl LyricsViewState {
         }
         r.set_glass_shadow_scale(prev_glass_sh_scale);
 
-        // Tint only the bar with the current cover. The surrounding frame meets the web stage
-        // at a constant color, even while the next cover is still loading.
+        if !detached_bar {
+            self.draw_custom_stage_bar(
+                r, bar, smtc, artwork_key, playback_loading, spinner_phase, shuffle_on, repeat_on,
+                hovered_pt, mouse_down, reduce_motion, glass_off, sheet_alpha, folia, None,
+            );
+        }
+        if use_glass_batch {
+            r.end_glass_backdrop_snapshot();
+        }
+        self.hit_zones.extend(top_hits);
+    }
+
+    /// The same bar renderer and hit zones serve the settled stage and the moving foreground.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw_custom_stage_bar(
+        &mut self,
+        r: &mut D2DRenderer,
+        target: RectF,
+        smtc: &SmtcState,
+        artwork_key: Option<&str>,
+        playback_loading: bool,
+        spinner_phase: f32,
+        shuffle_on: bool,
+        repeat_on: bool,
+        hovered_pt: (f32, f32),
+        mouse_down: bool,
+        reduce_motion: bool,
+        glass_off: bool,
+        sheet_alpha: f32,
+        folia: bool,
+        motion: Option<&BarMotion>,
+    ) {
+        let sa = sheet_alpha.clamp(0.0, 1.0);
+        let bar = motion.map_or(target, |m| m.shell);
+        let t = motion.map_or(1.0, |m| m.t);
+        let incoming = motion.map_or(1.0, |m| m.incoming);
         let bar_hov = bar.contains(hovered_pt.0, hovered_pt.1);
-        let base = if bar_hov { Color::rgb(45, 45, 49) } else { Color::rgb(39, 39, 43) };
-        let fill = artwork_key
-            .and_then(|key| r.get_artwork_palette(key))
-            .map_or(base, |colors| base.lerp(colors[0].lerp(colors[1], 0.35), 0.055));
         let bar_r = bar.h * 0.5;
-        draw_lyrics_panel(r, bar, bar_r, fill.with_alpha(0.56), sa, 0.44, 0.0, glass_off);
+        if let Some(m) = motion {
+            m.paint_glass(r, glass_off);
+        } else if folia {
+            r.draw_player_bar_glass(bar, bar_r, glass_off, None);
+        } else {
+            let base = if bar_hov { Color::rgb(45, 45, 49) } else { Color::rgb(39, 39, 43) };
+            let fill = artwork_key
+                .and_then(|key| r.get_artwork_palette(key))
+                .map_or(base, |colors| base.lerp(colors[0].lerp(colors[1], 0.35), 0.055));
+            draw_lyrics_panel(r, bar, bar_r, fill.with_alpha(0.56), sa, 0.44, 0.0, glass_off);
+        }
         r.draw_surface_hover_border_highlight(bar, bar_r, bar_hov, false, hovered_pt);
 
         // Swallow clicks on empty bar area so they never pass through to underlying canvas rows.
@@ -4413,12 +4474,16 @@ impl LyricsViewState {
             line_idx: None,
         });
 
-        let cy = bar.center_y();
+        let cy = target.center_y();
+        let layout = folia.then(|| bar_motion::FoliaBarLayout::new(target, smtc.duration_sec));
+        let ink_t = motion.map_or(1.0, |m| m.ink_t);
+        let label = if folia { Theme::text_primary() } else { LYRICS_CONTROL_LABEL };
+        let primary = motion.map_or(label, |m| m.ink.lerp(label, ink_t));
         let is_playing = smtc.status == "Playing";
         let rep_active = self.repeat_mode.is_active() || repeat_on;
 
         // Left transport cluster: Shuffle / Prev / Play-Pause / Next / Repeat
-        let mut cx = bar.x + 26.0;
+        let mut cx = target.x + 26.0;
         let transport: [(f32, f32, SfIcon, bool, bool, LyricsHitAction); 5] = [
             (
                 28.0,
@@ -4451,9 +4516,18 @@ impl LyricsViewState {
                 LyricsHitAction::ToggleRepeat,
             ),
         ];
-        for (btn_sz, step_x, icon, is_active, is_play, act) in transport {
+        for (i, (btn_sz, step_x, icon, is_active, is_play, act)) in transport.into_iter().enumerate() {
             let br = RectF::new(cx - btn_sz * 0.5, cy - btn_sz * 0.5, btn_sz, btn_sz);
-            let hov = br.contains(hovered_pt.0, hovered_pt.1);
+            cx += step_x;
+            let br = if let Some(layout) = &layout {
+                let Some(rect) = layout.transport[i] else { continue };
+                rect
+            } else { br };
+            let (br, opacity) = motion.map_or((br, 1.0), |m| m.button(i, br));
+            if opacity <= 0.004 {
+                continue;
+            }
+            let hov = opacity >= 0.5 && br.contains(hovered_pt.0, hovered_pt.1);
             if hov {
                 r.draw_liquid_glass_button_alpha(
                     br,
@@ -4467,37 +4541,77 @@ impl LyricsViewState {
                 );
             }
             if is_play && playback_loading {
-                r.draw_loading_spinner(cx, cy, 11.0, spinner_phase, LYRICS_CONTROL_LABEL);
+                r.draw_loading_spinner(br.center_x(), br.center_y(), 11.0, spinner_phase,
+                    primary.with_alpha(opacity));
             } else {
-                let ic_col = if is_play || is_active || hov {
+                let ic_col = if folia {
+                    if is_active { Theme::accent() }
+                    else if btn_sz < 32.0 { primary.with_alpha(if hov { 0.86 } else { 0.56 }) }
+                    else { primary }
+                } else if is_play || is_active || hov {
                     LYRICS_CONTROL_LABEL
                 } else if btn_sz >= 32.0 {
                     LYRICS_CONTROL_LABEL.with_alpha(0.91)
                 } else {
                     LYRICS_CONTROL_LABEL.with_alpha(0.78)
                 };
-                let inset = if is_play { 7.0 } else if btn_sz >= 32.0 { 6.0 } else { 5.5 };
-                r.draw_icon(icon, br.inset(inset, inset), ic_col);
+                let inset = if btn_sz < 32.0 { 5.5 } else if is_play || folia { 7.0 } else { 6.0 };
+                let inset = if motion.is_some_and(|m| m.from.compact && m.from.buttons[i].is_some()) {
+                    10.0 + (inset - 10.0) * t
+                } else { inset };
+                r.draw_icon(icon, br.inset(inset, inset), ic_col.with_alpha(ic_col.a * opacity));
                 if is_active {
-                    r.fill_circle(br.center_x(), br.bottom() + 2.0, 1.8, Color::rgba(255, 255, 255, 0.94));
+                    let dot = if folia { Theme::accent() } else { Color::rgba(255, 255, 255, 0.94) };
+                    r.fill_circle(br.center_x(), br.bottom() + 2.0, 1.8, dot.with_alpha(dot.a * opacity));
                 }
             }
-            self.hit_zones.push(LyricsHitZone {
-                rect: br,
-                action: act,
-                line_idx: None,
-            });
-            cx += step_x;
+            if opacity >= 0.5 {
+                self.hit_zones.push(LyricsHitZone { rect: br, action: act, line_idx: None });
+            }
         }
 
-        // Right utility cluster: Translate / Comments / More (`•••`)
-        let util_sz = 30.0f32;
+        // Keep the Folia Lyrics key visible when the other home controls fade.
+        // Its action and its hit rectangle are independent of the translation menu.
+        let util_sz = if folia { 32.0 } else { 30.0 };
         let util_gap = 6.0f32;
-        let dots_r = RectF::new(bar.right() - 16.0 - util_sz, cy - util_sz * 0.5, util_sz, util_sz);
-        let cmt_r = RectF::new(dots_r.x - util_gap - util_sz, cy - util_sz * 0.5, util_sz, util_sz);
-        let tr_r = RectF::new(cmt_r.x - util_gap - util_sz, cy - util_sz * 0.5, util_sz, util_sz);
-        self.last_draw_dots_btn_rect = dots_r;
-        self.last_draw_translate_btn_rect = tr_r;
+        let utility_y = bar.bottom() - (target.h + util_sz) * 0.5;
+        let [tr_r, cmt_r, dots_r] = if let Some(layout) = &layout {
+            let [tr, lyrics, cmt, dots] = layout.utilities;
+            let (rect, alpha) = motion.map_or((lyrics, 1.0), |m| m.lyrics_button(lyrics));
+            let hov = alpha >= 0.5 && rect.contains(hovered_pt.0, hovered_pt.1);
+            if hov {
+                r.draw_liquid_glass_button_alpha(
+                    rect, 16.0, GlassBtnVariant::Subtle, true, mouse_down, hovered_pt, glass_off, alpha,
+                );
+            }
+            let active = if motion.is_some_and(|m| m.light) { ink_t } else { t };
+            let accent = Theme::accent();
+            let ink = primary.with_alpha(if hov { 0.86 } else { 0.56 }).lerp(accent, active);
+            r.draw_icon(SfIcon::LyricsBubble, rect.inset(7.5, 7.5), ink.with_alpha(ink.a * alpha));
+            if active * alpha > 0.01 {
+                r.fill_circle(rect.center_x(), rect.bottom() + 2.0, 1.8 * active,
+                    accent.with_alpha(active * alpha));
+            }
+            if alpha >= 0.5 {
+                self.hit_zones.push(LyricsHitZone {
+                    rect, action: LyricsHitAction::CloseLyrics, line_idx: None,
+                });
+            }
+            [tr, cmt, dots].map(|mut rect| {
+                rect.x += bar.right() - target.right();
+                rect.y = utility_y;
+                rect
+            })
+        } else {
+            let dots = RectF::new(bar.right() - 16.0 - util_sz, utility_y, util_sz, util_sz);
+            let cmt = RectF::new(dots.x - util_gap - util_sz, utility_y, util_sz, util_sz);
+            let tr = RectF::new(cmt.x - util_gap - util_sz, utility_y, util_sz, util_sz);
+            [tr, cmt, dots]
+        };
+        if incoming >= 0.5 {
+            self.last_draw_dots_btn_rect = dots_r;
+            self.last_draw_translate_btn_rect = tr_r;
+        }
 
         for (ur, icon, active, act) in [
             (
@@ -4509,7 +4623,10 @@ impl LyricsViewState {
             (cmt_r, SfIcon::Comment, false, LyricsHitAction::OpenComments),
             (dots_r, SfIcon::MoreDots, false, LyricsHitAction::OpenMoreMenu(dots_r)),
         ] {
-            let hov = ur.contains(hovered_pt.0, hovered_pt.1);
+            if incoming <= 0.004 {
+                continue;
+            }
+            let hov = incoming >= 0.5 && ur.contains(hovered_pt.0, hovered_pt.1);
             if active || hov {
                 r.draw_liquid_glass_button_alpha(
                     ur,
@@ -4519,23 +4636,25 @@ impl LyricsViewState {
                     mouse_down,
                     hovered_pt,
                     glass_off,
-                    if active { 0.85 } else { 0.68 },
+                    incoming * if active { 0.85 } else { 0.68 },
                 );
                 if active {
-                    r.fill_circle(ur.center_x(), ur.center_y(), util_sz * 0.5, Color::rgba(255, 255, 255, 0.11));
+                    r.fill_circle(ur.center_x(), ur.center_y(), util_sz * 0.5, Color::rgba(255, 255, 255, 0.11 * incoming));
                 }
             }
-            let ic_col = if active || hov {
+            let ic_col = if folia {
+                if active { Theme::accent() }
+                else { primary.with_alpha(if hov { 0.86 } else { 0.56 }) }
+            } else if active || hov {
                 LYRICS_CONTROL_LABEL
             } else {
                 LYRICS_CONTROL_LABEL.with_alpha(0.80)
             };
-            r.draw_icon(icon, ur.inset(6.5, 6.5), ic_col);
-            self.hit_zones.push(LyricsHitZone {
-                rect: ur,
-                action: act,
-                line_idx: None,
-            });
+            let inset = if folia { 7.5 } else { 6.5 };
+            r.draw_icon(icon, ur.inset(inset, inset), ic_col.with_alpha(ic_col.a * incoming));
+            if incoming >= 0.5 {
+                self.hit_zones.push(LyricsHitZone { rect: ur, action: act, line_idx: None });
+            }
         }
 
         // Center cover thumbnail, track title/artist, and scrubbable hairline progress bar
@@ -4543,15 +4662,24 @@ impl LyricsViewState {
         let slot = RectF::new(cx, cy - 20.0, 40.0, 40.0);
         let dpi = r.dpi_scale.max(1.0);
         let snap = |value: f32| (value * dpi).round() / dpi;
-        let art_r = RectF::new(snap(slot.x), snap(cy - 21.0), snap(42.0), snap(42.0));
+        let art_r = layout.as_ref().map_or(RectF::new(slot.x, cy - 21.0, 42.0, 42.0), |l| l.cover);
+        let art_r = motion.map_or(art_r, |m| m.artwork(art_r));
+        let art_r = RectF::new(snap(art_r.x), snap(art_r.y), snap(art_r.w), snap(art_r.h));
+        let art_alpha = motion.map_or(sa, |m| m.artwork_alpha());
+        let radius = if folia { 8.0 } else { 7.0 };
         let meta_x = slot.right() + 12.0;
-        let meta_w = (tr_r.x - 18.0 - meta_x).max(60.0);
+        let meta_w = (tr_r.x + (target.right() - bar.right()) - 18.0 - meta_x).max(60.0);
         // The hero lookup already falls back to the same artwork's thumbnail.
         let drew_cov = artwork_key
-            .is_some_and(|key| r.draw_rounded_artwork(key, true, art_r, 7.0, sa));
+            .is_some_and(|key| r.draw_rounded_artwork(key, true, art_r, radius, art_alpha));
         if !drew_cov {
-            r.fill_rounded_rect(art_r, 7.0, Color::rgba(255, 255, 255, 0.09));
-            r.draw_icon(SfIcon::MusicNote, art_r.inset(10.0, 10.0), Color::rgba(255, 255, 255, 0.50));
+            r.fill_rounded_rect(art_r, radius, Color::rgba(255, 255, 255, 0.09 * art_alpha));
+            r.draw_icon(SfIcon::MusicNote, art_r.inset(10.0, 10.0), Color::rgba(255, 255, 255, 0.50 * art_alpha));
+        }
+        let cover_enabled = folia && art_alpha >= 0.5;
+        let cover_hover = cover_enabled && art_r.contains(hovered_pt.0, hovered_pt.1);
+        if cover_hover {
+            draw_cover_disclosure(r, art_r, !motion.is_some_and(|m| m.closing), art_alpha);
         }
 
         let title_owned;
@@ -4570,63 +4698,108 @@ impl LyricsViewState {
         let pos = smtc.position_sec.clamp(0.0, dur.max(0.01));
         let (elapsed_s, rem_s, _) = compute_conserved_progress_secs(pos, dur);
         let time_str = format!("{} / -{}", format_mmss_secs(elapsed_s), format_mmss_secs(rem_s));
-        let show_time = dur > 0.5 && meta_w >= 140.0;
-        let time_w = if show_time { 92.0f32.min(meta_w * 0.55) } else { 0.0 };
+        let time_w = if dur > 0.5 && meta_w >= 140.0 { 92.0f32.min(meta_w * 0.55) } else { 0.0 };
+        let time = if let Some(l) = &layout {
+            l.time
+        } else {
+            (time_w > 0.0).then(|| RectF::new(meta_x + meta_w - time_w, target.y + 27.5, time_w, 17.0))
+        };
 
-        r.draw_text(
-            title_str,
-            RectF::new(snap(meta_x), snap(bar.y + 9.0), (meta_w - 4.0).max(40.0), 19.0),
-            13.6,
-            600,
-            LYRICS_CONTROL_LABEL,
-            TextAlign::Left,
-            true,
+        let place_text = |rect: RectF, artist: bool| {
+            let rect = motion.map_or(rect, |m| m.text(rect, artist));
+            RectF::new(snap(rect.x), snap(rect.y), rect.w, rect.h)
+        };
+        let title_rect = place_text(
+            layout.as_ref().map_or(RectF::new(meta_x, target.y + 9.0, (meta_w - 4.0).max(40.0), 19.0), |l| l.title),
             false,
         );
-        r.draw_text(
-            artist_str,
-            RectF::new(snap(meta_x), snap(bar.y + 27.5), (meta_w - time_w - 6.0).max(32.0), 17.0),
-            12.0,
-            400,
-            Color::rgb(200, 200, 207),
-            TextAlign::Left,
+        let mut artist_rect = place_text(
+            layout.as_ref().map_or(
+                RectF::new(meta_x, target.y + 27.5, (meta_w - time_w - 6.0).max(32.0), 17.0),
+                |l| l.artist,
+            ),
             true,
-            false,
         );
-        if show_time {
+        let compact = motion.is_some_and(|m| m.from.compact);
+        let artist_color = if folia { Theme::text_secondary() } else { Color::rgb(200, 200, 207) };
+        let artist_color = motion.map_or(artist_color, |m| m.secondary.lerp(artist_color, ink_t));
+        if folia && !compact {
+            // The same DirectWrite layout and soft clipping as the home player.
+            // Once settled no additional timer is needed to animate the title.
+            let phase = motion.map_or(0.0, |m| m.marquee_elapsed);
+            let _ = r.draw_marquee_text(
+                title_str, title_rect, 13.8, 600, primary, true, phase, phase == 0.0,
+            );
+        } else {
+            let size = if compact { 14.0 - 0.2 * t } else { 13.6 };
+            r.draw_text(title_str, title_rect, size, 600, primary, TextAlign::Left, true, false);
+        }
+        if let Some(time) = time.filter(|_| incoming > 0.004) {
+            let x = snap(time.x + bar.right() - target.right());
+            if motion.is_some() {
+                artist_rect.w = artist_rect.w.min((x - artist_rect.x - 5.0).max(1.0));
+            }
+            let ink = if folia { artist_color } else { Color::rgb(185, 185, 193) };
             r.draw_mono_text_volatile(
-                &time_str,
-                RectF::new(snap(meta_x + meta_w - time_w), snap(bar.y + 27.5), time_w, 17.0),
-                11.0,
-                500,
-                Color::rgb(185, 185, 193),
-                TextAlign::Right,
-                true,
+                &time_str, RectF::new(x, artist_rect.y, time.w, time.h),
+                11.0, 500, ink.with_alpha(ink.a * incoming), TextAlign::Right, true,
             );
         }
-
-        let pb = RectF::new(meta_x, bar.bottom() - 8.5, meta_w, 3.0);
-        self.progress_bar_rect = pb;
-        r.fill_rounded_rect(pb, 1.5, PROGRESS_TRACK_BG_COLOR);
+        r.draw_text(
+            artist_str,
+            artist_rect,
+            if compact { 12.5 - t * 0.5 } else { 12.0 },
+            400,
+            if compact && smtc.artist.is_empty() { artist_color.with_alpha(incoming) } else { artist_color },
+            TextAlign::Left,
+            true,
+            false,
+        );
+        let pb = layout.as_ref().map_or(RectF::new(meta_x, target.bottom() - 8.5, meta_w, 3.0), |l| l.line);
+        let pb = motion.map_or(pb, |m| m.line(pb));
+        let line_alpha = if motion.is_some_and(|m| m.from.progress.is_none()) { incoming } else { 1.0 };
+        let track = motion.map_or(PROGRESS_TRACK_BG_COLOR, |m| m.track.lerp(PROGRESS_TRACK_BG_COLOR, ink_t));
+        let elapsed = Color::rgba(255, 255, 255, if folia { 0.86 } else { 0.90 });
+        let elapsed = motion.map_or(elapsed, |m| m.elapsed.lerp(elapsed, ink_t));
+        if line_alpha >= 0.5 {
+            self.progress_bar_rect = pb;
+        }
+        let hit = RectF::new(pb.x, bar.bottom() - 15.0, pb.w, 15.0);
+        let hover = if folia && dur > 0.5 && !playback_loading {
+            let over = if !cover_hover && hit.contains(hovered_pt.0, hovered_pt.1) { t } else { 0.0 };
+            motion.map_or(over, |m| m.progress_hover.max(over))
+        } else { 0.0 };
+        let height = pb.h + 2.5 * hover;
+        let line = RectF::new(pb.x, pb.center_y() - 1.5 * hover - height * 0.5, pb.w, height);
+        r.fill_rounded_rect(line, height * 0.5, track.with_alpha(track.a * line_alpha));
         if playback_loading {
             let (seg_r, seg_a) = eval_loading_progress_segment(pb, spinner_phase, reduce_motion);
             if seg_r.w > 0.0 && seg_a > 0.001 {
-                r.fill_rounded_rect(seg_r, 1.5, Color::rgba(255, 255, 255, seg_a));
+                r.fill_rounded_rect(seg_r, 1.5, Color::rgba(255, 255, 255, seg_a * line_alpha));
             }
         } else if dur > 0.5 {
             let frac = (pos / dur).clamp(0.0, 1.0) as f32;
-            draw_smooth_progress_fill(r, pb, frac, Color::rgba(255, 255, 255, 0.90));
+            draw_smooth_progress_fill(r, line, frac, elapsed.with_alpha(elapsed.a * line_alpha));
+            if hover > 0.01 {
+                r.fill_circle(line.x + line.w * frac, line.center_y(), 5.0 * hover, elapsed.with_alpha(line_alpha));
+            }
+            if line_alpha >= 0.5 {
+                self.hit_zones.push(LyricsHitZone {
+                    rect: hit,
+                    action: LyricsHitAction::ScrubProgressBar(pb),
+                    line_idx: None,
+                });
+            }
+        }
+        if cover_enabled {
+            // The wide seek target extends above the hairline. Register the
+            // snapped artwork last so even its bottom edge gets just one action.
             self.hit_zones.push(LyricsHitZone {
-                rect: RectF::new(pb.x, bar.bottom() - 15.0, pb.w, 15.0),
-                action: LyricsHitAction::ScrubProgressBar(pb),
+                rect: art_r,
+                action: LyricsHitAction::CloseLyrics,
                 line_idx: None,
             });
         }
-
-        if use_glass_batch {
-            r.end_glass_backdrop_snapshot();
-        }
-        self.hit_zones.extend(top_hits);
     }
 
     pub fn invalidate_layout_cache(&mut self) {

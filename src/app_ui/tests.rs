@@ -7328,6 +7328,123 @@ fn light_theme_action_switches_global_state_and_restores_dark() {
     Theme::set_light_mode(prev_light);
 }
 
+#[test]
+fn fullscreen_pending_geometry_freezes_the_last_frame_but_has_a_deadline() {
+    let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("fullscreen_pending");
+    let (hwnd, com, mut r) = create_offscreen_test_renderer(windows::core::w!("FullscreenWait"));
+    // Exercise the desktop lyrics pass, not the 320x240 minimal layout.
+    r.resize(1024, 720, 1.0);
+    let previous = Theme::is_light();
+    let mut ui = AppUi::new(0);
+    ui.settings.reduce_motion = true;
+    ui.plugins_ui.scanning = true;
+    ui.smtc.active = true;
+    ui.smtc.title = "Toggle".into();
+    ui.smtc.status = "Paused".into();
+    ui.smtc.position_sec = 12.;
+    ui.smtc.duration_sec = 160.;
+    ui.current_lyrics = lyrics::parse_lrc_lyrics("[00:10.00]First light", None, "FullscreenTest");
+    for _ in 0..3 { ui.step_and_render_ex(&mut r, 0.016, true); }
+    ui.show_lyrics_overlay = true;
+    ui.lyrics_open_spring.snap(0.0);
+    assert!(ui.set_fullscreen_mode(true));
+    // Fill both swapchain buffers before comparing the presented pixels.
+    for _ in 0..3 {
+        r.begin_draw(Color::rgb(144, 45, 91));
+        r.fill_rect(RectF::new(0., 0., 1024., 720.), Color::rgb(144, 45, 91));
+        r.end_draw_and_present(false);
+    }
+    let initial_presents = r.frame_stats().present_full_frames;
+    let before = r.readback_backbuffer_bgra().unwrap().2;
+    ui.fullscreen_geometry_pending = Some(Instant::now());
+    ui.step_and_render_ex(&mut r, 0.016, true);
+    assert_eq!(ui.lyrics_open_spring.value, 0.0);
+    assert!(ui.fullscreen_geometry_pending.is_some());
+    assert_eq!(r.frame_stats().present_full_frames, initial_presents);
+    assert!(r.readback_backbuffer_bgra().unwrap().2 == before);
+    ui.fullscreen_geometry_pending = Some(Instant::now() - std::time::Duration::from_secs(1));
+    ui.step_and_render_ex(&mut r, 0.016, true);
+    assert!(ui.fullscreen_geometry_pending.is_none());
+    assert_eq!(ui.lyrics_open_spring.value, 1.0);
+    assert!(r.frame_stats().present_full_frames > initial_presents);
+    // Reduced motion captures the old image at full opacity on the
+    // first released frame. Its 300 ms fade must still reach the sheet.
+    assert!(ui.theme_crossfade_t > 0.99);
+    for _ in 0..21 { ui.step_and_render_ex(&mut r, 0.016, true); }
+    assert_eq!(ui.theme_crossfade_t, 0.);
+    let after = r.readback_backbuffer_bgra().unwrap().2;
+    assert!(!before.is_empty());
+    let center = before.len()/2 + (1024/2)*4;
+    assert!(after != before, "unchanged pixels after fallback, center {:?}, before {:?}, draw errors {}",
+        &after[center..center+4], &before[center..center+4], r.total_d2d_end_draw_errors());
+    assert_eq!(r.total_d2d_end_draw_errors(), 0);
+    Theme::set_light_mode(previous);
+    drop(r);
+    destroy_offscreen_test_window(hwnd, com);
+}
+
+/// Render the complete player and the lyrics sheet in the same frame. Never
+/// attach to a user's library, browser or audio endpoint.
+#[test]
+#[ignore = "requires AM_LIGHT_TEST_SANDBOX=1 and AM_LIGHT_TEST_FOLIA_BAR_DIR"]
+fn folia_offscreen_bar_animation_frames() {
+    use crate::plugins::lyrics_canvas::LyricsViewEngine;
+    use crate::plugins::lyrics_webview::FOLIA_WEBVIEW_PLUGIN_ID;
+    assert_eq!(std::env::var("AM_LIGHT_TEST_SANDBOX").as_deref(), Ok("1"));
+    let dir = PathBuf::from(std::env::var_os("AM_LIGHT_TEST_FOLIA_BAR_DIR").unwrap());
+    std::fs::create_dir_all(&dir).unwrap();
+    let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("folia_bar_render");
+    let (hwnd, com, mut r) = create_offscreen_test_renderer(windows::core::w!("FoliaBar"));
+    let previous = Theme::is_light();
+    let art = "proof://bar/aurora";
+    for hero in [false, true] {
+        let pixels = make_procedural_artwork_bgra(256, (201,63,104), (39,66,118), (233,181,70));
+        assert!(r.upload_decoded_artwork(art.into(), pixels, hero));
+    }
+    for (w,h,dpi,light) in [(1280,800,1.0,false), (420,780,1.0,false),
+                            (960,620,1.0,true), (3840,2160,2.25,false)] {
+        Theme::set_light_mode(light);
+        r.resize(w,h,dpi);
+        let mut ui = AppUi::new(0);
+        ui.settings.theme_mode = if light { AppThemeMode::Light } else { AppThemeMode::Dark };
+        ui.settings.reduce_motion = false;
+        ui.settings.liquid_glass_enabled = true;
+        ui.settings.reduce_transparency = false;
+        ui.settings.playback_backend = PlaybackBackend::AppleMusicNative;
+        ui.route = PageRoute::Home;
+        ui.route_trans = 1.;
+        ui.plugins_ui.safe_mode_override = Some(crate::plugins::SafeModePolicy::inactive());
+        ui.plugins_ui.scanning = true;
+        ui.plugins_ui.loaded_once = false;
+        ui.settings.lyrics_view_engine = LyricsViewEngine::WebView {
+            plugin_id:FOLIA_WEBVIEW_PLUGIN_ID.into()
+        };
+        ui.smtc.active = true;
+        ui.smtc.title = "Along the Coast • 晨光里的海 (Studio Session)".into();
+        ui.smtc.artist = "North Shore".into();
+        ui.smtc.status = "Paused".into();
+        ui.smtc.position_sec = 174.;
+        ui.smtc.duration_sec = 299.;
+        ui.smtc.artwork_url = Some(art.into());
+        ui.current_lyrics = lyrics::parse_lrc_lyrics("[02:53.00]Blue and gold\n[03:01.00]First light", None, "ProofTest");
+        // Start from an already settled song, not a separate track change.
+        ui.settings.reduce_motion = true;
+        for _ in 0..3 { ui.step_and_render_ex(&mut r, 0.016, true); }
+        ui.settings.reduce_motion = false;
+        for (i,p) in [0.,0.01,0.16,0.32,0.45,0.56,0.65,0.72,0.85,0.97,0.995,1.,0.9,0.6,0.24,0.54,0.18,0.01,0.].into_iter().enumerate() {
+            ui.show_lyrics_overlay = (1..12).contains(&i) || i==15;
+            ui.lyrics_open_spring.snap(p);
+            ui.step_and_render_ex(&mut r,0.001,true);
+            assert_eq!(r.total_d2d_end_draw_errors(),0);
+            assert!(!ui.lyrics_webview_host.is_mounted());
+            r.save_backbuffer_to_png(&dir.join(format!("{w}-{i:02}.png"))).unwrap();
+        }
+    }
+    Theme::set_light_mode(previous);
+    drop(r);
+    destroy_offscreen_test_window(hwnd,com);
+}
+
 fn make_procedural_artwork_bgra(
     dim: u32,
     c0: (u8, u8, u8),
@@ -24348,4 +24465,106 @@ fn whats_new_and_transfer_modals_redesign_proof() {
     i18n::set_active_language(prev_lang);
     drop(r);
     destroy_offscreen_test_window(hwnd, com_init);
+}
+
+/// Synthetic stereo -> shipping analyzer -> wire decoder -> product D2D page.
+/// Draw the content layer directly to bypass live sampling and media workers.
+#[test]
+#[ignore = "requires AM_LIGHT_TEST_SANDBOX=1 and AM_LIGHT_TEST_FOLIA_BAR_DIR"]
+fn exclusive_visualizer_offscreen_samples() {
+    use crate::am_exclusive::visualizer::tests::test_snapshot;
+    assert_eq!(std::env::var("AM_LIGHT_TEST_SANDBOX").as_deref(), Ok("1"));
+    assert!(std::env::var_os("AM_LIGHT_LIVE_DATA").is_none());
+    let dir = PathBuf::from(std::env::var_os("AM_LIGHT_TEST_FOLIA_BAR_DIR").unwrap());
+    std::fs::create_dir_all(&dir).unwrap();
+    let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("exclusive_viz_render");
+    let (hwnd, com, mut r) = create_offscreen_test_renderer(windows::core::w!("MeterProof"));
+    let previous = (
+        Theme::is_light(),
+        i18n::active_language(),
+        audio_viz::is_active_viz_style_inspector(),
+        audio_viz::is_active_viz_style_soundfield(),
+        audio_viz::is_active_viz_style_osu_circle(),
+    );
+    Theme::set_light_mode(false);
+    i18n::set_active_language(AppLanguage::ZhCn);
+    for (asio, rate, w, h) in [(true, 96_000, 1180, 820), (false, 48_000, 840, 640)] {
+        let route = if asio { "ASIO" } else { "WASAPI" };
+        let area = RectF::new(0.0, 0.0, w as f32, h as f32);
+        r.resize(w, h, 1.0);
+        for (style, page) in [
+            (VizStyle::AudioInspector, "inspector"),
+            (VizStyle::SoundfieldLab, "soundfield"),
+        ] {
+            let mut ui = AppUi::new(0);
+            ui.settings.theme_mode = AppThemeMode::Dark;
+            ui.settings.playback_backend = PlaybackBackend::AppleMusicNative;
+            ui.route = PageRoute::Visualizer;
+            ui.route_trans = 1.0;
+            ui.viz_state.style = style;
+            ui.smtc.active = true;
+            ui.smtc.status = "Playing".into();
+            ui.smtc.title = "双声道合成测试".into();
+            ui.smtc.artist = "AM-Light".into();
+            ui.smtc.duration_sec = 180.0;
+            ui.mouse_pos = (-100.0, -100.0);
+            let mut first = Vec::<u8>::new();
+            for tick in 0..176 {
+                let prior = (tick > 0).then_some(&ui.latest_viz_snap);
+                let snap = test_snapshot(rate, 5 + (tick * 3) % 71, asio, prior);
+                assert_eq!(snap.device_name, route);
+                assert!(snap.active_signal && snap.sample_rate == rate && snap.bit_depth == 32);
+                ui.viz_state.step_active(&snap, 1.0 / 30.0, false);
+                ui.latest_viz_snap = snap;
+                // The waterfall uploads columns when drawn. Stepping the
+                // analyzer alone would leave a nearly empty history.
+                r.begin_draw(Theme::BG_PRIMARY);
+                ui.draw_main_content_layer(&mut r, area, area, false);
+                r.end_window_draw_and_present(0.0, true, 0);
+                assert_eq!(r.total_d2d_end_draw_errors(), 0);
+                if !matches!(tick, 15 | 95 | 175) {
+                    continue;
+                }
+                let (width, height, pixels) = r.readback_backbuffer_bgra().unwrap();
+                assert_eq!((width, height), (w, h));
+                let file = format!("{route}-{page}-{w}-{tick:02}.png");
+                r.save_backbuffer_to_png(&dir.join(&file)).unwrap();
+                // Compare only the plots, excluding the title and format cards.
+                let mut lit = [0usize; 2];
+                let mut changed = [0usize; 2];
+                let mut plot_changes = 0;
+                for y in 260..h - 90 {
+                    for x in 28..w - 28 {
+                        let side = usize::from(x > w / 2);
+                        let i = (4 * (y * w + x)) as usize;
+                        let rgb = &pixels[i..i + 3];
+                        lit[side] += usize::from(rgb.iter().any(|&v| v > 112));
+                        if !first.is_empty() && (0..3).any(|c| rgb[c].abs_diff(first[i + c]) > 15) {
+                            changed[side] += 1;
+                            if x >= 85 && x < w / 2 - 20 && y > 306 && y < (h + 136) / 2 {
+                                plot_changes += 1;
+                            }
+                        }
+                    }
+                }
+                eprintln!("{file} lit={lit:?} changed={changed:?} plot_changes={plot_changes}");
+                assert!(lit.iter().all(|&v| v > 300), "empty dashboard {file}");
+                if first.is_empty() {
+                    first = pixels;
+                } else {
+                    assert!(changed.iter().all(|&v| v > 150), "static dashboard {file}");
+                    if style == VizStyle::AudioInspector {
+                        assert!(plot_changes > 120, "static waterfall {file}");
+                    }
+                }
+            }
+        }
+    }
+    Theme::set_light_mode(previous.0);
+    i18n::set_active_language(previous.1);
+    audio_viz::set_active_viz_style_inspector(previous.2);
+    audio_viz::set_active_viz_style_soundfield(previous.3);
+    audio_viz::set_active_viz_style_osu_circle(previous.4);
+    drop(r);
+    destroy_offscreen_test_window(hwnd, com);
 }

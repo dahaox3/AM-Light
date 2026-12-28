@@ -165,6 +165,69 @@ fn place(anchor: RectF, cut: bool, pointer_y: f32, size: (f32, f32), win: RectF)
     RectF::new(x.round(), y.clamp(min_y, max_y).round(), w, h)
 }
 
+/// The windowed WebView is a child HWND above the player's backbuffer. Keep
+/// the entire label in native space, including when the DPI rounds a border.
+/// Use the drawn buttons because compact bars can omit transport controls.
+fn lyrics_tip_band(
+    win: RectF,
+    dpi: f32,
+    client: (u32, u32),
+    zones: &[crate::lyrics_view::LyricsHitZone],
+    anchor: RectF,
+    label_width: f32,
+) -> RectF {
+    let stage = super::render_loop::webview_stage_bounds(win, dpi, client, false);
+    let pixel = 1.0 / dpi.max(1.0);
+    let top = stage.y as f32 * pixel;
+    let bottom = (stage.y + stage.height) as f32 * pixel;
+    let left = win.x + EDGE;
+    let right = win.right() - EDGE;
+    let (mut header_l, mut header_r) = (left, right);
+    let (mut transport_r, mut utilities_l) = (left, right);
+    for zone in zones {
+        let b = zone.rect;
+        if b.center_y() < top {
+            if b.center_x() < win.center_x() {
+                header_l = header_l.max(b.right() + GAP);
+            } else {
+                header_r = header_r.min(b.x - GAP);
+            }
+        } else if b.center_y() >= bottom && (b == anchor || (b.w <= 38.0 && b.h <= 38.0)) {
+            // The 42-DIP cover is also a close button. Only its own label
+            // may use the narrow strip directly over the artwork.
+            if b.center_x() < win.center_x() {
+                transport_r = transport_r.max(b.right());
+            } else {
+                utilities_l = utilities_l.min(b.x);
+            }
+        }
+    }
+    if anchor.y >= bottom {
+        // Stay above the whole hit target even when the pointer rests on its
+        // top edge. Leave the cover, title and progress in the middle clear.
+        let (l, r) = if anchor.center_x() < win.center_x() {
+            (left, transport_r)
+        } else {
+            (utilities_l, right)
+        };
+        let y = bottom + pixel;
+        let h = (anchor.y - 0.5 * pixel - y).min(22.0);
+        if h >= 16.0 && r - l >= label_width && label_width <= 340.0 + PAD_X * 2.0 {
+            return RectF::new(l, y, r - l, h);
+        }
+    }
+    // The gap between the two top clusters also fits wrapped translations
+    // when a compact bar has too little space on the hovered side.
+    RectF::new(header_l, win.y + 2.0, (header_r - header_l).max(0.0), (top - win.y - 4.0).max(0.0))
+}
+
+fn place_in_band(anchor: RectF, size: (f32, f32), band: RectF) -> RectF {
+    let (w, h) = (size.0.min(band.w), size.1.min(band.h));
+    let x = (anchor.center_x() - w * 0.5).round().clamp(band.x, (band.right() - w).max(band.x));
+    let y = band.center_y() - h * 0.5;
+    RectF::new(x, y, w, h)
+}
+
 impl AppUi {
     /// Offers the whole `text` when it is wider than `rect`. For the row under the pointer only,
     /// so other rows cost nothing.
@@ -422,12 +485,16 @@ impl AppUi {
     }
 
     pub(in crate::app_ui) fn draw_tooltip(&mut self, r: &mut D2DRenderer, win: RectF) {
-        let Some((spot, pointer_y)) = self.tooltip.shown.as_ref() else {
-            return;
-        };
+        let avoid_webview = self.show_lyrics_overlay && self.lyrics_webview_host.is_mounted()
+            && !self.is_window_fullscreen && !r.composes_above_children;
+        let _ = self.draw_tooltip_surface(r, win, avoid_webview);
+    }
+
+    fn draw_tooltip_surface(&self, r: &mut D2DRenderer, win: RectF, avoid_webview: bool) -> Option<RectF> {
+        let (spot, pointer_y) = self.tooltip.shown.as_ref()?;
         let a = smoothstep(0.0, 1.0, self.tooltip.alpha);
         if a <= 0.004 {
-            return;
+            return None;
         }
         let label = if spot.cut {
             Cow::Borrowed(spot.label.as_ref())
@@ -435,13 +502,18 @@ impl AppUi {
             i18n::ui_label(&spot.label)
         };
         let keys = i18n::ui_label(spot.keys);
-        let max_w = (win.w - EDGE * 2.0 - PAD_X * 2.0).clamp(80.0, 340.0);
         let keys_w = if keys.is_empty() {
             0.0
         } else {
             r.measure_single_line_text_width(&keys, KEYS_SIZE, 500).ceil() + KEYS_GAP
         };
         let line_w = r.measure_single_line_text_width(&label, TEXT_SIZE, 500).ceil() + 1.0;
+        let band = avoid_webview.then(|| lyrics_tip_band(
+            win, r.dpi_scale, (r.width_px, r.height_px), &self.lyrics_view.hit_zones,
+            spot.rect, line_w + keys_w + PAD_X * 2.0,
+        ));
+        let available = band.map_or(win.w - EDGE * 2.0, |b| b.w);
+        let max_w = (available - PAD_X * 2.0).clamp(80.0, 340.0);
         let text_w = line_w.min((max_w - keys_w).max(40.0));
         let text_h = if line_w > text_w {
             r.measure_wrapped_text_height_raw(&label, text_w, TEXT_SIZE, 500)
@@ -451,7 +523,10 @@ impl AppUi {
             16.0
         };
         let size = (text_w + keys_w + PAD_X * 2.0, text_h + 10.0);
-        let bubble = place(spot.rect, spot.cut, *pointer_y, size, win);
+        let bubble = match band {
+            Some(b) => place_in_band(spot.rect, size, b),
+            None => place(spot.rect, spot.cut, *pointer_y, size, win),
+        };
         let radius = 8.0;
         let light = Theme::is_light();
         r.draw_ambient_shadow(
@@ -466,7 +541,7 @@ impl AppUi {
         let surface = if light { surface } else { surface.lerp(Theme::text_primary(), 0.09) };
         r.fill_rounded_rect(bubble, radius, surface.with_alpha(0.97 * a));
         r.stroke_rounded_rect_inset(bubble, radius, Theme::ink(0.13 * a), 1.0);
-        let text_r = RectF::new(bubble.x + PAD_X, bubble.y + 5.0, text_w, text_h);
+        let text_r = RectF::new(bubble.x + PAD_X, bubble.center_y() - text_h * 0.5, text_w, text_h);
         r.draw_text_raw(
             &label,
             text_r,
@@ -489,6 +564,7 @@ impl AppUi {
                 false,
             );
         }
+        Some(bubble)
     }
 }
 
@@ -570,6 +646,169 @@ mod tests {
                 assert!(b.bottom() <= anchor.y || b.y >= pointer_y + POINTER_H, "{b:?} {anchor:?}");
             }
         }
+    }
+
+    fn assert_folia_label(
+        win: RectF,
+        dpi: f32,
+        zones: &[crate::lyrics_view::LyricsHitZone],
+        anchor: RectF,
+        bubble: RectF,
+    ) {
+        let client = ((win.w * dpi).round() as u32, (win.h * dpi).round() as u32);
+        let stage = crate::app_ui::render_loop::webview_stage_bounds(win, dpi, client, false);
+        assert!(bubble.x >= win.x && bubble.right() <= win.right() + 0.001);
+        assert!(bubble.y >= win.y && bubble.bottom() <= win.bottom());
+        assert!(
+            bubble.bottom() * dpi <= stage.y as f32 - 0.5
+                || bubble.y * dpi >= (stage.y + stage.height) as f32 + 0.5,
+            "stage crossed at {dpi}: {bubble:?}"
+        );
+        for x in [anchor.x, anchor.center_x(), anchor.right()] {
+            for y in [anchor.y, anchor.center_y(), anchor.bottom()] {
+                assert!(!bubble.contains(x, y), "pointer at {x},{y} under {bubble:?}");
+            }
+        }
+        for zone in zones.iter().filter(|z| z.rect.w <= MAX_BUTTON && z.rect.h <= MAX_BUTTON) {
+            // Even the largest icon has more than four DIPs of inset.
+            let b = zone.rect.inset(4.0, 4.0);
+            assert!(
+                bubble.right() <= b.x || bubble.x >= b.right() || bubble.bottom() <= b.y || bubble.y >= b.bottom(),
+                "label {bubble:?} covers {:?} at {dpi}", zone.rect
+            );
+        }
+    }
+
+    #[test]
+    fn folia_tooltip_all_buttons_fractional_dpi_and_long_labels() {
+        use crate::lyrics_view::LyricsHitZone;
+        for dpi in [1.0_f32, 1.25, 1.5, 1.75, 2.0, 2.25, 2.5, 3.0] {
+            for width in [420.0_f32, 609.0, 610.0, 960.0, 1380.0] {
+                let client = ((width * dpi).round() as u32, (806.0 * dpi).round() as u32);
+                let win = RectF::new(0.0, 0.0, client.0 as f32 / dpi, client.1 as f32 / dpi);
+                let bar = crate::lyrics_view::custom_bottom_bar_rect(win);
+                let zone = |rect| LyricsHitZone { rect, action: LyricsHitAction::Swallow, line_idx: None };
+                let mut zones = vec![
+                    zone(RectF::new(20.0, 10.0, 34.0, 34.0)),
+                    zone(RectF::new(win.w - 184.0, 18.0, 34.0, 34.0)),
+                ];
+                let mut x = bar.x + 12.0;
+                for w in [28.0, 32.0, 38.0, 32.0, 28.0] {
+                    if bar.w < 562.0 && w == 28.0 {
+                        continue;
+                    }
+                    zones.push(zone(RectF::new(x, bar.center_y() - w * 0.5, w, w)));
+                    x += w + 4.0;
+                }
+                zones.push(zone(RectF::new(x + 4.0, bar.center_y() - 21.0, 42.0, 42.0)));
+                for i in 0..4 {
+                    let x = bar.right() - 158.0 + i as f32 * 36.0;
+                    zones.push(zone(RectF::new(x, bar.center_y() - 16.0, 32.0, 32.0)));
+                }
+                for z in &zones {
+                    for width in [48.0_f32, 96.0, 202.0, 350.0, 395.0] {
+                        let band = lyrics_tip_band(win, dpi, client, &zones, z.rect, width);
+                        let w = width.min(band.w).min(340.0 + 2.0 * PAD_X);
+                        let lines = ((width - 2.0 * PAD_X) / (w - 2.0 * PAD_X)).ceil();
+                        let text_h = lines * 16.0;
+                        let b = place_in_band(z.rect, (w, text_h + 10.0), band);
+                        assert!(b.h >= text_h && b.w >= w);
+                        assert_folia_label(win, dpi, &zones, z.rect, b);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires AM_LIGHT_TEST_SANDBOX=1 and AM_LIGHT_TEST_FOLIA_BAR_DIR"]
+    fn folia_tooltip_offscreen_samples() {
+        use crate::app_ui::tests::{create_offscreen_test_renderer, destroy_offscreen_test_window};
+        assert_eq!(std::env::var("AM_LIGHT_TEST_SANDBOX").as_deref(), Ok("1"));
+        let dir = std::path::PathBuf::from(std::env::var_os("AM_LIGHT_TEST_FOLIA_BAR_DIR").unwrap());
+        std::fs::create_dir_all(&dir).unwrap();
+        let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("folia_tooltip");
+        let (hwnd, com, mut r) = create_offscreen_test_renderer(windows::core::w!("FoliaTooltip"));
+        let previous = i18n::active_language();
+        let _dark = ScopedDarkTheme::enter();
+        let mut ui = AppUi::new(0);
+        ui.is_window_focused = true;
+        ui.show_settings_overlay = false;
+        ui.show_lyrics_overlay = true;
+        ui.lyrics_open_spring.snap(1.0);
+        ui.lyrics_view.immersive_corner_alphas = [1.0; 4];
+        ui.smtc.title = "First Light".into();
+        ui.smtc.artist = "North Shore".into();
+        ui.smtc.status = "Paused".into();
+        ui.smtc.duration_sec = 244.0;
+        ui.smtc.position_sec = 123.0;
+        for (w, h, dpi, lang, instant) in [
+            (3105, 1814, 2.25, AppLanguage::ZhCn, false),
+            (420, 600, 1.0, AppLanguage::En, true),
+            (960, 900, 1.5, AppLanguage::Ja, false),
+        ] {
+            i18n::set_active_language(lang);
+            r.resize(w, h, dpi);
+            let win = RectF::new(0.0, 0.0, r.logical_width(), r.logical_height());
+            let stage = crate::app_ui::render_loop::webview_stage_bounds(win, dpi, (w, h), false);
+            let child = RectF::new(
+                stage.x as f32 / dpi, stage.y as f32 / dpi,
+                stage.width as f32 / dpi, stage.height as f32 / dpi,
+            );
+            let draw_chrome = |ui: &mut AppUi, r: &mut D2DRenderer| {
+                r.begin_draw(Color::rgb(19, 19, 22));
+                ui.lyrics_view.clear_custom_stage_chrome_hits();
+                ui.lyrics_view.draw_custom_stage_chrome(
+                    r, win, &ui.smtc, None, false, 0.0, false, false, ui.mouse_pos,
+                    false, false, instant, false, 1.0, false, true,
+                );
+            };
+            ui.mouse_pos = (-1.0, -1.0);
+            draw_chrome(&mut ui, &mut r);
+            r.end_draw_and_present(false);
+            let zones = ui.lyrics_view.hit_zones.clone();
+            let mut count = 0;
+            for z in &zones {
+                if ui.tip_for_lyrics(&z.action).is_none() {
+                    continue;
+                }
+                let y = if z.rect.y < child.y { z.rect.bottom() - 0.1 } else { z.rect.y + 0.1 };
+                ui.mouse_pos = (z.rect.center_x(), y);
+                ui.tooltip = Tooltip::default();
+                let at = ui.tooltip_spot().expect("real lyrics button");
+                assert_eq!(at.rect, z.rect);
+                let t = Instant::now();
+                for i in 0..3 {
+                    ui.tooltip.step(Some(at.clone()), y, t + DWELL * i, FADE_IN_SEC, instant);
+                }
+                assert_eq!(ui.tooltip.alpha, 1.0);
+                draw_chrome(&mut ui, &mut r);
+                let b = ui.draw_tooltip_surface(&mut r, win, true).unwrap();
+                assert_folia_label(win, dpi, &zones, z.rect, b);
+                // Paint the simulated child last so any spill would be hidden
+                // exactly at its physical bounds. No browser or player session.
+                r.fill_rect(child, Color::rgb(54, 48, 67));
+                r.end_draw_and_present(false);
+                assert_eq!(r.total_d2d_end_draw_errors(), 0);
+                let name = match z.action {
+                    LyricsHitAction::CloseLyrics if z.rect.y < child.y => "collapse",
+                    LyricsHitAction::CloseLyrics if z.rect.w >= 40.0 => "cover",
+                    LyricsHitAction::OpenTranslationMenu(_) => "translation",
+                    LyricsHitAction::TogglePlayPause => "play",
+                    _ => "",
+                };
+                if !name.is_empty() {
+                    r.save_backbuffer_to_png(&dir.join(format!("tooltip-{w}-{name}.png"))).unwrap();
+                }
+                count += 1;
+            }
+            assert!(count >= 9);
+            assert!(!ui.lyrics_webview_host.is_mounted());
+        }
+        drop(ui);
+        i18n::set_active_language(previous);
+        drop(r);
+        destroy_offscreen_test_window(hwnd, com);
     }
 
     #[test]

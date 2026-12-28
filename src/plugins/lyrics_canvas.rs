@@ -392,104 +392,9 @@ pub enum WebViewStageOutcome {
     FallbackToBuiltin,
 }
 
-fn pending_folia_line(lyrics: Option<&ParsedLyrics>, position: f64) -> Option<&LyricLine> {
-    let lyrics = lyrics?;
-    if !position.is_finite() || position < 0.0 || lyrics.is_plain_text() {
-        return None;
-    }
-    let end = lyrics.lines.partition_point(|line| line.start_sec <= position);
-    let line = lyrics.lines.get(end.checked_sub(1)?)?;
-    let text = line.text.trim();
-    (position < line.end_sec && !text.is_empty() && !text.chars().all(|c| {
-        c.is_whitespace() || matches!(c, '.' | '…' | '·' | '•' | '●')
-    })).then_some(line)
-}
-
-/// Use exactly the timed syllables sent to the WebView. Recompute from the
-/// host's song position on every draw, including backwards seeks and pauses.
-fn pending_folia_sweep(line: &LyricLine, position: f64) -> Option<(std::ops::Range<u32>, f32)> {
-    if !line.has_word_sync || !position.is_finite() || position < line.start_sec
-        || position >= line.end_sec
-    {
-        return None;
-    }
-    let index = line.syllables.partition_point(|s| s.start_sec <= position);
-    let word = line.syllables.get(index.saturating_sub(1))?;
-    let duration = word.end_sec - word.start_sec;
-    if !duration.is_finite() || duration <= 0.0 || word.utf16_len == 0 {
-        return None;
-    }
-    // DirectWrite offsets refer to the original line, before trimming outer spaces.
-    let prefix = &line.text[..line.text.len() - line.text.trim_start().len()];
-    let trim = prefix.encode_utf16().count() as u32;
-    let start = word.utf16_start.saturating_sub(trim);
-    let end = word.utf16_start.checked_add(word.utf16_len)?
-        .saturating_sub(trim).min(line.text.trim().encode_utf16().count() as u32);
-    if end <= start {
-        return None;
-    }
-    let progress = ((position - word.start_sec) / duration).clamp(0.0, 1.0);
-    Some((start..end, progress as f32))
-}
-
-/// Show the current, already calibrated lyric on the first native frame.
-/// No second animation engine, texture readback, HTML placeholder or timer.
-pub(crate) fn draw_pending_folia(
-    r: &mut D2DRenderer,
-    rect: RectF,
-    lyrics: Option<&ParsedLyrics>,
-    position: f64,
-    show_translation: bool,
-    palette: &[Color; 4],
-) {
+/// Use the same opaque base during discovery, mounting, presentation and dismissal.
+pub(crate) fn draw_webview_stage_backdrop(r: &D2DRenderer, rect: RectF) {
     r.fill_rect(rect, Color::rgb(19, 19, 22));
-    if rect.w < 32.0 || rect.h < 48.0 {
-        return;
-    }
-    r.push_clip(rect);
-    let w = rect.w;
-    let h = rect.h;
-    let mid = rect.center_x();
-    let y = rect.y + h * 0.49;
-    for (x0, y0, color) in [(0.18, 0.30, palette[0]), (0.83, 0.66, palette[1])] {
-        r.fill_radial_glow(
-            rect.x + w * x0, rect.y + h * y0, w * 0.70, h * 0.71,
-            color.with_alpha(0.34), color.with_alpha(0.0),
-        );
-    }
-    if let Some(line) = pending_folia_line(lyrics, position) {
-        let width = w * 0.85;
-        let text = line.text.trim();
-        let nominal = (w * 0.053).min(h * 0.098).clamp(16.0, 86.0);
-        let natural = r.measure_single_line_text_width(text, nominal, 600);
-        let size = (nominal * width / natural.max(1.0)).clamp(nominal * 0.58, nominal);
-        let height = (size * 2.95).min(h * 0.53);
-        let line_rect = RectF::new(mid - width * 0.5, y - height * 0.5, width, height);
-        let swept = pending_folia_sweep(line, position).is_some_and(|(range, progress)| {
-            r.draw_pending_lyric_sweep(text, line_rect, size, range, progress, line.is_rtl)
-        });
-        if !swept {
-            r.draw_text_raw(
-                text, line_rect, size, 600, Color::rgba(255, 255, 255, 0.96),
-                TextAlign::Center, true, true,
-            );
-        }
-        if let Some(sub) = line.translation.as_deref().map(str::trim)
-            .filter(|s| show_translation && !s.is_empty() && *s != text && h >= 210.0)
-        {
-            r.draw_text_raw(
-                sub, RectF::new(mid - width * 0.5, rect.y + h * 0.75, width, h * 0.11),
-                (h * 0.031).clamp(13.0, 26.0), 500, Color::rgba(255, 255, 255, 0.79),
-                TextAlign::Center, true, true,
-            );
-        }
-    } else {
-        let dot = (h * 0.006).clamp(2.2, 5.0);
-        for (dx, opacity) in [(-4.0, 0.52), (0.0, 0.88), (4.0, 0.52)] {
-            r.fill_circle(mid + dx * dot, y, dot, Color::rgba(255, 255, 255, opacity));
-        }
-    }
-    r.pop_clip();
 }
 
 /// The native frame remains visible above and below the WebView. Keep its edges neutral
@@ -499,9 +404,10 @@ pub fn on_render_webview_stage(
     ctx: &WebViewStageRenderContext<'_>,
 ) -> WebViewStageOutcome {
     let rect = ctx.rect;
-    r.fill_rect(rect, Color::rgb(19, 19, 22));
+    draw_webview_stage_backdrop(r, rect);
 
-    if ctx.is_mounted {
+    // Folia owns the first visible content for every style, including lyrics and loading UI.
+    if ctx.is_mounted || ctx.plugin_id == crate::plugins::lyrics_webview::FOLIA_WEBVIEW_PLUGIN_ID {
         return WebViewStageOutcome::Rendered;
     }
 
@@ -3867,181 +3773,70 @@ mod tests {
     }
 
     #[test]
-    fn webview_stage_pending_line_obeys_song_time_and_gaps() {
-        let mut lyrics = sample_synced_lyrics();
-        lyrics.lines = vec![
-            LyricLine { start_sec: 2.0, end_sec: 3.0, text: "First".into(), ..Default::default() },
-            LyricLine { start_sec: 3.0, end_sec: 4.0, text: " • • • ".into(), ..Default::default() },
-            LyricLine { start_sec: 5.0, end_sec: 6.0, text: "Last".into(), ..Default::default() },
-        ];
-        let at = |t| pending_folia_line(Some(&lyrics), t).map(|row| row.text.as_str());
-        for t in [f64::NAN, -2.0, 1.99, 3.0, 3.2, 4.5, 6.0] {
-            assert_eq!(at(t), None);
-        }
-        assert_eq!(at(5.0), Some("Last"));
-        assert_eq!(at(2.125), Some("First"));
-        assert!(pending_folia_line(None, 1.0).is_none());
-    }
+    fn webview_stage_folia_uses_one_opaque_backdrop_before_and_after_mount() {
+        use crate::plugins::lyrics_webview::FOLIA_WEBVIEW_PLUGIN_ID;
 
-    #[test]
-    fn webview_stage_pending_sweep_uses_utf16_and_preserves_pauses_and_seeks() {
-        use crate::lyrics::LyricSyllable;
-        let mut line = LyricLine {
-            start_sec: 1.0, end_sec: 7.0, text: "  🌙光 now  ".into(),
-            has_word_sync: true,
-            syllables: vec![
-                LyricSyllable {
-                    start_sec: 1.5, end_sec: 2.5, utf16_start: 2, utf16_len: 3,
-                    ..Default::default()
-                },
-                LyricSyllable {
-                    start_sec: 3.0, end_sec: 5.0, utf16_start: 6, utf16_len: 5,
-                    ..Default::default()
-                },
-            ],
-            ..Default::default()
-        };
-        for (time, expected) in [
-            (1.0, Some((0..3, 0.0))),
-            (2.0, Some((0..3, 0.5))),
-            (2.8, Some((0..3, 1.0))),
-            (4.0, Some((4..7, 0.5))),
-            (4.0, Some((4..7, 0.5))),
-            (1.5, Some((0..3, 0.0))),
-            (6.0, Some((4..7, 1.0))),
-            (7.0, None),
-            (f64::NAN, None),
-        ] {
-            assert_eq!(pending_folia_sweep(&line, time), expected);
+        let (hwnd, com_init, mut r) = make_offscreen_renderer(640, 360);
+        for (w, h, dpi) in [(640, 360, 1.0), (641, 361, 2.25)] {
+            r.resize(w, h, dpi);
+            let rect = RectF::new(0.0, 0.0, r.logical_width(), r.logical_height());
+            for (is_mounted, position_sec) in [(false, 12.0), (true, 12.5), (false, 0.0)] {
+                let ctx = WebViewStageRenderContext {
+                    rect,
+                    plugin_id: FOLIA_WEBVIEW_PLUGIN_ID,
+                    title: "Song",
+                    artist: "Artist",
+                    is_playing: position_sec > 0.0,
+                    position_sec,
+                    duration_sec: 180.0,
+                    glass_off: false,
+                    is_mounted,
+                    status_message: Some("Must never appear on Folia"),
+                };
+                // Both transparent pixels and an old page must be fully covered.
+                r.begin_draw(Color::rgba(0, 0, 0, 0.0));
+                r.fill_rect(RectF::new(0.0, 0.0, rect.w * 0.5, rect.h), Color::rgb(255, 0, 255));
+                assert_eq!(on_render_webview_stage(&mut r, &ctx), WebViewStageOutcome::Rendered);
+                r.end_draw_and_present(false);
+                let (width, height, image) = r.readback_backbuffer_bgra().unwrap();
+                assert_eq!((width, height), (w, h));
+                assert!(image.chunks_exact(4).all(|p| p == [22, 19, 19, 255]),
+                    "unexpected content or transparency at {dpi}x, mounted={is_mounted}");
+            }
         }
-        line.has_word_sync = false;
-        assert_eq!(pending_folia_sweep(&line, 2.0), None);
-        line.has_word_sync = true;
-        line.syllables[0].utf16_len = u32::MAX;
-        assert_eq!(pending_folia_sweep(&line, 2.0), None);
-        line.syllables[1].end_sec = line.syllables[1].start_sec;
-        assert_eq!(pending_folia_sweep(&line, 3.0), None);
+        assert_eq!(r.total_d2d_end_draw_errors(), 0);
+        drop(r);
+        destroy_offscreen_window(hwnd, com_init);
     }
 
     #[test]
     fn webview_stage_mounted_skips_placeholder_card() {
-        let (hwnd, com_init) = unsafe {
-            use windows::core::w;
-            use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
-            use windows::Win32::UI::WindowsAndMessaging::{
-                CreateWindowExW, WS_EX_TOOLWINDOW, WS_POPUP,
+        let (hwnd, com_init, mut r) = make_offscreen_renderer(640, 360);
+        for is_mounted in [false, true] {
+            let ctx = WebViewStageRenderContext {
+                rect: RectF::new(0.0, 0.0, 640.0, 360.0),
+                plugin_id: "com.example.stage",
+                title: "Song",
+                artist: "Artist",
+                is_playing: true,
+                position_sec: 12.0,
+                duration_sec: 180.0,
+                glass_off: false,
+                is_mounted,
+                status_message: None,
             };
-            let com_init = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
-            let hwnd = CreateWindowExW(
-                WS_EX_TOOLWINDOW,
-                w!("STATIC"),
-                w!("AMLightWebViewStageTest"),
-                WS_POPUP,
-                -32000,
-                -32000,
-                640,
-                360,
-                None,
-                None,
-                None,
-                None,
-            )
-            .expect("CreateWindowExW");
-            (hwnd, com_init)
-        };
-        let mut r = D2DRenderer::new(hwnd, 640, 360, 1.0).expect("D2DRenderer::new");
-        let rect = RectF::new(0.0, 0.0, 640.0, 360.0);
-        // The intermediate Folia frame must not reveal any pixels of an
-        // application underneath, even without a cover or a lyric payload.
-        let mut lyrics = sample_synced_lyrics();
-        lyrics.lines = vec![LyricLine {
-            start_sec: 0.0, end_sec: 6.0, text: "Follow the light".into(),
-            translation: Some("沿着微光出发".into()), ..Default::default()
-        }];
-        for (name, time) in [("line", 1.0), ("gap", 7.0)] {
             r.begin_draw(Color::rgba(0, 0, 0, 0.0));
-            draw_pending_folia(&mut r, rect, Some(&lyrics), time, true, &[
-                Color::rgb(158, 100, 69), Color::rgb(75, 88, 182),
-                Color::rgb(42, 38, 52), Color::rgb(100, 101, 108),
-            ]);
+            let result = on_render_webview_stage(&mut r, &ctx);
             r.end_draw_and_present(false);
-            let (w, h, image) = r.readback_backbuffer_bgra().unwrap();
-            assert_eq!((w, h), (640, 360));
-            assert!(image.chunks_exact(4).all(|p| p[3] == 255));
-            assert!(image.chunks_exact(4).any(|p| p[0] > 195 && p[1] > 195 && p[2] > 195));
-            if let Some(dir) = std::env::var_os("AM_LIGHT_TEST_FOLIA_OUTPUT") {
-                let path = std::path::PathBuf::from(dir).join(format!("pending-{name}.png"));
-                r.save_backbuffer_to_png(&path).unwrap();
-            }
-        }
-        // Position changes alone must move the highlight, including a jump back
-        // to the exact first image. No browser or audio device is involved.
-        let row = &mut lyrics.lines[0];
-        row.has_word_sync = true;
-        row.syllables = [(0, 6), (7, 3), (11, 5)].into_iter().enumerate()
-            .map(|(i, (start, len))| crate::lyrics::LyricSyllable {
-                start_sec: i as f64 * 2.0,
-                end_sec: (i + 1) as f64 * 2.0,
-                utf16_start: start,
-                utf16_len: len,
-                ..Default::default()
-            }).collect();
-        let mut first = None;
-        let mut last = 0;
-        for (name, time) in [("early", 1.0), ("middle", 3.0), ("late", 5.75), ("back", 1.0)] {
-            r.begin_draw(Color::rgba(0, 0, 0, 0.0));
-            draw_pending_folia(&mut r, rect, Some(&lyrics), time, true, &[
-                Color::rgb(158, 100, 69), Color::rgb(75, 88, 182),
-                Color::rgb(42, 38, 52), Color::rgb(100, 101, 108),
-            ]);
-            r.end_draw_and_present(false);
-            let (w, h, image) = r.readback_backbuffer_bgra().unwrap();
-            assert_eq!((w, h), (640, 360));
-            assert!(image.chunks_exact(4).all(|p| p[3] == 255));
-            let bright = image.chunks_exact(4).enumerate()
-                .filter(|(j, p)| (130..220).contains(&(j / 640)) && p[..3].iter().all(|&c| c > 210))
-                .count();
-            if name == "back" {
-                assert!(first.as_ref() == Some(&image));
+            let (_, _, image) = r.readback_backbuffer_bgra().unwrap();
+            if is_mounted {
+                assert_eq!(result, WebViewStageOutcome::Rendered);
+                assert!(image.chunks_exact(4).all(|p| p == [22, 19, 19, 255]));
             } else {
-                assert!(bright > last, "{name} bright={bright} previous={last}");
-                last = bright;
-            }
-            if name == "early" {
-                first = Some(image);
-            }
-            if let Some(dir) = std::env::var_os("AM_LIGHT_TEST_FOLIA_OUTPUT") {
-                let path = std::path::PathBuf::from(dir).join(format!("pending-{name}.png"));
-                r.save_backbuffer_to_png(&path).unwrap();
+                assert_eq!(result, WebViewStageOutcome::PlaceholderShown);
+                assert!(image.chunks_exact(4).any(|p| p[0] > 32));
             }
         }
-        let mounting = WebViewStageRenderContext {
-            rect,
-            plugin_id: "com.example.stage",
-            title: "Song",
-            artist: "Artist",
-            is_playing: true,
-            position_sec: 12.0,
-            duration_sec: 180.0,
-            glass_off: false,
-            is_mounted: false,
-            status_message: Some("正在加载歌词…"),
-        };
-        let mounted = WebViewStageRenderContext {
-            is_mounted: true,
-            status_message: None,
-            ..mounting
-        };
-        r.begin_draw(Color::rgba(0, 0, 0, 1.0));
-        assert_eq!(
-            on_render_webview_stage(&mut r, &mounting),
-            WebViewStageOutcome::PlaceholderShown
-        );
-        assert_eq!(
-            on_render_webview_stage(&mut r, &mounted),
-            WebViewStageOutcome::Rendered
-        );
-        r.end_draw_and_present(false);
         assert_eq!(r.total_d2d_end_draw_errors(), 0);
         drop(r);
         destroy_offscreen_window(hwnd, com_init);

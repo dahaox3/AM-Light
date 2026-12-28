@@ -167,6 +167,97 @@ pub(super) struct OutputRun {
     restored_from: Option<(u64, Instant)>,
 }
 
+// Only numeric timing fields may leave the broker lock. A submission is
+// neither a track position nor the time a sample reached the listener.
+#[derive(Clone, Copy)]
+pub(super) struct TracePoint {
+    run: u64,
+    start: Instant,
+    at: Instant,
+    advancing: bool,
+    seek_epoch: u64,
+    rate: u32,
+    submitted: u64,
+    latency: u64,
+    tail: u64,
+    used_tail: u64,
+    natural_boundary: bool,
+}
+
+impl OutputRun {
+    pub(super) fn trace_point(&self) -> TracePoint {
+        TracePoint {
+            run: self.id,
+            start: self.first.at,
+            at: self.last.at,
+            advancing: self.advancing,
+            seek_epoch: self.last.stream.seek_epoch,
+            rate: self.last.stream.rate,
+            submitted: self.last.submitted,
+            latency: self.last.latency,
+            tail: self.last.tail,
+            used_tail: self.used_tail,
+            natural_boundary: self.boundary.is_some() && self.restored_from.is_none(),
+        }
+    }
+}
+
+// Per connection. The extra cap bounds reporting even if a faulty endpoint
+// repeatedly changes runs. Neither diagnostics nor the budget affect playback.
+#[derive(Default)]
+pub(super) struct ProgressTrace {
+    window: Option<Instant>,
+    lines: u8,
+}
+
+impl ProgressTrace {
+    pub(super) fn line(
+        &mut self,
+        before: Option<TracePoint>,
+        after: Option<TracePoint>,
+        now: Instant,
+    ) -> Option<String> {
+        let (a, b) = (before?, after?);
+        let age = now.checked_duration_since(b.at)?;
+        if a.run != b.run
+            || !b.advancing
+            || b.at <= a.at
+            || b.submitted <= a.submitted
+            || age > MAX_AGE
+        {
+            return None;
+        }
+        let first = !a.advancing;
+        let crossed = b.natural_boundary && b.used_tail > a.used_tail && b.tail == b.used_tail;
+        let prev = a.at.checked_duration_since(b.start)?;
+        let span = b.at.checked_duration_since(b.start)?;
+        let milestone = [1, 3, 6].into_iter().any(|sec| {
+            let target = Duration::from_secs(sec);
+            prev < target && span >= target
+        });
+        if !first && !crossed && !milestone {
+            return None;
+        }
+        if self
+            .window
+            .is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(10))
+        {
+            self.window = Some(now);
+            self.lines = 0;
+        }
+        if self.lines >= 16 {
+            return None;
+        }
+        self.lines += 1;
+        Some(format!(
+            "output run={} seek_epoch={} rate={} submitted={} tail={} latency={} age_us={} dt_us={} dframes={} span_us={} first={} crossed={}",
+            b.run, b.seek_epoch, b.rate, b.submitted, b.tail, b.latency, age.as_micros(),
+            b.at.duration_since(a.at).as_micros(), b.submitted - a.submitted, span.as_micros(),
+            u8::from(first), u8::from(crossed),
+        ))
+    }
+}
+
 impl OutputRun {
     fn new(sample: Sample) -> Self {
         Self {
@@ -448,6 +539,124 @@ mod tests {
             latency: 2048,
             tail,
         }
+    }
+
+    fn trace_step(trace: &mut ProgressTrace, run: &mut OutputRun, next: Sample) -> Option<String> {
+        let before = run.trace_point();
+        run.accept(next);
+        trace.line(
+            Some(before),
+            Some(run.trace_point()),
+            next.at + Duration::from_micros(1250),
+        )
+    }
+
+    #[test]
+    fn gapless_output_trace_numeric_first_step_and_milestones() {
+        let t = Instant::now();
+        let mut trace = ProgressTrace::default();
+        let event = |ms: u64| {
+            let mut s = sample(t, ms, 987654321, 0);
+            s.stream.seek_epoch = 33;
+            s
+        };
+        let mut run = OutputRun::new(event(250));
+        assert!(trace
+            .line(None, Some(run.trace_point()), run.last.at)
+            .is_none());
+        let line = trace_step(&mut trace, &mut run, event(500)).unwrap();
+        assert_eq!(
+            line,
+            format!(
+                "output run={} seek_epoch=33 rate=96000 submitted=48000 tail=0 latency=2048 age_us=1250 dt_us=250000 dframes=24000 span_us=250000 first=1 crossed=0",
+                run.id
+            )
+        );
+        let mut emitted = Vec::new();
+        for ms in (750..=10_000).step_by(250) {
+            if let Some(line) = trace_step(&mut trace, &mut run, event(ms)) {
+                assert!(line.ends_with("first=0 crossed=0"));
+                emitted.push(ms);
+            }
+            assert!(trace_step(&mut trace, &mut run, event(ms)).is_none());
+        }
+        assert_eq!(emitted, [1250, 3250, 6250]);
+    }
+
+    #[test]
+    fn gapless_output_trace_crossing_needs_a_new_claimed_tail() {
+        let t = Instant::now();
+        let mut trace = ProgressTrace::default();
+        let mut run = OutputRun::new(sample(t, 10, 51, 0));
+        let mut step = |ms: u64, item: u64, tail: u64| {
+            trace_step(&mut trace, &mut run, sample(t, ms, item, tail * 96))
+        };
+        assert!(step(250, 51, 0).is_some());
+        assert!(step(500, 51, 400).is_none()); // old queue item still observed
+        let late = step(650, 52, 400).unwrap();
+        assert!(late.contains("tail=38400 ") && late.ends_with("first=0 crossed=1"));
+        assert!(step(700, 53, 400).is_none()); // same tail cannot be reused
+        let early = step(800, 53, 750).unwrap();
+        assert!(early.contains("tail=72000 ") && early.ends_with("first=0 crossed=1"));
+        assert!(step(900, 53, 750).is_none());
+    }
+
+    #[test]
+    fn gapless_output_trace_restoring_an_old_tail_is_not_a_crossing() {
+        let (mut sm, proof, resumed) = paused_engine();
+        let (first, last) = resume_samples(&mut sm, proof, resumed);
+        let mut run = OutputRun::new(first);
+        run.accept(last);
+        let before = run.trace_point();
+        sm.progress = Some(run);
+        assert!(sm.resume_proof(proof, resumed, last.at).is_some());
+        let mut trace = ProgressTrace::default();
+        let run = sm.progress.as_mut().unwrap();
+        assert!(trace
+            .line(Some(before), Some(run.trace_point()), last.at)
+            .is_none());
+        let next = Sample {
+            at: last.at + millis(1000),
+            submitted: last.submitted + 48000,
+            ..last
+        };
+        let line = trace_step(&mut trace, run, next).unwrap();
+        assert!(line.ends_with("first=0 crossed=0"));
+    }
+
+    #[test]
+    fn gapless_output_trace_rejects_discontinuity_stale_and_unadvanced_data() {
+        let t = Instant::now();
+        let mut trace = ProgressTrace::default();
+        let mut run = OutputRun::new(sample(t, 10, 51, 0));
+        let mut changed = sample(t, 250, 51, 0);
+        changed.stream.seek_epoch = 4;
+        assert!(trace_step(&mut trace, &mut run, changed).is_none());
+        let before = run.trace_point();
+        let mut next = sample(t, 500, 51, 0);
+        next.stream = changed.stream;
+        run.accept(next);
+        let after = run.trace_point();
+        for now in [next.at - millis(1), next.at + MAX_AGE + millis(1)] {
+            assert!(trace.line(Some(before), Some(after), now).is_none());
+        }
+        assert!(trace.line(Some(after), Some(after), next.at).is_none());
+        assert!(trace_step(&mut trace, &mut run, changed).is_none());
+        assert_eq!(trace.lines, 0);
+    }
+
+    #[test]
+    fn gapless_output_trace_rate_limits_repeated_restarts_per_connection() {
+        let t = Instant::now();
+        let mut trace = ProgressTrace::default();
+        let mut restart = |ms: u64| {
+            let mut run = OutputRun::new(sample(t, ms, 51, 0));
+            trace_step(&mut trace, &mut run, sample(t, ms + 100, 51, 0))
+        };
+        for i in 0..20 {
+            assert_eq!(restart(1 + i * 200).is_some(), i < 16);
+        }
+        assert!(restart(10_001).is_some());
     }
 
     #[test]

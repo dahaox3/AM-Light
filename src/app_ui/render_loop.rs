@@ -1,5 +1,28 @@
 use super::*;
-use crate::plugins::lyrics_webview::{WebViewBounds, FOLIA_WEBVIEW_PLUGIN_ID};
+use crate::plugins::lyrics_webview::{unix_now_ms, WebViewBounds, FOLIA_WEBVIEW_PLUGIN_ID};
+
+// Pair the timestamp with the position read, before layout, artwork and D2D
+// work. The bridge uses the same instant for its clock and AMT1 frame.
+#[derive(Clone, Copy)]
+struct WebViewPlayheadSample {
+    position_sec: f64,
+    playing: bool,
+    unix_ms: f64,
+}
+
+impl WebViewPlayheadSample {
+    fn at(state: &SmtcState, unix_ms: f64) -> Self {
+        Self { position_sec: state.position_sec, playing: state.status == "Playing", unix_ms }
+    }
+
+    fn refresh(self, state: &SmtcState, jumped: bool, now: impl FnOnce() -> f64) -> Self {
+        if jumped || self.position_sec != state.position_sec || self.playing != (state.status == "Playing") {
+            Self::at(state, now())
+        } else {
+            self
+        }
+    }
+}
 
 fn webview_track_identity(track: &SmtcState, backend: PlaybackBackend) -> (String, Option<&str>) {
     let catalog_id = track.adam_id.as_deref().map(str::trim).filter(|id| {
@@ -38,7 +61,7 @@ fn installed_webview_spec(
     })
 }
 
-fn webview_stage_bounds(
+pub(super) fn webview_stage_bounds(
     rect: RectF,
     scale: f32,
     client_px: (u32, u32),
@@ -87,6 +110,23 @@ impl AppUi {
         self.show_lyrics_overlay && !self.minimal_mode && !self.bili_video_stage.open
     }
 
+    fn apply_webview_fullscreen_request(&mut self, enter: bool) -> bool {
+        // The owner may have already changed modes since the native key event.
+        if !self.show_lyrics_overlay || enter == self.is_window_fullscreen {
+            return false;
+        }
+        if enter && (!self.webview_stage_requested()
+            || self.webview_last_plugin_id != FOLIA_WEBVIEW_PLUGIN_ID
+            || self.lyrics_open_spring.value < 0.996
+            || self.is_window_minimized || !self.is_window_focused
+            || self.recording_global_hotkey.is_some()
+            || self.webview_covered_by_modal() || self.draws_context_menu())
+        {
+            return false;
+        }
+        self.toggle_fullscreen_from_shortcut()
+    }
+
     fn webview_covered_by_modal(&self) -> bool {
         // Only surfaces drawn above the expanded sheet may suppress its HWND.
         // Home and settings popovers can remain open underneath the sheet.
@@ -111,9 +151,30 @@ impl AppUi {
         self.plugins_ui.plugins.iter().find(|p| p.id == plugin_id).and_then(installed_webview_spec)
     }
 
-    fn webview_lyrics_key(&self, lyrics_key: &str) -> String {
+    fn webview_lyrics_key(&self, lyrics_key: &str, prefer_simplified: bool) -> String {
         // Re-matching, editing timing or changing provider can keep the line count.
-        format!("{lyrics_key}:{}", self.current_lyrics_rev)
+        // Completing a failed lookup can leave the same revision and no lines.
+        // Publish the terminal empty document in that case as well.
+        let pending = self.current_lyrics.is_none() && self.lyrics_loading;
+        format!("{lyrics_key}:{}:{}:{}", self.current_lyrics_rev, u8::from(pending), u8::from(prefer_simplified))
+    }
+
+    pub(in crate::app_ui) fn collect_folia_display(&mut self) {
+        // Called before both a normal frame and session retirement. A close
+        // must save pending preferences without draining any playback commands.
+        let mut changed = false;
+        if let Some(display) = self.lyrics_webview_host.take_folia_display() {
+            if self.settings.folia_display != display {
+                self.settings.folia_display = display;
+                changed = true;
+            }
+        }
+        if let Some(enabled) = self.lyrics_webview_host.take_folia_handwriting() {
+            changed |= self.apply_folia_handwriting(FOLIA_WEBVIEW_PLUGIN_ID, enabled);
+        }
+        if changed {
+            self.save_settings();
+        }
     }
 
     fn apply_folia_handwriting(&mut self, plugin_id: &str, enabled: bool) -> bool {
@@ -122,7 +183,6 @@ impl AppUi {
         }
         self.settings.folia_handwriting = enabled;
         self.webview_last_clock_push = None;
-        self.save_settings();
         true
     }
 
@@ -186,12 +246,21 @@ impl AppUi {
         self.seen_toggle_ids_this_frame.clear();
         self.hover_card_seen_this_frame = false;
         self.check_sleep_timer_tick();
-        if self.lyrics_webview_host.take_fullscreen_exit()
-            && self.show_lyrics_overlay && self.is_window_fullscreen
-        {
-            self.set_fullscreen_mode(false);
+        if let Some(enter) = self.lyrics_webview_host.take_fullscreen_request() {
+            self.apply_webview_fullscreen_request(enter);
         }
         self.sync_fullscreen_eligibility();
+        // F11/Esc can originate inside this very frame. Rendering now would
+        // resize the lyrics HWND to the old client area with the new insets.
+        // Keep the last presented image until the owner's WM_SIZE. A lost
+        // window message must never block future draws.
+        if let Some(queued) = self.fullscreen_geometry_pending {
+            if queued.elapsed() < std::time::Duration::from_millis(250) {
+                self.live.hint = live_hint;
+                return;
+            }
+            self.fullscreen_geometry_pending = None;
+        }
         let layout_safe = self.plugins_ui.effective_safe_mode().bypass_third_party_plugins;
         if self.ui_layout.poll_hot_reload(layout_safe) {
             self.plugins_ui.bump_rev();
@@ -1253,6 +1322,11 @@ impl AppUi {
             }
         }
 
+        let webview_sample = (lyr_open_t > 0.004
+            && matches!(&self.settings.lyrics_view_engine,
+                crate::plugins::lyrics_canvas::LyricsViewEngine::WebView { plugin_id }
+                    if plugin_id == FOLIA_WEBVIEW_PLUGIN_ID))
+            .then(|| WebViewPlayheadSample::at(&self.smtc, unix_now_ms()));
         self.sync_desktop_lyrics();
 
         // Critically-damped 2nd-order smooth inertial scroll for main content, sidebar, queue popover & Listen Together modal
@@ -1572,7 +1646,13 @@ impl AppUi {
         self.step_player_fx(r, anim_dt);
 
         // Pre-compute layout geometry needed by R4 Cadence Alignment & Dirty-Rect Plan
-        let on_visualizer_page = self.route == PageRoute::Visualizer && !self.show_lyrics_overlay;
+        if self.discard_stale_inspector_freeze() {
+            self.update_viz_subscription();
+        }
+        let on_visualizer_page = self.visualizer_page_visible();
+        let frozen_inspector = on_visualizer_page && self.inspector_frozen();
+        let had_sidebar_eq = self.last_sidebar_eq_rect.is_some();
+        let use_live_icon_fft = self.wants_icon_fft();
         let viz_fullscreen = on_visualizer_page && self.is_window_fullscreen;
         let flush_window_edges = self.is_window_maximized || self.is_window_fullscreen;
         let sb_open_t = self.sidebar_open_spring.value.clamp(0.0, 1.0);
@@ -1706,11 +1786,6 @@ impl AppUi {
         // Sample full WASAPI audio visualizer on Visualizer page, or ultra-lightweight 512-pt FFT
         // when playing with「实时频谱播放图标」enabled. On settled Home, align EQ stepping cleanly
         // with `motion_art.active_cadence_ms()` so EQ never triggers out-of-phase full redraws!
-        let use_live_icon_fft = !on_visualizer_page
-            && is_playing_now
-            && self.settings.live_eq_icon_spectrum
-            && !self.settings.reduce_motion
-            && !self.show_lyrics_overlay;
         let sidebar_eq_visible = !is_narrow
             && sb_open_t > 0.003
             && self.settings.live_eq_icon_spectrum
@@ -1731,7 +1806,9 @@ impl AppUi {
             eq_visible && self.home_eq_cadence_accum_sec >= cadence_sec
         };
 
-        if should_step_eq {
+        if frozen_inspector && !use_live_icon_fft {
+            self.eq_bars_smooth = [0.0; 5];
+        } else if should_step_eq && !self.minimal_mode {
             let eq_dt = if was_settled_home_candidate {
                 self.home_eq_cadence_accum_sec.clamp(0.001, 0.12)
             } else {
@@ -1739,7 +1816,7 @@ impl AppUi {
             };
             self.home_eq_cadence_accum_sec = 0.0;
             let prev_eq = self.eq_bars_smooth;
-            if on_visualizer_page {
+            if on_visualizer_page && !frozen_inspector {
                 self.latest_viz_snap = audio_viz::sample_live_visualizer(eq_dt);
                 self.viz_state
                     .step_active(&self.latest_viz_snap, eq_dt, self.settings.reduce_motion);
@@ -2129,6 +2206,7 @@ impl AppUi {
                 backdrop_off,
                 1.0,
                 lyrics_motion_frame.as_ref(),
+                webview_sample,
             );
             let fullscreen_webview = self.is_window_fullscreen && self.lyrics_webview_host.is_mounted();
             if !fullscreen_webview {
@@ -2670,6 +2748,7 @@ impl AppUi {
             sb_open_t
         };
         let need_live_backdrop = surface_style.uses_live_backdrop();
+        let folia_bar = self.folia_bar_in_flight();
         let chrome_hud_alpha = if viz_fullscreen {
             self.immersive_viz_hud_alpha.clamp(0.0, 1.0)
         } else {
@@ -2779,8 +2858,8 @@ impl AppUi {
                 self.draw_collapsed_detail_title(r, content_area, hit_len_before_chrome);
             }
             if compact && !viz_fullscreen {
-                self.draw_compact_dock(r, win_rect);
-            } else {
+                self.draw_compact_dock(r, win_rect, folia_bar);
+            } else if !folia_bar {
                 self.draw_floating_mini_player(r, content_area);
             }
             // Gate invisible/nearly-hidden floating chrome hit regions in fullscreen Visualizer!
@@ -2821,6 +2900,10 @@ impl AppUi {
                 (self.mouse_pos, self.mouse_down) = bg_real_mouse;
             }
             self.drawing_sidebar = false;
+        }
+        if frozen_inspector && had_sidebar_eq != self.last_sidebar_eq_rect.is_some() {
+            // A drawer or resize can reveal the only remaining live consumer.
+            self.update_viz_subscription();
         }
 
         if self.show_sidebar_footer_popover || self.sidebar_footer_popover_t > 0.008 {
@@ -2910,10 +2993,13 @@ impl AppUi {
         } else {
             self.local_batch.playlist_menu_rect = RectF::default();
         }
-        if self.context_menu.is_some()
+        let moving_lyrics_menu = folia_bar
+            && self.context_menu.as_ref().or(self.closing_context_menu.as_ref())
+                .is_some_and(|cm| cm.from_lyrics);
+        if !moving_lyrics_menu && (self.context_menu.is_some()
             || (self.closing_context_menu.is_some()
                 && (self.context_menu_open_spring.value > 0.012
-                    || self.context_menu_anim_t > 0.008))
+                    || self.context_menu_anim_t > 0.008)))
         {
             self.draw_context_menu(r, win_rect);
         }
@@ -2949,7 +3035,7 @@ impl AppUi {
         // the page, and the rest of the page comes last. Closing takes the same way back. Without a
         // bar the page fades in over the blurred window.
         if lyr_open_t > 0.004 {
-            let bar = self.player_fx.bar_slot.filter(|_| !self.settings.reduce_motion);
+            let bar = self.player_fx.bar_slot.filter(|_| !self.settings.reduce_motion && !folia_bar);
             let grown = self.player_fx.grown;
             let ease_t = lyr_open_t.clamp(0.0, 1.0);
             let ease_alpha = ease_t * ease_t * (3.0 - 2.0 * ease_t);
@@ -2985,7 +3071,7 @@ impl AppUi {
                 let prev_r_light = r.is_light_mode();
                 r.set_light_mode(false);
                 let bar_cover = self.player_fx.cover_slot.filter(|_| {
-                    bar.is_some()
+                    !folia_bar && bar.is_some()
                         && (lyrics_motion_frame.is_some()
                             || art_key
                                 .as_deref()
@@ -3001,6 +3087,7 @@ impl AppUi {
                         glass_off,
                         1.0,
                         lyrics_motion_frame.as_ref(),
+                        webview_sample,
                     );
                     if let Some(bar) = bar {
                         if matches!(
@@ -3037,6 +3124,7 @@ impl AppUi {
                         glass_off,
                         ease_alpha,
                         lyrics_motion_frame.as_ref(),
+                        webview_sample,
                     );
                 }
                 self.player_fx.cover_away = bar_cover.and_then(|bar| {
@@ -3044,6 +3132,14 @@ impl AppUi {
                 });
                 self.lyrics_view.hold_cover(false);
                 r.set_light_mode(prev_r_light);
+            }
+            // Composite the moving player once, at device resolution. It belongs
+            // to neither the outgoing page nor the blurred, transformed sheet.
+            if folia_bar && !self.is_window_fullscreen && self.webview_fallback_notified.is_none() {
+                self.draw_folia_player_transition(r, win_rect, mini_pill, compact, glass_off);
+                if moving_lyrics_menu && self.draws_context_menu() {
+                    self.draw_context_menu(r, win_rect);
+                }
             }
         }
 
@@ -3347,6 +3443,7 @@ impl AppUi {
             || !self.webview_last_cover_url.is_empty()
             || self.webview_last_theme_fp != 0
         {
+            self.collect_folia_display();
             self.lyrics_webview_host.unmount();
             self.webview_last_plugin_id.clear();
             self.webview_last_track_key.clear();
@@ -3367,6 +3464,25 @@ impl AppUi {
         self.webview_last_audio_push = None;
     }
 
+    fn folia_bar_in_flight(&self) -> bool {
+        let t = self.lyrics_open_spring.value;
+        !self.settings.reduce_motion && t > 0.004 && t < 0.996 && self.folia_bar_available()
+    }
+
+    pub(in crate::app_ui) fn folia_bar_available(&self) -> bool {
+        use crate::plugins::lyrics_canvas::LyricsViewEngine;
+        if self.webview_fallback_notified.is_some()
+            || !matches!(&self.settings.lyrics_view_engine,
+                LyricsViewEngine::WebView { plugin_id } if plugin_id == FOLIA_WEBVIEW_PLUGIN_ID)
+        {
+            return false;
+        }
+        let policy = self.plugins_ui.effective_safe_mode();
+        !policy.bypass_custom_lyrics_pages && !policy.bypass_third_party_plugins
+            && ((!self.plugins_ui.loaded_once && self.plugins_ui.scanning)
+                || self.webview_spec_for_stage(FOLIA_WEBVIEW_PLUGIN_ID).is_some())
+    }
+
     fn draw_webview_chrome(
         &mut self,
         r: &mut D2DRenderer,
@@ -3376,6 +3492,8 @@ impl AppUi {
         sheet_alpha: f32,
     ) {
         if !self.is_window_fullscreen {
+            let folia = self.folia_bar_available();
+            let detached = folia && self.folia_bar_in_flight();
             self.lyrics_view.draw_custom_stage_chrome(
                 r,
                 rect,
@@ -3391,6 +3509,8 @@ impl AppUi {
                 self.settings.reduce_motion,
                 glass_off,
                 sheet_alpha,
+                detached,
+                folia,
             );
         }
     }
@@ -3405,10 +3525,11 @@ impl AppUi {
         glass_off: bool,
         sheet_alpha: f32,
         motion_frame: Option<&motion_art::MotionFrameSnapshot>,
+        webview_sample: Option<WebViewPlayheadSample>,
     ) {
         use crate::plugins::lyrics_canvas::{
-            on_render_webview_stage, CanvasStageInput, LyricsViewEngine, WebViewStageOutcome,
-            WebViewStageRenderContext,
+            draw_webview_stage_backdrop, on_render_webview_stage, CanvasStageInput,
+            LyricsViewEngine, WebViewStageRenderContext,
         };
         let sm_policy = self.plugins_ui.effective_safe_mode();
         let safe_mode = sm_policy.bypass_custom_lyrics_pages || sm_policy.bypass_third_party_plugins;
@@ -3475,6 +3596,8 @@ impl AppUi {
                         self.settings.reduce_motion,
                         glass_off,
                         sheet_alpha,
+                        false,
+                        false,
                     );
                     return;
                 }
@@ -3488,13 +3611,15 @@ impl AppUi {
                     if self.webview_fallback_notified.is_none() {
                         // The native sheet still animates closed after destroying its
                         // child. Avoid warming the entire built-in lyrics renderer here.
-                        r.fill_rect(rect, Color::rgb(19, 19, 22));
+                        draw_webview_stage_backdrop(r, rect);
                         self.draw_webview_chrome(r, rect, art_key, glass_off, sheet_alpha);
                         self.lyrics_view.clear_custom_stage_chrome_hits();
                         return;
                     }
                 } else if self.webview_fallback_notified.as_deref() != Some(plugin_id.as_str()) {
-                    let frame_ms = crate::plugins::lyrics_webview::unix_now_ms();
+                    let mut sample = webview_sample
+                        .map(|s| s.refresh(&self.smtc, false, unix_now_ms))
+                        .unwrap_or_else(|| WebViewPlayheadSample::at(&self.smtc, unix_now_ms()));
                     let spec = self.webview_spec_for_stage(&plugin_id);
                     if let Some(spec) = spec {
                         let bounds = webview_stage_bounds(
@@ -3505,21 +3630,24 @@ impl AppUi {
                         );
                         let switching_plugin = self.webview_last_plugin_id != plugin_id
                             || !self.lyrics_webview_host.can_reuse(self.wake_hwnd as isize, &spec);
-                        let mount_state = self.lyrics_webview_host.mount(
+                        self.collect_folia_display();
+                        let mount_state = self.lyrics_webview_host.mount_with_display(
                             self.wake_hwnd as isize,
                             bounds,
                             spec,
                             safe_mode,
+                            &self.settings.folia_display,
+                            self.is_window_fullscreen,
                         );
                         match mount_state {
                             WebViewMountState::Mounting { .. }
                             | WebViewMountState::Mounted { .. } => {
-                                self.lyrics_webview_host.set_fullscreen(self.is_window_fullscreen);
                                 let is_mounted =
                                     matches!(mount_state, WebViewMountState::Mounted { .. });
                                 if switching_plugin {
                                     self.webview_last_plugin_id = plugin_id.clone();
                                     self.webview_fallback_notified = None;
+                                    self.update_viz_subscription();
                                     self.reset_webview_push_cache();
                                 }
                                 let modal_visible = self.webview_covered_by_modal();
@@ -3540,10 +3668,11 @@ impl AppUi {
 
                                 // Drain only the mounted session. A seek invalidates both push
                                 // timers, so capture the new position before sending either frame.
-                                let pre_command_pos = self.smtc.position_sec;
-                                let pre_command_playing = self.smtc.status == "Playing";
                                 let mut handwriting = None;
                                 for cmd in self.lyrics_webview_host.drain_commands() {
+                                    // A seek to the same position still replaces the sample.
+                                    let jumped = matches!(&cmd, WebViewLyricsCommand::Next
+                                        | WebViewLyricsCommand::Prev | WebViewLyricsCommand::SeekMs(_));
                                     match cmd {
                                         WebViewLyricsCommand::FoliaHandwriting(enabled) => {
                                             handwriting = Some(enabled);
@@ -3581,17 +3710,12 @@ impl AppUi {
                                             }
                                         }
                                     }
+                                    sample = sample.refresh(&self.smtc, jumped, unix_now_ms);
                                 }
-                                if let Some(enabled) = handwriting {
-                                    self.apply_folia_handwriting(&plugin_id, enabled);
+                                let sampled_ms = sample.unix_ms;
+                                if handwriting.is_some_and(|enabled| self.apply_folia_handwriting(&plugin_id, enabled)) {
+                                    self.save_settings();
                                 }
-                                let sampled_ms = if self.smtc.position_sec != pre_command_pos
-                                    || (self.smtc.status == "Playing") != pre_command_playing
-                                {
-                                    crate::plugins::lyrics_webview::unix_now_ms()
-                                } else {
-                                    frame_ms
-                                };
                                 let synced_pos = self.lyrics_view
                                     .prepare_custom_stage_frame(&self.smtc, lyr_key, rect);
 
@@ -3631,7 +3755,12 @@ impl AppUi {
                                         });
                                     }
                                 }
-                                let lyr_fp = self.webview_lyrics_key(lyr_key);
+                                // The source document doesn't change when the display
+                                // language or duplicate-translation preference changes.
+                                let prefer_simplified = plugin_id == FOLIA_WEBVIEW_PLUGIN_ID
+                                    && self.settings.lyrics_auto_hide_trad_zh_translation
+                                    && crate::i18n::active_resolved_language() == crate::i18n::ResolvedLang::ZhCn;
+                                let lyr_fp = self.webview_lyrics_key(lyr_key, prefer_simplified);
                                 if self.webview_last_lyrics_key != lyr_fp {
                                     self.webview_last_lyrics_key = lyr_fp;
                                     if let Some(ref parsed) = self.current_lyrics {
@@ -3641,10 +3770,12 @@ impl AppUi {
                                                 self.smtc.position_sec * 1000.0, synced_pos * 1000.0,
                                                 self.lyrics_view.sync_offset_sec * 1000.0));
                                         }
-                                        self.lyrics_webview_host.push_lyrics(parsed);
+                                        self.lyrics_webview_host.push_lyrics_for_display(parsed, prefer_simplified);
                                     } else {
-                                        self.lyrics_webview_host
-                                            .push_lyrics_payload(&WebViewLyricsPayload::default());
+                                        self.lyrics_webview_host.push_lyrics_payload(&WebViewLyricsPayload {
+                                            loading: plugin_id == FOLIA_WEBVIEW_PLUGIN_ID && self.lyrics_loading,
+                                            ..Default::default()
+                                        });
                                     }
                                 }
                                 let theme_st = WebViewThemeState::from_current_theme();
@@ -3665,16 +3796,20 @@ impl AppUi {
                                     })
                                 {
                                     self.webview_last_audio_push = Some(now);
-                                    let viz_frame = audio_viz::get_latest_viz_frame();
+                                    let viz_frame = if is_playing {
+                                        audio_viz::get_latest_viz_frame()
+                                    } else {
+                                        audio_viz::AudioVizFrame::default()
+                                    };
                                     let _ = self.lyrics_webview_host.push_viz_frame_at(
                                         &viz_frame,
                                         sampled_ms,
                                         is_playing,
                                         synced_pos.max(0.0) * 1000.0,
                                         self.smtc.duration_sec.max(0.0) * 1000.0,
-                                        self.latest_viz_snap.estimated_bpm,
-                                        self.latest_viz_snap.beat_phase,
-                                        self.latest_viz_snap.chorus_intensity,
+                                        0.0, // the light meter does not infer tempo or chorus
+                                        0.0,
+                                        0.0,
                                     );
                                 }
                                 let rate = if self.effective_playing_backend().uses_native_stream_player() {
@@ -3721,16 +3856,7 @@ impl AppUi {
                                 };
                                 // Always retain an opaque frame behind the child, including in
                                 // fullscreen. HWND visibility and composition are asynchronous.
-                                if plugin_id == FOLIA_WEBVIEW_PLUGIN_ID && !is_mounted {
-                                    let palette = art_key.and_then(|key| r.get_artwork_palette(key))
-                                        .unwrap_or(self.lyrics_view.smooth_palette);
-                                    crate::plugins::lyrics_canvas::draw_pending_folia(
-                                        r, rect, self.current_lyrics.as_ref(), synced_pos,
-                                        self.lyrics_view.effective_show_translation(), &palette,
-                                    );
-                                } else {
-                                    let _ = on_render_webview_stage(r, &ctx);
-                                }
+                                on_render_webview_stage(r, &ctx);
                                 // prepare_custom_stage_frame cleared all chrome hit zones.
                                 // Moving the mouse must not restore them in fullscreen.
                                 self.draw_webview_chrome(r, rect, art_key, glass_off, sheet_alpha);
@@ -3744,6 +3870,7 @@ impl AppUi {
                                         != Some(plugin_id.as_str())
                                 {
                                     self.webview_fallback_notified = Some(plugin_id.clone());
+                                    self.update_viz_subscription();
                                     self.set_banner(reason, false);
                                 }
                             }
@@ -3752,11 +3879,22 @@ impl AppUi {
                                 self.webview_last_plugin_id.clear();
                             }
                         }
-                    } else if self.lyrics_webview_host.is_mounted() {
+                    } else {
                         self.unmount_lyrics_webview();
+                        // During the initial asynchronous scan an empty registry is provisional.
+                        // Once discovery finishes a missing or disabled plugin falls back below.
+                        if plugin_id == FOLIA_WEBVIEW_PLUGIN_ID
+                            && !safe_mode
+                            && self.plugins_ui.scanning
+                            && !self.plugins_ui.loaded_once
+                        {
+                            self.lyrics_view.prepare_custom_stage_frame(&self.smtc, lyr_key, rect);
+                            draw_webview_stage_backdrop(r, rect);
+                            self.draw_webview_chrome(r, rect, art_key, glass_off, sheet_alpha);
+                            return;
+                        }
                     }
                 }
-                let _ = (WebViewStageOutcome::FallbackToBuiltin, on_render_webview_stage);
             }
         }
 
@@ -3816,6 +3954,296 @@ fn webview_overlay_video_and_minimal_mode_release_the_child_before_early_returns
     }
     ui.show_lyrics_overlay = false;
     assert!(!ui.webview_stage_requested());
+}
+
+#[cfg(test)]
+#[test]
+fn webview_overlay_folia_bar_motion_is_limited_to_folia_and_the_open_interval() {
+    use crate::plugins::lyrics_canvas::LyricsViewEngine;
+    let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("folia_bar_gate");
+    let mut ui = AppUi::new(0);
+    ui.plugins_ui.safe_mode_override = Some(crate::plugins::SafeModePolicy::inactive());
+    ui.plugins_ui.scanning = true;
+    ui.plugins_ui.loaded_once = false;
+    ui.settings.lyrics_view_engine = LyricsViewEngine::WebView {
+        plugin_id: FOLIA_WEBVIEW_PLUGIN_ID.into(),
+    };
+    ui.settings.reduce_motion = false;
+    for open in [true, false] {
+        ui.show_lyrics_overlay = open;
+        for t in [0.0, 0.004, 0.01, 0.49, 0.98, 0.996, 1.0] {
+            ui.lyrics_open_spring.snap(t);
+            assert_eq!(ui.folia_bar_in_flight(), t > 0.004 && t < 0.996);
+        }
+    }
+    ui.lyrics_open_spring.snap(0.5);
+    ui.settings.reduce_motion = true;
+    assert!(!ui.folia_bar_in_flight());
+    ui.settings.reduce_motion = false;
+    ui.webview_fallback_notified = Some(FOLIA_WEBVIEW_PLUGIN_ID.into());
+    assert!(!ui.folia_bar_in_flight());
+    ui.webview_fallback_notified = None;
+    ui.plugins_ui.loaded_once = true;
+    ui.plugins_ui.scanning = false;
+    assert!(!ui.folia_bar_in_flight());
+    ui.plugins_ui.loaded_once = false;
+    ui.plugins_ui.scanning = true;
+    ui.settings.lyrics_view_engine = LyricsViewEngine::WebView { plugin_id: "other".into() };
+    assert!(!ui.folia_bar_in_flight());
+    ui.settings.lyrics_view_engine = LyricsViewEngine::Builtin;
+    assert!(!ui.folia_bar_in_flight());
+}
+
+#[cfg(test)]
+#[test]
+fn webview_overlay_folia_bar_single_foreground_reverses_with_hit_targets() {
+    use super::tests::{create_offscreen_test_renderer, destroy_offscreen_test_window};
+    use crate::plugins::lyrics_canvas::LyricsViewEngine;
+    let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("folia_bar_hits");
+    let (hwnd, com, mut r) = create_offscreen_test_renderer(windows::core::w!("FoliaBarHits"));
+    let mut ui = AppUi::new(0);
+    ui.plugins_ui.safe_mode_override = Some(crate::plugins::SafeModePolicy::inactive());
+    ui.plugins_ui.scanning = true;
+    ui.plugins_ui.loaded_once = false;
+    ui.settings.reduce_motion = false;
+    ui.settings.lyrics_view_engine = LyricsViewEngine::WebView {
+        plugin_id: FOLIA_WEBVIEW_PLUGIN_ID.into(),
+    };
+    ui.smtc.title = "Synthetic title to check a moving player".into();
+    ui.smtc.artist = "Studio".into();
+    ui.smtc.duration_sec = 240.0;
+    ui.smtc.position_sec = 30.0;
+    for (width, scale, compact) in [(420.0, 1.0, true), (960.0, 2.25, false)] {
+        let win = RectF::new(0.0, 0.0, width, 600.0);
+        let mini = RectF::new(176.0, 524.0, 760.0, 62.0);
+        r.resize((width * scale) as u32, (win.h * scale) as u32, scale);
+        for t in [0.03, 0.5, 0.76, 0.88, 0.98] {
+            let mut forward = None;
+            let mut bubble = None;
+            let mut artwork = None;
+            for open in [true, false, true] {
+                ui.show_lyrics_overlay = open;
+                ui.lyrics_open_spring.snap(t);
+                ui.player_fx.grown = t;
+                ui.hit_regions.clear();
+                ui.lyrics_view.clear_custom_stage_chrome_hits();
+                r.begin_draw(Color::rgba(0, 0, 0, 0.0));
+                ui.draw_lyrics_overlay_surface(&mut r, win, None, "fixture", true, 1.0, None, None);
+                // Only the page and its top chrome were drawn to the sheet.
+                assert!(!ui.lyrics_view.hit_zones.iter()
+                    .any(|z| matches!(z.action, LyricsHitAction::TogglePlayPause)));
+                ui.draw_folia_player_transition(&mut r, win, mini, compact, true);
+                r.end_draw_and_present(false);
+                assert!(!ui.lyrics_webview_host.is_mounted());
+                if open {
+                    let mut keys = ui.lyrics_view.hit_zones.iter().filter(|z|
+                        z.rect.y > win.center_y() && z.rect.w < 36.0 && matches!(z.action, LyricsHitAction::CloseLyrics));
+                    let key = keys.next().expect("the bottom Lyrics key stays visible").rect;
+                    assert!(keys.next().is_none());
+                    assert_eq!(*bubble.get_or_insert(key), key);
+                    assert!(matches!(
+                        ui.lyrics_view.hit_test_click(key.center_x(), key.center_y()),
+                        Some(LyricsHitAction::CloseLyrics)
+                    ));
+                    let mut covers = ui.lyrics_view.hit_zones.iter().filter(|z|
+                        z.rect.y > win.center_y() && z.rect.w >= 38.0 && matches!(z.action, LyricsHitAction::CloseLyrics));
+                    let cover = covers.next().unwrap().rect;
+                    assert!(covers.next().is_none());
+                    assert_eq!(*artwork.get_or_insert(cover), cover);
+                    for y in [cover.y + 1.0, cover.center_y(), cover.bottom() - 0.5] {
+                        assert!(matches!(
+                            ui.lyrics_view.hit_test_click(cover.center_x(), y),
+                            Some(LyricsHitAction::CloseLyrics)
+                        ));
+                    }
+                    let mut plays = ui.lyrics_view.hit_zones.iter()
+                        .filter(|z| matches!(z.action, LyricsHitAction::TogglePlayPause));
+                    let play = plays.next().unwrap().rect;
+                    assert!(plays.next().is_none());
+                    assert_eq!(*forward.get_or_insert(play), play);
+                    assert!(matches!(
+                        ui.lyrics_view.hit_test_click(play.center_x(), play.center_y()),
+                        Some(LyricsHitAction::TogglePlayPause)
+                    ));
+                    let line = ui.lyrics_view.progress_bar_rect;
+                    assert!(matches!(
+                        ui.lyrics_view.hit_test_click(line.center_x(), line.center_y()),
+                        Some(LyricsHitAction::ScrubProgressBar(_))
+                    ));
+                    let dots = ui.lyrics_view.last_draw_dots_btn_rect;
+                    if t > 0.9 {
+                        assert!(matches!(
+                            ui.lyrics_view.hit_test_click(dots.center_x(), dots.center_y()),
+                            Some(LyricsHitAction::OpenMoreMenu(_))
+                        ));
+                    } else if t < 0.5 {
+                        assert_eq!(dots, RectF::default());
+                    }
+                } else {
+                    assert!(ui.lyrics_view.hit_zones.is_empty());
+                    for key in [bubble.unwrap(), artwork.unwrap()] {
+                        let hit = ui.hit_regions.iter().rev()
+                            .find(|z| z.rect.contains(key.center_x(), key.center_y())).unwrap();
+                        assert_eq!(hit.rect, key);
+                        assert!(matches!(hit.action, UiAction::ToggleLyricsOverlay));
+                    }
+                    let mut plays = ui.hit_regions.iter()
+                        .filter(|z| matches!(z.action, UiAction::TogglePlayPause));
+                    assert_eq!(Some(plays.next().unwrap().rect), forward);
+                    assert!(plays.next().is_none());
+                    assert!(ui.hit_regions.iter().any(|z| matches!(z.action, UiAction::ScrubMiniPlayerSeek(_))));
+                }
+            }
+        }
+        ui.show_lyrics_overlay = true;
+        ui.lyrics_open_spring.snap(1.0);
+        ui.settings.reduce_motion = true;
+        r.begin_draw(Color::rgba(0, 0, 0, 0.0));
+        ui.draw_lyrics_overlay_surface(&mut r, win, None, "fixture", true, 1.0, None, None);
+        r.end_draw_and_present(false);
+        let target = crate::lyrics_view::custom_bottom_bar_rect(win);
+        let y = target.center_y();
+        let hit = |ui: &mut AppUi, right: f32| ui.lyrics_view.hit_test_click(target.right() - right, y);
+        assert!(matches!(hit(&mut ui, 142.0), Some(LyricsHitAction::OpenTranslationMenu(_))));
+        assert!(matches!(hit(&mut ui, 106.0), Some(LyricsHitAction::CloseLyrics)));
+        assert!(matches!(hit(&mut ui, 70.0), Some(LyricsHitAction::OpenComments)));
+        assert!(matches!(hit(&mut ui, 34.0), Some(LyricsHitAction::OpenMoreMenu(_))));
+        ui.settings.reduce_motion = false;
+    }
+    assert_eq!(r.total_d2d_end_draw_errors(), 0);
+    drop(ui);
+    drop(r);
+    destroy_offscreen_test_window(hwnd, com);
+}
+
+#[cfg(test)]
+#[test]
+fn webview_overlay_folia_bar_cover_hover_and_single_click_beat_the_seek_hotzone() {
+    use super::tests::{create_offscreen_test_renderer, destroy_offscreen_test_window};
+    use crate::plugins::lyrics_canvas::LyricsViewEngine;
+    let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("folia_cover_control");
+    let (hwnd, com, mut r) = create_offscreen_test_renderer(windows::core::w!("FoliaCover"));
+    let (width, height, scale) = (2160, 1350, 2.25);
+    let win = RectF::new(0.0, 0.0, 960.0, 600.0);
+    r.resize(width, height, scale);
+    let key = "fixture://folia/gray";
+    // Simulate an already-visible thumbnail upgraded to a hero. This avoids
+    // sampling two different phases of a brand-new cover's 180 ms fade.
+    for hero in [false, true] {
+        assert!(r.upload_decoded_artwork(key.to_string(), d2d_renderer::DecodedArtworkCpu {
+            width: 128,
+            height: 128,
+            pixels: [128u8, 128, 128, 255].repeat(128 * 128),
+            palette: [Color::rgb(128, 128, 128); 4],
+        }, hero));
+    }
+    let mut ui = AppUi::new(0);
+    ui.plugins_ui.safe_mode_override = Some(crate::plugins::SafeModePolicy::inactive());
+    ui.plugins_ui.scanning = true;
+    ui.plugins_ui.loaded_once = false;
+    ui.settings.lyrics_view_engine = LyricsViewEngine::WebView {
+        plugin_id: FOLIA_WEBVIEW_PLUGIN_ID.into(),
+    };
+    ui.show_lyrics_overlay = true;
+    ui.settings.reduce_motion = true;
+    ui.lyrics_open_spring.snap(1.0);
+    ui.smtc.status = "Paused".into();
+    ui.smtc.duration_sec = 120.0;
+    ui.smtc.position_sec = 45.0;
+    let render = |ui: &mut AppUi, r: &mut D2DRenderer| {
+        r.begin_draw(Color::rgb(19, 19, 22));
+        ui.draw_lyrics_overlay_surface(r, win, Some(key), "fixture", true, 1.0, None, None);
+        r.end_draw_and_present(false);
+        assert!(!ui.lyrics_webview_host.is_mounted());
+        r.readback_backbuffer_bgra().unwrap().2
+    };
+    let idle = render(&mut ui, &mut r);
+    let cover = ui.lyrics_view.hit_zones.iter().find(|z| z.rect.y > win.center_y()
+        && z.rect.w >= 38.0 && matches!(z.action, LyricsHitAction::CloseLyrics)).unwrap().rect;
+    ui.mouse_pos = (cover.center_x(), cover.center_y());
+    let hovered = render(&mut ui, &mut r);
+    let mut darkened = 0;
+    let mut white = 0;
+    for y in ((cover.y + 5.0) * scale) as usize..((cover.bottom() - 5.0) * scale) as usize {
+        for x in ((cover.x + 5.0) * scale) as usize..((cover.right() - 5.0) * scale) as usize {
+            let i = 4 * (y * width as usize + x);
+            if i32::from(idle[i]) - i32::from(hovered[i]) > 20 { darkened += 1; }
+            if hovered[i..i+3].iter().all(|c| *c > 180) { white += 1; }
+        }
+    }
+    assert!(darkened > 500 && white > 15, "cover darkened={darkened}, bright glyph={white}");
+    let (x, y) = (cover.center_x(), cover.bottom() - 0.5);
+    assert!(ui.on_mouse_down(x, y));
+    assert!(ui.show_lyrics_overlay);
+    assert!(ui.active_drag.is_none());
+    assert!(ui.on_mouse_up(x, y));
+    assert!(!ui.show_lyrics_overlay);
+    assert_eq!(ui.smtc.position_sec, 45.0);
+    assert_eq!(r.total_d2d_end_draw_errors(), 0);
+    drop(ui);
+    drop(r);
+    destroy_offscreen_test_window(hwnd, com);
+}
+
+#[cfg(test)]
+#[test]
+fn webview_overlay_folia_first_scan_and_close_keep_the_stage_opaque() {
+    use super::tests::{create_offscreen_test_renderer, destroy_offscreen_test_window};
+    use crate::lyrics::{LyricLine, ParsedLyrics};
+    use crate::plugins::lyrics_canvas::LyricsViewEngine;
+
+    let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("folia_stage");
+    let (hwnd, com, mut r) = create_offscreen_test_renderer(windows::core::w!("FoliaStage"));
+    r.resize(960, 540, 1.0);
+    let rect = RectF::new(0.0, 0.0, 960.0, 540.0);
+    let mut ui = AppUi::new(0);
+    ui.plugins_ui.safe_mode_override = Some(crate::plugins::SafeModePolicy::inactive());
+    ui.plugins_ui.scanning = true;
+    ui.plugins_ui.loaded_once = false;
+    ui.settings.lyrics_view_engine = LyricsViewEngine::WebView {
+        plugin_id: FOLIA_WEBVIEW_PLUGIN_ID.into(),
+    };
+    ui.smtc.position_sec = 2.0;
+    ui.smtc.duration_sec = 180.0;
+    ui.current_lyrics = Some(ParsedLyrics {
+        lines: vec![LyricLine { text: "Never draw this line".into(), end_sec: 5.0, ..Default::default() }],
+        ..Default::default()
+    });
+    let draw = |ui: &mut AppUi, r: &mut D2DRenderer| {
+        r.begin_draw(Color::rgba(0, 0, 0, 0.0));
+        ui.draw_lyrics_overlay_surface(r, rect, None, "fixture", true, 1.0, None, None);
+        r.end_draw_and_present(false);
+        assert!(!ui.lyrics_webview_host.is_mounted());
+        r.readback_backbuffer_bgra().unwrap().2
+    };
+    for (open, fullscreen) in [(true, false), (true, true), (false, true), (false, false)] {
+        ui.show_lyrics_overlay = open;
+        ui.is_window_fullscreen = fullscreen;
+        let image = draw(&mut ui, &mut r);
+        let stage = if fullscreen { &image[..] } else { &image[960 * 4 * 96..960 * 4 * 390] };
+        assert!(stage.chunks_exact(4).all(|p| p == [22, 19, 19, 255]));
+        let dots = ui.lyrics_view.last_draw_dots_btn_rect;
+        if open && !fullscreen {
+            assert!(matches!(
+                ui.lyrics_view.hit_test_click(dots.center_x(), dots.center_y()),
+                Some(LyricsHitAction::OpenMoreMenu(_))
+            ));
+        } else {
+            assert_eq!(dots, RectF::default());
+            assert!(ui.lyrics_view.hit_zones.is_empty());
+        }
+    }
+    // An empty completed scan still falls back to the built-in view.
+    ui.show_lyrics_overlay = true;
+    ui.is_window_fullscreen = true;
+    ui.plugins_ui.scanning = false;
+    ui.plugins_ui.loaded_once = true;
+    let fallback = draw(&mut ui, &mut r);
+    assert!(fallback.chunks_exact(4).any(|p| p != [22, 19, 19, 255]));
+    assert_eq!(r.total_d2d_end_draw_errors(), 0);
+    drop(ui);
+    drop(r);
+    destroy_offscreen_test_window(hwnd, com);
 }
 
 #[cfg(test)]
@@ -3915,6 +4343,37 @@ fn webview_overlay_keeps_menu_frames_live_and_restores_input() {
 }
 
 #[test]
+fn webview_overlay_fullscreen_keys_recheck_owner_focus_and_current_view() {
+    let _sandbox = crate::paths::ScopedTestDataDir::temp_unique("folia_fullscreen_keys");
+    let mut ui = AppUi::new(0);
+    ui.show_lyrics_overlay = true;
+    ui.is_window_focused = true;
+    ui.lyrics_open_spring.snap(1.0);
+    assert!(!ui.apply_webview_fullscreen_request(true));
+    ui.webview_last_plugin_id = FOLIA_WEBVIEW_PLUGIN_ID.into();
+    ui.is_window_focused = false;
+    assert!(!ui.apply_webview_fullscreen_request(true));
+    ui.is_window_focused = true;
+    ui.comments_modal.open = true;
+    assert!(!ui.apply_webview_fullscreen_request(true));
+    ui.comments_modal.open = false;
+    ui.is_window_minimized = true;
+    assert!(!ui.apply_webview_fullscreen_request(true));
+    ui.is_window_minimized = false;
+    ui.lyrics_open_spring.snap(0.5);
+    assert!(!ui.apply_webview_fullscreen_request(true));
+    ui.lyrics_open_spring.snap(1.0);
+    assert!(ui.apply_webview_fullscreen_request(true));
+    assert!(!ui.apply_webview_fullscreen_request(true));
+    assert!(ui.is_window_fullscreen && ui.lyrics_view.is_fullscreen);
+    assert!(ui.apply_webview_fullscreen_request(false));
+    assert!(!ui.apply_webview_fullscreen_request(false));
+    assert!(!ui.is_window_fullscreen && !ui.lyrics_view.is_fullscreen);
+    ui.show_lyrics_overlay = false;
+    assert!(!ui.apply_webview_fullscreen_request(true));
+}
+
+#[test]
 fn webview_overlay_fullscreen_uses_exact_client_pixels_without_hud() {
     for (width, height, scale) in [(3105, 1814, 2.25), (3840, 2160, 2.25), (1919, 1079, 1.5), (1920, 1080, 1.0)] {
         let rect = RectF::new(0.0, 0.0, width as f32 / scale, height as f32 / scale);
@@ -3927,6 +4386,46 @@ fn webview_overlay_fullscreen_uses_exact_client_pixels_without_hud() {
         );
         assert_eq!(windowed, webview_stage_bounds(rect, scale, (width, height), false));
     }
+}
+
+#[test]
+fn webview_overlay_playhead_timestamp_survives_render_work_and_resets_on_commands() {
+    use crate::plugins::lyrics_webview::WebViewClockState;
+
+    let mut state = SmtcState {
+        status: "Playing".into(),
+        position_sec: 81.797,
+        duration_sec: 219.926,
+        ..Default::default()
+    };
+    let start = 1_700_000_000_000.0;
+    let sample = WebViewPlayheadSample::at(&state, start);
+    let drawn = sample.refresh(&state, false, || panic!("layout must not re-stamp the sample"));
+    let project = |s: WebViewPlayheadSample, now: f64| {
+        let mut clock = WebViewClockState::for_stage(
+            s.position_sec, 219.926, s.playing, 160, FOLIA_WEBVIEW_PLUGIN_ID, false,
+        );
+        clock.anchor_unix_ms = s.unix_ms;
+        clock.evaluate_ms(now)
+    };
+    // 24 ms of work in the host and 3 ms of bridge delivery.
+    assert!((project(drawn, start + 27.0) - 81_824.0).abs() < 1e-6);
+
+    state.status = "Paused".into();
+    let paused = drawn.refresh(&state, false, || start + 28.0);
+    assert_eq!(paused.unix_ms, start + 28.0);
+    assert!((project(paused, start + 100.0) - 81_797.0).abs() < 1e-6);
+    state.status = "Playing".into();
+    let resumed = paused.refresh(&state, false, || start + 30.0);
+    assert!((project(resumed, start + 33.0) - 81_800.0).abs() < 1e-6);
+
+    state.position_sec = 12.0;
+    let jumped = resumed.refresh(&state, false, || start + 35.0);
+    assert_eq!(project(jumped, start + 38.0), 12_003.0);
+    let repeated = jumped.refresh(&state, true, || start + 39.0);
+    assert_eq!(project(repeated, start + 41.0), 12_002.0);
+    let same = repeated.refresh(&state, false, || start + 45.0);
+    assert_eq!(same.unix_ms, repeated.unix_ms);
 }
 
 #[test]
@@ -3963,13 +4462,18 @@ fn webview_overlay_lyrics_revision_refreshes_equal_length_documents() {
     let revised = parse("[00:01.50]First\n[00:03.50]Revised\n");
     assert_eq!(first.lines.len(), revised.lines.len());
     ui.attach_current_lyrics(Some(first));
-    let first_key = ui.webview_lyrics_key("track");
-    assert_eq!(first_key, ui.webview_lyrics_key("track"));
+    let first_key = ui.webview_lyrics_key("track", false);
+    assert_eq!(first_key, ui.webview_lyrics_key("track", false));
+    assert_ne!(first_key, ui.webview_lyrics_key("track", true));
     ui.attach_current_lyrics(Some(revised));
-    let revised_key = ui.webview_lyrics_key("track");
+    let revised_key = ui.webview_lyrics_key("track", false);
     assert_ne!(first_key, revised_key);
     ui.attach_current_lyrics(None);
-    assert_ne!(revised_key, ui.webview_lyrics_key("track"));
+    assert_ne!(revised_key, ui.webview_lyrics_key("track", false));
+    ui.lyrics_loading = true;
+    let pending = ui.webview_lyrics_key("track", false);
+    ui.lyrics_loading = false;
+    assert_ne!(pending, ui.webview_lyrics_key("track", false));
 }
 
 #[test]

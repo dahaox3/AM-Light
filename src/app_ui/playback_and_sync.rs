@@ -1015,6 +1015,7 @@ impl AppUi {
                 self.smtc.position_sec = clamped;
                 self.playhead_anchor_sec = clamped;
                 self.playhead_anchor_inst = seek_now;
+                self.lyrics_webview_host.note_seek();
                 self.lyrics_view.animator.reset_word_clamps();
                 self.sync_smtc_publisher(true);
             }

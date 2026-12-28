@@ -7,6 +7,7 @@
 #include <audioclient.h>
 
 #include <cstdint>
+#include <cstddef>
 #include <string_view>
 #include <type_traits>
 
@@ -50,6 +51,9 @@ enum class MessageType : std::uint16_t {
     SetOutputOverride16 = 12,
     SetOutputOverride24 = 13,
     OutputOverrideResult = 14,
+    // Optional viz1 capability. The original 2.4 envelope is unchanged.
+    VisualizerSubscription = 15,
+    VisualizerFrame = 16,
 };
 
 enum class RuntimeState : std::uint16_t {
@@ -132,6 +136,7 @@ struct Message {
 
 static_assert(std::is_trivially_copyable_v<Message>);
 static_assert(sizeof(Message) == 1680, "Keep the protocol 2.x wire layout stable");
+static_assert(offsetof(Message, endpointId) == 80);
 static_assert(sizeof(Message) < 4096);
 
 inline bool IsValid(const Message& message) noexcept {

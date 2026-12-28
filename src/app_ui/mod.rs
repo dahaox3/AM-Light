@@ -571,6 +571,8 @@ pub struct AppUi {
     pub viz_state: VisualizerState,
     pub immersive_viz_hud_alpha: f32,
     pub latest_viz_snap: LiveVisualizerSnapshot,
+    // The inspector alone owns its frozen frame. Other surfaces keep sampling.
+    frozen_inspector: Option<(u64, Box<LiveVisualizerSnapshot>)>,
     pub lyrics_view: LyricsViewState,
     pub desktop_lyrics: crate::desktop_lyrics::DesktopLyricsBridge,
     pub current_lyrics_key: String,
@@ -740,6 +742,8 @@ pub struct AppUi {
     pub spinner_phase: f32,
     pub is_window_maximized: bool,
     pub is_window_fullscreen: bool,
+    /// Bound the wait for the owner thread to apply a queued fullscreen change.
+    pub(crate) fullscreen_geometry_pending: Option<Instant>,
     pub is_window_focused: bool,
     pub is_window_minimized: bool,
     pub current_monitor_hz: u32,

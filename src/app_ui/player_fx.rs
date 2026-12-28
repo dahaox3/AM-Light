@@ -67,6 +67,7 @@ pub(in crate::app_ui) struct PlayerFx {
     shown: (String, String),
     leaving: (String, String),
     song_t: f32,
+    marquee_phase: Option<f32>,
     cover: Option<String>,
     cover_leaving: Option<String>,
     cover_t: f32,
@@ -105,6 +106,7 @@ impl Default for PlayerFx {
             shown: Default::default(),
             leaving: Default::default(),
             song_t: 1.0,
+            marquee_phase: None,
             cover: None,
             cover_leaving: None,
             cover_t: 1.0,
@@ -237,6 +239,7 @@ impl PlayerFx {
         self.volume_note = (self.volume_note - dt).max(0.0);
 
         if self.song.0 != to.title || self.song.1 != to.artist {
+            self.marquee_phase = None;
             self.song = (to.title.to_string(), to.artist.to_string());
             self.leaving = std::mem::take(&mut self.shown);
             self.song_t = 0.0;
@@ -307,9 +310,92 @@ impl AppUi {
             snap: self.settings.reduce_motion || out_of_sight,
         };
         self.player_fx.step(dt, &to);
+        if out_of_sight || self.lyrics_open_spring.value <= 0.004 {
+            self.player_fx.marquee_phase = None;
+        }
         if !self.show_queue_popover && self.queue_popover_anim_t <= 0.008 {
             // The next time it opens at the current song again.
             self.queue_fx = QueueFx::default();
+        }
+    }
+
+    /// Render one full-resolution player after the lyrics background has been composited.
+    pub(in crate::app_ui) fn draw_folia_player_transition(
+        &mut self,
+        r: &mut D2DRenderer,
+        win: RectF,
+        mini: RectF,
+        compact: bool,
+        glass_off: bool,
+    ) {
+        let metrics = (!compact).then(|| self.home_bar_metrics(r, mini));
+        let from = if let Some(m) = metrics.as_ref() {
+            self.home_bar_origin(r, mini, m)
+        } else {
+            self.compact_bar_origin(win)
+        };
+        let grown = self.player_fx.grown;
+        let mut motion = crate::lyrics_view::BarMotion::new(from, win, grown * grown);
+        motion.closing = !self.show_lyrics_overlay;
+        if !compact && self.mini_marquee_title_key == self.smtc.title {
+            motion.follow_marquee(
+                self.mini_marquee_start.elapsed().as_secs_f32(),
+                self.mini_marquee_text_w,
+                &mut self.player_fx.marquee_phase,
+            );
+        }
+        if !compact {
+            motion.progress_hover = self.hover_alphas.get(&fnv1a_hover_key("mini_btn", "progress"))
+                .copied().unwrap_or(0.0) * motion.outgoing;
+        }
+        let bar = motion.shell;
+        let blocked = self.has_blocking_modal_above_lyrics();
+        let mouse = if blocked { (-9999.0, -9999.0) } else { self.mouse_pos };
+        let was_light = r.is_light_mode();
+        {
+            let _dark = ScopedDarkTheme::enter();
+            r.set_light_mode(false);
+            if !glass_off {
+                r.set_glass_snapshot_x_rois(
+                    [(0.0, 0.0); 2], 0, Some((bar.x - 12.0, bar.right() + 12.0)),
+                );
+                r.begin_glass_backdrop_snapshot_strips_ex(
+                    false, 0.0, win.bottom() - bar.y + 18.0, None, d2d_renderer::BACKDROP_DIRTY_ALL,
+                );
+            }
+            self.lyrics_view.draw_custom_stage_bar(
+                r, motion.target, &self.smtc, self.smtc.artwork_url.as_deref(),
+                self.playback_loading, self.spinner_phase, self.shuffle_on, self.repeat_on,
+                mouse, !blocked && self.mouse_down, false, glass_off, 1.0, true, Some(&motion),
+            );
+            if !glass_off {
+                r.end_glass_backdrop_snapshot();
+            }
+            r.set_light_mode(was_light);
+        }
+        if let Some(m) = metrics.as_ref() {
+            self.draw_outgoing_bar_controls(r, m, &motion);
+        }
+        if !self.show_lyrics_overlay {
+            // The home page owns input again. Translate the visible controls
+            // at their current geometry and mask the content underneath.
+            if !blocked {
+                self.hit_regions.push(HitRegion { rect: bar, action: UiAction::ToggleLyricsOverlay });
+                for zone in &self.lyrics_view.hit_zones {
+                    let action = match zone.action {
+                        LyricsHitAction::CloseLyrics => UiAction::ToggleLyricsOverlay,
+                        LyricsHitAction::ToggleShuffle => UiAction::ToggleShuffleMode,
+                        LyricsHitAction::ToggleRepeat => UiAction::ToggleRepeatMode,
+                        LyricsHitAction::PrevTrack => UiAction::PrevTrack,
+                        LyricsHitAction::NextTrack => UiAction::NextTrack,
+                        LyricsHitAction::TogglePlayPause => UiAction::TogglePlayPause,
+                        LyricsHitAction::ScrubProgressBar(line) => UiAction::ScrubMiniPlayerSeek(line),
+                        _ => continue,
+                    };
+                    self.hit_regions.push(HitRegion { rect: zone.rect, action });
+                }
+            }
+            self.lyrics_view.clear_custom_stage_chrome_hits();
         }
     }
 

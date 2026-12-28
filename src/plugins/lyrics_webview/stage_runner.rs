@@ -19,6 +19,7 @@ type Menus = [Option<(RectF, f32, f32)>; 2];
 #[derive(Clone, Copy, PartialEq)]
 struct View {
     bounds: WebViewBounds,
+    fullscreen: bool,
     visible: bool,
     blocked: bool,
     menus: Menus,
@@ -225,6 +226,13 @@ impl Init {
                         let phase = live.phase_and_pid();
                         let ready = phase.0 == ComPhase::Ready;
                         let failed = matches!(phase.0, ComPhase::Closed | ComPhase::Failed(_));
+                        // Also update the in-flight page: the selected visualizer
+                        // may still be linking shaders after DOMContentLoaded.
+                        let full = requested.fullscreen;
+                        if (ready || phase.0 == ComPhase::WaitingForPage) && fullscreen != Some(full) {
+                            live.post_fullscreen(full);
+                            fullscreen = Some(full);
+                        }
                         if last != Some(requested) {
                             live.set_bounds(requested.bounds);
                             live.stage.block_input(requested.blocked);
@@ -235,11 +243,6 @@ impl Init {
                             }
                             live.stage.finish_menus();
                             last = Some(requested);
-                        }
-                        let full = signals.active.load(Ordering::Acquire);
-                        if ready && fullscreen != Some(full) {
-                            live.post_fullscreen(full);
-                            fullscreen = Some(full);
                         }
                         if mailbox.closing.load(Ordering::Acquire) {
                             break;
@@ -353,6 +356,7 @@ impl Runner {
         let inbox = Arc::new(Mailbox {
             view: Mutex::new(View {
                 bounds,
+                fullscreen: init.signals.active.load(Ordering::Acquire),
                 visible: true,
                 blocked: false,
                 menus: [None; 2],
@@ -394,6 +398,21 @@ impl Runner {
         }
     }
 
+    // Deliver the DOM flag and client rectangle as a single revision. A
+    // fullscreen change must not expose the previous chrome at the new size.
+    pub(super) fn set_viewport(&mut self, bounds: WebViewBounds, full: bool, changed: bool) {
+        match &mut self.0 {
+            Kind::Local(live) => {
+                live.set_bounds(bounds);
+                if changed { live.post_fullscreen(full); }
+            }
+            Kind::Folia(worker) => worker.inbox.update(|v| {
+                v.bounds = bounds;
+                v.fullscreen = full;
+            }),
+        }
+    }
+
     pub(super) fn set_bounds(&mut self, bounds: WebViewBounds) {
         match &mut self.0 {
             Kind::Local(live) => live.set_bounds(bounds),
@@ -412,10 +431,11 @@ impl Runner {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn post_fullscreen(&self, active: bool) {
         match &self.0 {
             Kind::Local(live) => live.post_fullscreen(active),
-            Kind::Folia(worker) => worker.inbox.signal(),
+            Kind::Folia(worker) => worker.inbox.update(|v| v.fullscreen = active),
         }
     }
 

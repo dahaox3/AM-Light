@@ -4280,6 +4280,24 @@ impl D2DRenderer {
         self.draw_icon(SfIcon::Check, mark, color);
     }
 
+    /// One material for the home, compact and Folia transports. Only a
+    /// change of appearance (light library to dark lyrics) needs a blend.
+    pub(crate) fn draw_player_bar_glass(
+        &mut self,
+        rect: RectF,
+        radius: f32,
+        reduce_transparency: bool,
+        origin: Option<(Color, Color, f32)>,
+    ) {
+        let mut tint = Theme::glass_bar_fill();
+        let mut rim = Theme::glass_rim_light();
+        if let Some((start_tint, start_rim, progress)) = origin {
+            tint = start_tint.lerp(tint, progress);
+            rim = start_rim.lerp(rim, progress);
+        }
+        self.draw_liquid_glass(rect, radius, 20.0, tint, rim, reduce_transparency);
+    }
+
     pub fn draw_liquid_glass(
         &mut self,
         rect: RectF,

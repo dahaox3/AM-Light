@@ -3,6 +3,7 @@
 #include "../../src/audio_v2/AudioCoreCoordinator.h"
 #include "../../src/audio_v2/AudioCoreRuntime.h"
 #include "../../src/IpcProtocol.h"
+#include "../../src/VisualizerSession.h"
 #include <cassert>
 #include <cstdio>
 #include <thread>
@@ -155,6 +156,180 @@ void TestProtocol() {
     assert(CategorizeAudioError(ammod::audio::kEndpointDisposeFailed) == ErrorCategory::EndpointReleaseFailed);
     assert(CategorizeAudioError(AUDCLNT_E_DEVICE_IN_USE) == ErrorCategory::DeviceInUse);
     assert(CategorizeAudioError(REGDB_E_CLASSNOTREG) == ErrorCategory::EndpointUnavailable);
+}
+
+std::int32_t InspectWindow(const std::int32_t* lr, std::uint32_t frames,
+                           std::uint32_t rate, std::uint8_t* payload, std::uint32_t bytes) {
+    assert(frames == (rate <= 48000 ? 2048u : rate <= 96000 ? 4096u : 8192u));
+    assert(bytes == 1600);
+    for (std::uint32_t i = 0; i < frames; ++i) {
+        assert(lr[2 * i] == lr[0] + static_cast<std::int32_t>(i) * 256);
+        assert(lr[2 * i + 1] == -lr[2 * i]);
+    }
+    std::memcpy(payload, "AVZ1", 4);
+    return 1;
+}
+
+void TestVisualizer() {
+    using namespace ammod::ipc;
+    const auto period = [](const std::int32_t* lr, std::uint32_t frames) {
+        aml_viz_asio_period(aml_viz_asio_ticket(), lr, frames);
+    };
+    VisualizerSession viz;
+    Message ack{}, status{}, frame{};
+    ack.role = Role::Broker;
+    ack.type = MessageType::HelloAck;
+    wcscpy_s(ack.detail, kAudioContract);
+    status.role = Role::Broker;
+    status.type = MessageType::StatusChanged;
+    status.enabledIntent = 1;
+    status.requestId.Data1 = 8;
+    Message sub = status;
+    sub.type = MessageType::VisualizerSubscription;
+    sub.agentPid = GetCurrentProcessId();
+    sub.generation = 1;
+    viz.Negotiate(ack); // Old broker has no optional capabilities.
+    viz.Status(status);
+    viz.Subscribe(sub);
+    assert(!viz.Subscribed() && !outputVisualizer.Ticket());
+    wcscpy_s(ack.format, L"viz1");
+    viz.Negotiate(ack);
+    viz.Subscribe(sub);
+    assert(!viz.Subscribed()); // Waiting for status, even on a new broker.
+    viz.Status(status);
+    sub.requestId.Data1 = 7;
+    viz.Subscribe(sub);
+    assert(!viz.Subscribed());
+    sub.requestId = status.requestId;
+    sub.agentPid = 0;
+    viz.Subscribe(sub);
+    assert(!viz.Subscribed());
+    sub.agentPid = GetCurrentProcessId() ^ 1u;
+    viz.Subscribe(sub);
+    assert(!viz.Subscribed());
+    sub.agentPid = GetCurrentProcessId();
+    viz.Subscribe(sub);
+    assert(viz.Subscribed());
+
+    std::array<std::int32_t, 16384> lr{};
+    for (std::int32_t i = 0; i < 8192; ++i) {
+        lr[2 * i] = (i + 1) * 256;
+        lr[2 * i + 1] = -lr[2 * i];
+    }
+    const auto before = lr;
+    const auto next = [&](std::uint32_t rate = 48000u,
+                          OutputVisualizer::Analyze analyzer = InspectWindow) {
+        return viz.Frame(frame, outputVisualizer.Ticket(), rate, 24, 44100, 16, analyzer);
+    };
+    period(lr.data(), 1024);
+    assert(!next());
+    period(lr.data() + 2048, 1024);
+    assert(next());
+    assert(frame.type == MessageType::VisualizerFrame && frame.role == Role::Agent);
+    assert(frame.state == RuntimeState::Active && frame.enabledIntent && frame.generation == 1);
+    assert(IsEqualGUID(frame.requestId, sub.requestId) && frame.agentPid == GetCurrentProcessId());
+    assert(frame.agentPid == frame.senderPid && frame.uiPid == 44100 && frame.activeSampleRate == 48000);
+    assert(frame.hardwareBufferMs == 24 && frame.hresult == 16);
+    auto* bytes = reinterpret_cast<const std::uint8_t*>(&frame);
+    assert(std::memcmp(bytes + 80, "AVZ1", 4) == 0);
+    for (size_t i = 84; i < sizeof(frame); ++i) assert(bytes[i] == 0);
+    assert(!next()); // No duplicated output without a new device period.
+    period(lr.data() + 4096, 512);
+    assert(next()); // Previous 1536 frames plus the new 512.
+    for (auto rate : {96000u, 192000u}) {
+        outputVisualizer.Break();
+        const auto length = rate == 96000 ? 4096u : 8192u;
+        period(lr.data(), length - 1);
+        assert(!next(rate));
+        period(lr.data() + 2 * (length - 1), 1);
+        assert(next(rate));
+    }
+    const auto previous = aml_viz_asio_ticket();
+    period(nullptr, 0); // underrun
+    aml_viz_asio_period(previous, lr.data(), 2048); // callback spanning a seek
+    period(lr.data(), 1024);
+    assert(!next());
+    const auto ticket = outputVisualizer.Ticket();
+    const auto pending = outputVisualizer.Stage(ticket, lr.data() + 2048, 1024);
+    assert(!next()); // A WASAPI buffer has not yet been accepted.
+    outputVisualizer.Finish(pending, false);
+    assert(!next());
+    for (unsigned i = 0; i < 12; ++i) period(lr.data(), 8192);
+    assert(lr == before && !next()); // Overflow invalidates only the analysis.
+    period(lr.data(), 2048);
+    assert(next());
+    period(lr.data(), 2048);
+    assert(!next(48000, [](auto, auto, auto, auto p, auto) {
+        std::memcpy(p, "AVZ1", 4); return 0;
+    }));
+    assert(frame.type == MessageType::Invalid);
+    period(lr.data(), 2048);
+    assert(!next(48000, [](auto, auto, auto, auto, auto) { return 1; })); // Bad header.
+    period(lr.data(), 2048);
+    assert(!next(48000, [](auto, auto, auto, auto p, auto) {
+        outputVisualizer.Break(); // Seek during DSP discards the result.
+        std::memcpy(p, "AVZ1", 4); return 1;
+    }));
+
+    const auto cancelled = outputVisualizer.Stage(outputVisualizer.Ticket(), lr.data(), 2048);
+    sub.enabledIntent = 0;
+    sub.generation = 2;
+    sub.agentPid ^= 1u;
+    viz.Subscribe(sub);
+    assert(viz.Subscribed()); // Wrong recipient cannot cancel or consume generation 2.
+    sub.agentPid = GetCurrentProcessId();
+    viz.Subscribe(sub);
+    outputVisualizer.Finish(cancelled, true);
+    sub.enabledIntent = 1;
+    sub.generation = 1;
+    viz.Subscribe(sub);
+    assert(!viz.Subscribed() && !next());
+    sub.generation = 3;
+    viz.Subscribe(sub);
+    period(lr.data(), 1024);
+    assert(!next());
+    status.requestId.Data1 = 9;
+    viz.Status(status);
+    viz.Subscribe(sub);
+    assert(!viz.Subscribed());
+    sub.requestId = status.requestId;
+    viz.Subscribe(sub);
+    period(lr.data(), 2048);
+    assert(viz.Frame(frame, outputVisualizer.Ticket(), 48000, 32, 0, 0, InspectWindow));
+    assert(!frame.hresult && !frame.uiPid && frame.generation == 3);
+    for (const auto slot : {18u, 20u}) {
+        period(lr.data(), 2048);
+        assert(viz.Frame(frame, outputVisualizer.Ticket(), 48000, slot, 48000, 16, InspectWindow));
+        assert(frame.hardwareBufferMs == slot && frame.hresult == 16);
+        period(lr.data(), 2048);
+        assert(viz.Frame(frame, outputVisualizer.Ticket(), 48000, slot, 48000, slot, InspectWindow));
+        assert(frame.hardwareBufferMs == slot && !frame.hresult);
+    }
+
+    // A stalled DSP must neither block the producer nor let it overwrite
+    // the window being read. Synchronization here is test-only.
+    static std::atomic<bool> analyzing{}, producerDone{};
+    period(lr.data(), 2048);
+    std::thread writer([&] {
+        while (!analyzing.load()) std::this_thread::yield();
+        for (int i = 0; i < 200; ++i) period(lr.data(), 2048);
+        producerDone.store(true);
+    });
+    assert(!next(48000, [](auto data, auto count, auto rate, auto payload, auto length) {
+        analyzing.store(true);
+        const auto start = GetTickCount64();
+        while (!producerDone.load() && GetTickCount64() - start < 2000) std::this_thread::yield();
+        assert(producerDone.load());
+        return InspectWindow(data, count, rate, payload, length);
+    }));
+    writer.join();
+    outputVisualizer.DiscardInactive();
+    assert(!next());
+    period(lr.data(), 2048);
+    assert(next());
+    viz.Disarm();
+    period(lr.data(), 2048);
+    assert(!viz.Subscribed() && !outputVisualizer.Ticket() && !next() && lr == before);
 }
 
 void TestRoutes() {
@@ -442,17 +617,20 @@ struct RuntimeProbe {
         assert(runtime.Start(callbacks));
         assert(runtime.SetOutputDevice(fakeDriver) == S_OK);
     }
-    bool PushBlock() {
+    bool PushBlock(const ApplePcmFormatView& format = output) {
         std::array<float, 4096> pcm{};
         ApplePcmBufferView buf{2, sizeof(pcm), pcm.data()};
-        return runtime.OnPcmOutput(&converter, output, {1, &buf}, 2048);
+        return runtime.OnPcmOutput(&converter, format, {1, &buf}, 2048);
     }
-    void Bind(bool streaming = false) {
+    void Bind(bool streaming = false, std::uint32_t sourceBits = 24) {
         runtime.SetUiEnabled(true);
         auto input = source;
-        if (streaming) input.formatId = 0x616C6163u; // simulated ALAC
+        if (streaming) {
+            input.formatId = 0x616C6163u; // simulated ALAC
+            input.bitsPerChannel = sourceBits;
+        }
         runtime.OnConverterCreated(&converter, input, output, 1);
-        runtime.OnAudioUnitInitialized(&unit, &converter, 48000, 2, 24, 1);
+        runtime.OnAudioUnitInitialized(&unit, &converter, 48000, 2, sourceBits, 1);
         runtime.OnAudioUnitStarted(&unit);
         runtime.OnNativeClientInitialized(&client, nullptr, AUDCLNT_SHAREMODE_EXCLUSIVE, 0, nullptr, S_OK);
         runtime.OnNativeClientStarted(&client, S_OK);
@@ -468,7 +646,97 @@ struct RuntimeProbe {
         assert(runtime.OnLocalEndOfStream(&converter));
         mockEos.store(true);
     }
+    void CheckMeter(bool attributed, std::uint32_t expectedSourceBits = 24) {
+        std::uint32_t rate{}, bits{}, sourceRate = 1, sourceBits = 1;
+        const auto start = GetTickCount64();
+        // A concurrent control update is allowed to skip an entire poll.
+        while (!runtime.TryVisualizerFormat(rate, bits, sourceRate, sourceBits)) {
+            assert(GetTickCount64() - start < 1000);
+            Sleep(1);
+        }
+        assert(rate == 48000 && bits == mock.format.valid_bits);
+        assert(sourceRate == (attributed ? 48000u : 0u));
+        assert(sourceBits == (attributed ? expectedSourceBits : 0u));
+    }
 };
+
+void TestVisualizerWideAsioSlots() {
+    for (const auto slot : {18u, 20u}) {
+        RuntimeProbe p;
+        p.Start();
+        mock.format.valid_bits = slot;
+        p.Bind(true, 16);
+        p.runtime.OnTransportPlaybackState(1, true, 101);
+        p.CheckMeter(true, 16);
+        p.runtime.SetUiEnabled(false);
+        p.runtime.Stop();
+    }
+}
+
+void TestVisualizerEarlyPlaying() {
+    RuntimeProbe p;
+    p.Start();
+    p.Bind(true);
+    p.CheckMeter(false); // No Playing item yet.
+    p.runtime.OnTransportPlaybackState(1, true, 101);
+    p.CheckMeter(true);
+    // No selection, EOF or client restart. The new queue notification alone
+    // must not transfer the still-running graph's source metadata.
+    p.runtime.OnTransportPlaybackState(2, true, 102);
+    p.CheckMeter(false);
+    p.runtime.OnTransportPlaybackState(3, true, 101);
+    p.CheckMeter(false); // A delayed duplicate cannot clear this conflict.
+    p.runtime.SetUiEnabled(false);
+    p.runtime.Stop();
+}
+
+void TestVisualizerAbandonedSkip() {
+    RuntimeProbe p;
+    p.Start();
+    mock.format.period_frames = 1024;
+    p.Bind(true);
+    p.runtime.OnTransportPlaybackState(1, true, 101);
+    p.Wait(p.active, 2);
+    p.CheckMeter(true);
+    outputVisualizer.Subscribe(true);
+    const auto submit = [] {
+        std::int32_t pcm[2048]{};
+        for (int i = 0; i < 2; ++i) {
+            std::uint32_t frames{}, end{};
+            assert(mock.read && mock.read(mock.ctx, pcm, 1024, &frames, &end) == S_OK);
+            assert(frames == 1024 && !end);
+            mockSubmitted.fetch_add(frames);
+            aml_viz_asio_period(aml_viz_asio_ticket(), pcm, frames);
+        }
+    };
+    const auto analyze = [] {
+        std::uint8_t payload[1600]{};
+        return outputVisualizer.AnalyzeLatest(outputVisualizer.Ticket(), 48000,
+            [](auto, auto count, auto, auto, auto) -> std::int32_t { return count == 2048; },
+            payload, sizeof(payload));
+    };
+    AudioCoreRuntime::PlaybackProgress clock{};
+    submit();
+    assert(p.runtime.ReadPlaybackProgress(1, 101, clock));
+    outputVisualizer.Break(); // PipeClientLoop receives skip_arm.
+    p.runtime.OnTransportSkipArm(2);
+    std::uint32_t rate{}, bits{}, sourceRate{}, sourceBits{};
+    assert(!p.runtime.TryVisualizerFormat(rate, bits, sourceRate, sourceBits));
+    assert(!p.runtime.ReadPlaybackProgress(1, 101, clock));
+    Sleep(780); // Command rejected, same device still running.
+    assert(!analyze()); // No replay of the last pre-command window.
+    submit();
+    p.CheckMeter(false);
+    assert(analyze());
+    assert(!p.runtime.ReadPlaybackProgress(1, 101, clock));
+    // A late success must still retire the old stream.
+    p.runtime.OnTransportSkip(2);
+    assert(!p.runtime.TryVisualizerFormat(rate, bits, sourceRate, sourceBits));
+    assert(!p.runtime.ReadPlaybackProgress(1, 101, clock));
+    outputVisualizer.Subscribe(false);
+    p.runtime.SetUiEnabled(false);
+    p.runtime.Stop();
+}
 
 void TestPlaybackProgress() {
     RuntimeProbe p;
@@ -478,6 +746,7 @@ void TestPlaybackProgress() {
     Progress clock{};
     p.runtime.OnTransportPlaybackState(21, true, 101);
     p.Wait(p.active, 2);
+    p.CheckMeter(true);
     assert(!p.runtime.ReadPlaybackProgress(21, 101, clock)); // no submitted data
     mockSubmitted.store(2048);
     assert(p.runtime.ReadPlaybackProgress(21, 101, clock));
@@ -485,13 +754,18 @@ void TestPlaybackProgress() {
     assert(clock.media && clock.submitted == 2048 && !clock.boundary);
     const auto media = clock.media;
     p.runtime.OnTransportSelectionArm(91);
+    std::uint32_t rate = 1, bits = 1, sourceRate = 1, sourceBits = 1;
+    assert(!p.runtime.TryVisualizerFormat(rate, bits, sourceRate, sourceBits));
+    assert(!rate && !bits && !sourceRate && !sourceBits);
     assert(!p.runtime.ReadPlaybackProgress(21, 101, clock));
     Sleep(780); // abandoned selection, same running output
     assert(p.runtime.ReadPlaybackProgress(21, 101, clock) && clock.media == media);
+    p.CheckMeter(false); // A timed out selection is not evidence of ownership.
     assert(p.runtime.OnStreamingProducerEndOfStream(&p.converter));
     assert(!p.runtime.ReadPlaybackProgress(21, 101, clock)); // EOF alone is not proof
     assert(p.PushBlock());
     p.runtime.OnTransportPlaybackState(22, true, 102);
+    p.CheckMeter(false); // New Playing, still submitting the old queue item.
     assert(!p.runtime.ReadPlaybackProgress(21, 101, clock));
     assert(!p.runtime.ReadPlaybackProgress(22, 101, clock));
     assert(p.runtime.ReadPlaybackProgress(22, 102, clock) && !clock.boundary);
@@ -500,6 +774,7 @@ void TestPlaybackProgress() {
     assert(clock.media == media && clock.boundary == 6144 && clock.submitted == 6144);
     mockSubmitted.store(7168);
     assert(p.runtime.ReadPlaybackProgress(22, 102, clock) && clock.boundary == 6144);
+    p.CheckMeter(false); // A possible mixed window is still useful for the output meter.
     assert(p.active == 2 && p.item == 101); // no quality-report reassignment
     const auto previousRun = clock.continuity;
     mockSilence.store(1);
@@ -541,6 +816,7 @@ void TestPlaybackProgressAfterReopen() {
     submit(before);
     assert(p.runtime.ReadPlaybackProgress(31, 101, clock));
     assert(clock.media == media && clock.submitted == before * period && clock.boundary == 6144);
+    p.CheckMeter(false); // The queue crossed EOF before receiving the next Playing.
     p.runtime.OnTransportPlaybackState(32, false, 101);
     p.Wait(p.released);
     assert(!p.runtime.ReadPlaybackProgress(32, 101, clock));
@@ -611,7 +887,10 @@ void TestSeekFence() {
     p.runtime.OnAudioUnitStarted(&p.unit); // transient graph during the drag
     enqueue(20000);
     const auto firstCommit = GetTickCount64();
-    p.runtime.OnTransportSeekCommit(11);
+    const auto transient = p.runtime.OnTransportSeekCommit(11);
+    assert(transient.paired && transient.measured && transient.discardedFrames == frames);
+    assert(transient.sampleRate == 48000 && !transient.multipleGenerations);
+    assert(!transient.newRegistration && transient.sameRegistrationAfterCommit);
     enqueue(30000);
     verify(2, firstCommit, 30000, 11);
     const auto firstGeneration = p.generation.load();
@@ -620,17 +899,20 @@ void TestSeekFence() {
     // A newer drag cancels the pending release. A late commit cannot arm
     // an uncommitted drag, even when the producer has filled its queue.
     p.runtime.OnTransportSeekBegin(12);
-    p.runtime.OnTransportSeekCommit(12);
+    const auto unbound = p.runtime.OnTransportSeekCommit(12);
+    assert(unbound.paired && !unbound.measured && !unbound.sampleRate);
     assert(p.PushBlock());
     p.runtime.OnTransportSeekBegin(13);
     p.runtime.OnAudioUnitStarted(&p.unit);
-    p.runtime.OnTransportSeekCommit(12);
+    const auto stale = p.runtime.OnTransportSeekCommit(12);
+    assert(!stale.paired && !stale.measured);
     enqueue(40000);
     Sleep(600);
     assert(p.active == 2 && !p.failed);
 
     const auto lastCommit = GetTickCount64();
-    p.runtime.OnTransportSeekCommit(13);
+    const auto latest = p.runtime.OnTransportSeekCommit(13);
+    assert(latest.paired && latest.measured && latest.discardedFrames == frames);
     enqueue(50000);
     p.runtime.OnTransportSeekBegin(12);
     p.runtime.OnTransportSeekCommit(12);
@@ -638,6 +920,73 @@ void TestSeekFence() {
     verify(3, lastCommit, 50000, 13);
     assert(p.generation > firstGeneration);
     p.runtime.Stop();
+}
+
+void TestSeekQueueStats() {
+    RuntimeProbe p;
+    p.Start();
+    p.runtime.SetUiEnabled(true);
+    auto source = p.source;
+    auto output = p.output;
+    source.formatId = 0x616C6163u;
+    source.sampleRate = output.sampleRate = 96000;
+
+    // A new registration can still be a transient graph. The measured
+    // frames must stay out of the output cursor even if the handle survives.
+    p.runtime.OnTransportSeekBegin(1);
+    p.runtime.OnConverterCreated(&p.converter, source, output, 1);
+    p.runtime.OnAudioUnitInitialized(&p.unit, &p.converter, 96000, 2, 24, 1);
+    assert(p.PushBlock(output) && p.PushBlock(output));
+    const auto first = p.runtime.OnTransportSeekCommit(1);
+    assert(first.paired && first.measured && first.sampleRate == 96000);
+    assert(first.discardedFrames == 4096 && !first.multipleGenerations);
+    assert(first.newRegistration && first.sameRegistrationAfterCommit);
+    assert(p.PushBlock(output));
+    const auto repeated = p.runtime.OnTransportSeekCommit(1);
+    assert(!repeated.paired && !repeated.measured && !repeated.discardedFrames);
+
+    // An empty bound queue is a measured zero. Refreshing source metadata
+    // does not mint a registration, even if the observation ID advances.
+    p.runtime.OnTransportSeekBegin(2);
+    p.runtime.OnAudioUnitStarted(&p.unit);
+    p.runtime.OnConverterCreated(&p.converter, source, output, 2, true);
+    const auto empty = p.runtime.OnTransportSeekCommit(2);
+    assert(empty.paired && empty.measured && !empty.discardedFrames);
+    assert(empty.sampleRate == 96000 && !empty.newRegistration && empty.sameRegistrationAfterCommit);
+
+    // A graph retired before commit is excluded from the final queue count.
+    p.runtime.OnTransportSeekBegin(3);
+    p.runtime.OnAudioUnitStarted(&p.unit);
+    assert(p.PushBlock(output) && p.PushBlock(output));
+    p.runtime.OnAudioUnitStopped(&p.unit);
+    p.runtime.OnAudioUnitStarted(&p.unit);
+    assert(p.PushBlock(output));
+    const auto multiple = p.runtime.OnTransportSeekCommit(3);
+    assert(multiple.paired && multiple.measured && multiple.multipleGenerations);
+    assert(multiple.discardedFrames == 2048 && multiple.sampleRate == 96000);
+
+    p.runtime.OnTransportSeekBegin(4);
+    p.runtime.OnTransportSeekBegin(4);
+    p.runtime.OnAudioUnitStarted(&p.unit);
+    assert(p.PushBlock(output));
+    const auto ambiguous = p.runtime.OnTransportSeekCommit(4);
+    assert(!ambiguous.paired && !ambiguous.measured && !ambiguous.discardedFrames);
+
+    // The diagnostics must not infer a source interval from a non-exact
+    // mapping or a queue inherited across a transport session change.
+    p.runtime.OnTransportSeekBegin(5);
+    p.runtime.OnConverterCreated(&p.converter, output, output, 3);
+    p.runtime.OnAudioUnitInitialized(&p.unit, &p.converter, 96000, 2, 32, 3);
+    assert(p.PushBlock(output));
+    const auto inexact = p.runtime.OnTransportSeekCommit(5);
+    assert(inexact.paired && !inexact.measured && !inexact.discardedFrames);
+    p.runtime.OnTransportSeekBegin(6);
+    p.runtime.SetUiEnabled(false);
+    p.runtime.ResetTransportSession();
+    p.runtime.SetUiEnabled(true);
+    assert(!p.runtime.OnTransportSeekCommit(6).paired);
+    p.runtime.Stop();
+    assert(!mock.opens && !p.failed);
 }
 
 void TestRuntime() {
@@ -777,17 +1126,22 @@ std::vector<int32_t> Converted(bool pause) {
 
 int main() {
     TestProtocol();
+    TestVisualizer();
     TestRoutes();
     TestRetry();
     TestConcurrentQueue();
     TestPauseAndResume();
     TestCancellation();
     TestPrecisionAndFaults();
+    TestVisualizerWideAsioSlots();
+    TestVisualizerEarlyPlaying();
+    TestVisualizerAbandonedSkip();
     TestPlaybackProgress();
     TestPlaybackProgressAfterReopen();
     TestSeekFence();
+    TestSeekQueueStats();
     TestRuntime();
     assert(Converted(true) == Converted(false));
     assert(registryReads == registryCloses && wasapiOpens == 2);
-    std::puts("PASS: protocol, routes, queue concurrency, runtime events, release faults, converter continuity");
+    std::puts("PASS: protocol, viz1 windows, routes, queue concurrency, runtime events, release faults, converter continuity");
 }

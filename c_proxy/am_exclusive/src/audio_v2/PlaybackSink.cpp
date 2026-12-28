@@ -1,4 +1,5 @@
 #include "PlaybackSink.h"
+#include "OutputVisualizer.h"
 #include "../AudioErrors.h"
 
 #include <objbase.h>
@@ -36,6 +37,17 @@ std::int32_t ReadPcm(void* context, std::int32_t* pcm, std::uint32_t capacity,
 }
 
 } // namespace
+
+// Internal call from the ASIO renderer, after packing both driver planes.
+// Only the accepted stereo frames count. A silent period breaks continuity.
+extern "C" std::uint64_t aml_viz_asio_ticket() noexcept {
+    return outputVisualizer.Ticket();
+}
+
+extern "C" void aml_viz_asio_period(std::uint64_t ticket, const std::int32_t* lr,
+                                    std::uint32_t frames) noexcept {
+    if (ticket) outputVisualizer.Finish(outputVisualizer.Stage(ticket, lr, frames), true);
+}
 
 PlaybackSink::~PlaybackSink() {
     Close();
@@ -80,6 +92,7 @@ HRESULT PlaybackSink::ResolveRoute(std::wstring_view id, GUID& driver) noexcept 
 HRESULT PlaybackSink::Open(const WasapiSinkConfig& config) noexcept {
     if (FAILED(ReleaseError())) return ReleaseError();
     if (State() != WasapiSinkState::Closed) return E_UNEXPECTED;
+    outputVisualizer.Break();
     if (!IsAsioDriver(config.asioDriver)) {
         useAsio_.store(false, std::memory_order_release);
         return wasapi_.Open(config);
@@ -127,10 +140,12 @@ HRESULT PlaybackSink::AsioResult(HRESULT result) noexcept {
 }
 
 HRESULT PlaybackSink::DrainAndClose() noexcept {
+    outputVisualizer.Break();
     return UsesAsio() ? AsioResult(aml_asio_close(asio_, 1)) : wasapi_.DrainAndClose();
 }
 
 HRESULT PlaybackSink::Close() noexcept {
+    outputVisualizer.Break();
     if (UsesAsio()) return AsioResult(aml_asio_close(asio_, 0));
     wasapi_.Close();
     return wasapi_.Stats().lastError;

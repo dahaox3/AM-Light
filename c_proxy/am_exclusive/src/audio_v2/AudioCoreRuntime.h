@@ -184,12 +184,22 @@ public:
     };
     bool ReadPlaybackProgress(std::uint64_t revision, std::uint64_t item,
                               PlaybackProgress& result) const noexcept;
+    bool TryVisualizerFormat(std::uint32_t& rate, std::uint32_t& outputBits,
+                             std::uint32_t& sourceRate, std::uint32_t& sourceBits) const noexcept;
     void OnTransportPlaybackUnavailable(std::uint64_t revision) noexcept;
     void OnTransportSelectionArm(std::uint64_t epoch) noexcept;
     void OnTransportSkipArm(std::uint64_t epoch) noexcept;
     void OnTransportSkip(std::uint64_t epoch = 0) noexcept;
     void OnTransportSeekBegin(std::uint64_t epoch) noexcept;
-    void OnTransportSeekCommit(std::uint64_t epoch) noexcept;
+    // Control-thread diagnostics only. The count covers the last queue cleared
+    // at commit. Its samples have no verified position on the media timeline.
+    struct SeekQueueStats final {
+        std::uint64_t discardedFrames{};
+        std::uint32_t sampleRate{};
+        bool paired{}, measured{}, multipleGenerations{};
+        bool newRegistration{}, sameRegistrationAfterCommit{};
+    };
+    SeekQueueStats OnTransportSeekCommit(std::uint64_t epoch) noexcept;
 
     void OnConverterCreated(void* converter, const ApplePcmFormatView& source,
                             const ApplePcmFormatView& destination,
@@ -331,7 +341,7 @@ private:
     void TryResumePausedSinkLocked(bool requireFreshProducer = false, bool worker = false) noexcept;
     bool RetryEndpointLocked(HRESULT hr) noexcept;
     void FailEndpointLocked(HRESULT hr) noexcept;
-    bool RunningOutputLocked() const noexcept;
+    bool RunningOutputLocked(bool requirePlayingItem = true) const noexcept;
     bool CanAttributePlaybackLocked() const noexcept;
     void ExtendSeekQuietPeriodLocked() noexcept;
     bool DirectSelectionPending() const noexcept;
@@ -340,7 +350,8 @@ private:
     HRESULT FinalizeEndOfStreamDrainLocked(HRESULT drainResult = S_OK) noexcept;
     void RetireCompletedCaptureLocked(void* converter) noexcept;
     void TryBindPendingGraphLocked() noexcept;
-    void RetireCaptureLocked(bool keepGraph, bool keepPendingCapture = false) noexcept;
+    void RetireCaptureLocked(bool keepGraph, bool keepPendingCapture = false,
+                             SeekQueueStats* seekQueue = nullptr) noexcept;
     bool BuildFormat(const ConverterRegistrationSnapshot& snapshot,
                      PcmFormat& output) const noexcept;
     std::uint32_t PeriodFrames(std::uint32_t sampleRate) const noexcept;
@@ -418,6 +429,9 @@ private:
     bool seekFence_{};
     std::uint64_t latestSeekEpoch_{};
     ULONGLONG seekFenceReleaseTick_{};
+    struct SeekQueueBaseline final {
+        std::uint64_t epoch{}, generation{}, registration{};
+    } seekQueueBaseline_{};
     struct SeekRebuild final {
         void* unit{};
         std::uint32_t sampleRate{};
@@ -457,6 +471,7 @@ private:
     std::atomic<std::uint64_t> directSelectionArmGeneration_{};
     std::atomic<std::uint64_t> transportSkipArmEpoch_{};
     std::atomic<std::uint64_t> transportSkipArmGeneration_{};
+    std::atomic<ULONGLONG> transportSkipMeterDeadlineTick_{};
     std::atomic<std::uint64_t> directSelectionSkipEpoch_{};
     std::atomic<ULONGLONG> directSelectionArmDeadlineTick_{};
     void* pendingLocalSuccessor_{};

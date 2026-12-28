@@ -2812,9 +2812,9 @@ impl D2DRenderer {
                 }
                 self.invalidate_dirty_history_full();
             }
-            if let Some(ref dcomp) = self.dcomp_device {
-                let _ = dcomp.Commit();
-            }
+            // A newly resized swap chain has no presented frame. Publish its
+            // new content together with the first successful Present below.
+            self.invalidate_dirty_history_full();
         }
         self.needs_dcomp_commit = true;
         let _ = self.recreate_backbuffer_target();
@@ -3366,11 +3366,12 @@ impl D2DRenderer {
                 self.backbuffer_rotated_after_present.set(true);
                 self.has_presented_frame = true;
                 self.live.frame_presented(self.swap_buffer_count);
-            }
-            if self.needs_dcomp_commit {
-                self.needs_dcomp_commit = false;
-                if let Some(ref dcomp) = self.dcomp_device {
-                    let _ = dcomp.Commit();
+                if self.needs_dcomp_commit {
+                    if let Some(ref dcomp) = self.dcomp_device {
+                        self.needs_dcomp_commit = dcomp.Commit().is_err();
+                    } else {
+                        self.needs_dcomp_commit = false;
+                    }
                 }
             }
             if hr_end.is_err() || hr_pres.as_ref().is_some_and(|h| h.is_err()) {

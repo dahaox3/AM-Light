@@ -2,6 +2,14 @@
 use super::*;
 use core::sync::atomic::AtomicPtr;
 
+#[cfg(not(test))]
+extern "C" {
+    // Internal, bounded, synchronous observer in the same DLL. The scratch
+    // buffer remains owned by this callback. Zero marks a discontinuity.
+    fn aml_viz_asio_ticket() -> u64;
+    fn aml_viz_asio_period(ticket: u64, lr: *const i32, frames: u32);
+}
+
 static ACTIVE: AtomicPtr<AmlAsio> = AtomicPtr::new(null_mut());
 static READERS: AtomicU32 = AtomicU32::new(0);
 
@@ -42,6 +50,8 @@ pub struct Render {
 impl Render {
     unsafe fn period(&mut self, s: &AmlAsio, half: usize) {
         let n = self.format.period_frames;
+        #[cfg(not(test))]
+        let viz_ticket = aml_viz_asio_ticket();
         let mut written = 0;
         let mut end = 0;
         if !s.reopen.load(Acquire) && !s.drain.load(SeqCst)
@@ -85,6 +95,8 @@ impl Render {
             self.quiet = self.quiet.saturating_add(1);
         }
         s.silence.fetch_add((n - written) as u64, Release);
+        #[cfg(not(test))]
+        if viz_ticket != 0 { aml_viz_asio_period(viz_ticket, self.scratch, written); }
         if end != 0 { s.eos.store(true, Release); }
         let eos = s.eos.load(Acquire);
         if (s.drain.load(Acquire) || (eos && !s.complete.load(Acquire)))

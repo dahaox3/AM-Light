@@ -5,6 +5,7 @@
 
 pub mod drivers;
 mod progress;
+pub(crate) mod visualizer;
 pub(crate) use progress::PauseProof;
 #[cfg(test)]
 pub(crate) use progress::test_pause_proof;
@@ -1314,7 +1315,11 @@ pub fn notify_transport(ev: ExclusiveTransportEvent) {
     {
         let mut st = lock_state();
         if st.snapshot.desired_enabled && !st.snapshot.external_broker {
+            let item = st.playing_item;
             st.enqueue_transport(ev);
+            if st.playing_item != item || !matches!(ev, ExclusiveTransportEvent::PlaybackState { .. }) {
+                visualizer::invalidate();
+            }
         }
     }
     win_runtime::signal_runtime_wake();
@@ -2467,6 +2472,7 @@ mod win_runtime {
 
         let mut ack = make_timestamped_message(WIRE_MSG_HELLO_ACK, WIRE_ROLE_BROKER, hello_req_id);
         ack.agent_pid = client_pid;
+        let meter = visualizer::Session::negotiate(&hello, &mut ack);
         if ASIO_AVAILABLE {
             ack.set_detail(AUDIO_CONTRACT);
         }
@@ -2477,31 +2483,55 @@ mod win_runtime {
         {
             let mut st = lock_state();
             st.on_agent_connected(client_pid, new_non_zero_guid());
+            visualizer::invalidate();
         }
         bump_state_rev();
         wake_ui();
         let clock_capable = hello.decode_format() == "lc1";
         crate::logger::info(
             "am_exclusive",
-            &format!("AMPLibraryAgent pid={client_pid} connected to embedded broker output_clock_lc1={clock_capable}"),
+            &format!("AMPLibraryAgent pid={client_pid} connected to embedded broker output_clock_lc1={clock_capable} output_visualizer_viz1={}", meter.capable),
         );
         // One proof of negotiated, live timing per connection. Never write
         // files under the broker lock or from a real-time callback.
         let mut received_clock = false;
+        let mut clock_trace = progress::ProgressTrace::default();
         let mut process_agent = |msg: &WireIpcMessage| {
+            if msg.msg_type == visualizer::FRAME {
+                meter.receive(msg, current_filetime());
+                return false;
+            }
             let mut st = lock_state();
+            let before = st.progress.as_ref().map(progress::OutputRun::trace_point);
             let changed = st.on_agent_message(msg);
-            if !received_clock && st.progress.is_some() {
+            let after = st.progress.as_ref().map(progress::OutputRun::trace_point);
+            drop(st);
+            if !received_clock && after.is_some() {
                 received_clock = true;
-                drop(st);
                 crate::logger::info("lyrics-clock", "first authenticated output sample accepted");
+            }
+            if let Some(line) = clock_trace.line(before, after, Instant::now()) {
+                crate::logger::info("lyrics-clock", &line);
             }
             changed
         };
 
-        if !flush_embedded_broker_outbound(pipe, write_ev, user_sid) {
+        let flush_outbound = || {
+            if !flush_embedded_broker_outbound(pipe, write_ev, user_sid) {
+                return false;
+            }
+            if let Some(mut msg) = meter.change() {
+                msg.sender_pid = unsafe { GetCurrentProcessId() };
+                msg.timestamp_utc = current_filetime();
+                return write_message_overlapped(pipe, &msg, write_ev, 300);
+            }
+            true
+        };
+
+        if !flush_outbound() {
             let mut st = lock_state();
             st.on_agent_disconnected();
+            visualizer::invalidate();
             bump_state_rev();
             wake_ui();
             return;
@@ -2590,12 +2620,12 @@ mod win_runtime {
                     if STOP_REQUESTED.load(Ordering::Acquire) {
                         break;
                     }
-                    if !flush_embedded_broker_outbound(pipe, write_ev, user_sid) {
+                    if !flush_outbound() {
                         break;
                     }
                 }
                 WAIT_TIMEOUT => {
-                    if !flush_embedded_broker_outbound(pipe, write_ev, user_sid) {
+                    if !flush_outbound() {
                         break;
                     }
                     let settled = lock_state().settle_disable_pending_if_expired(Instant::now());
@@ -2637,6 +2667,7 @@ mod win_runtime {
         {
             let mut st = lock_state();
             st.on_agent_disconnected();
+            visualizer::invalidate();
         }
         bump_state_rev();
         wake_ui();
