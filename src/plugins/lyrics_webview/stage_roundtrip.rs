@@ -17,10 +17,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
 };
 
-// Both ignored checks observe the process-wide live instance counters.
+// The ignored checks observe the process-wide live instance counters.
 static SERIAL: Mutex<()> = Mutex::new(());
 
-// The observer acknowledges the first real glyph,
+// The original timing observer acknowledges matching text on the active line,
 // a host clock jump, and fullscreen round trips using the isolated channel.
 // The test drains that channel into assertions. No commands are dispatched.
 const OBSERVE: &str = r#"<script>
@@ -56,6 +56,41 @@ const OBSERVE: &str = r#"<script>
 })();
 </script>"#;
 
+// Keep the stricter check separate so the timing fixture and its three
+// acknowledgements stay identical. Classic renders the text twice. Check
+// GlowWord's body inside the expected timed line, excluding the glow layer,
+// subtitles, exiting lines and the error boundary's plain-text fallback.
+const OBSERVE_WORDS: &str = r#"<script>
+(() => {
+ let phase = 0;
+ const tick = () => {
+  const main = document.querySelector('main.scene[data-mode="classic"][data-preset="clear"]');
+  if (!main || main.dataset.paused !== 'true') return;
+  const expected = phase % 2;
+  const failed = !!main.querySelector('.recovery');
+  if (!failed) {
+   if (main.dataset.active !== String(expected)) return;
+   const line = main.querySelector('.max-w-6xl[data-overlap-fit-line="' + expected * 5 + '"]');
+   const body = line?.querySelector('.origin-center.whitespace-nowrap > span.relative.z-10.block:not([aria-hidden="true"])');
+   if (!body || body.textContent.trim() !== (expected ? 'Omega' : 'Alpha')) return;
+   const rect = body.getBoundingClientRect();
+   if (!(rect.width > 0 && rect.height > 0)) return;
+  }
+  ++phase;
+  if (failed || phase === 3) {
+   clearInterval(timer);
+   watcher.disconnect();
+  }
+  // The opposite acknowledgement makes a recovery fail immediately.
+  window.chrome.webview.postMessage({cmd:'folia_handwriting', enabled:failed ? expected === 0 : expected === 1});
+ };
+ const timer = setInterval(tick, 10);
+ const watcher = new MutationObserver(tick);
+ watcher.observe(document.documentElement, {childList:true, subtree:true, attributes:true,
+   attributeFilter:['data-active','data-paused','data-overlap-fit-line']});
+})();
+</script>"#;
+
 // Exercise the same directory-backed HTTP and CSP code path as a real
 // installation. Only public, content-addressed images and fonts are copied.
 struct PublicFixture {
@@ -64,7 +99,7 @@ struct PublicFixture {
 }
 
 impl PublicFixture {
-    fn new(input: &std::path::Path) -> Self {
+    fn new(input: &std::path::Path, observer: &str) -> Self {
         let root = std::env::temp_dir().join(format!(
             "amlight-folia-test-{}-{}",
             std::process::id(),
@@ -92,7 +127,7 @@ impl PublicFixture {
         }
         let html = std::fs::read_to_string(input).unwrap();
         assert!(html.trim_end().ends_with("</body></html>"));
-        let script = OBSERVE.replace("/*MEDIA*/", &serde_json::to_string(&fixture.media).unwrap());
+        let script = observer.replace("/*MEDIA*/", &serde_json::to_string(&fixture.media).unwrap());
         let html = html.replacen("</body></html>", &format!("{script}</body></html>"), 1);
         std::fs::write(fixture.root.join("index.html"), html).unwrap();
         fixture
@@ -146,9 +181,13 @@ fn pump() {
 }
 
 fn public_fixture() -> PublicFixture {
+    public_fixture_with(OBSERVE)
+}
+
+fn public_fixture_with(observer: &str) -> PublicFixture {
     assert_eq!(std::env::var("AM_LIGHT_TEST_SANDBOX").as_deref(), Ok("1"));
     let input = std::env::var_os("AM_LIGHT_TEST_FOLIA_HTML").expect("Set AM_LIGHT_TEST_FOLIA_HTML");
-    PublicFixture::new(std::path::Path::new(&input))
+    PublicFixture::new(std::path::Path::new(&input), observer)
 }
 
 struct HiddenParent(HWND);
@@ -392,6 +431,48 @@ fn wait_ack(host: &mut LyricsWebViewHost, enabled: bool) {
         assert_eq!(commands, [WebViewLyricsCommand::FoliaHandwriting(enabled)]);
         true
     });
+}
+
+#[test]
+#[ignore = "requires AM_LIGHT_TEST_SANDBOX=1 and AM_LIGHT_TEST_FOLIA_HTML pointing to a trusted public build"]
+fn folia_webview2_offscreen_words() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let fixture_dir = public_fixture_with(OBSERVE_WORDS);
+    let parent = HiddenParent::new();
+    let mut host = LyricsWebViewHost::new();
+    let mut profiles = Vec::new();
+    stress_mount(&mut host, parent.0, &fixture_dir, &mut profiles);
+    host.set_visible(true);
+    host.push_track(WebViewTrackState {
+        title: "Anonymous".into(),
+        duration_ms: 10000.,
+        ..Default::default()
+    });
+    host.push_lyrics_payload(&fixture());
+    for (position, second) in [(1.5, false), (6.5, true), (1.5, false)] {
+        host.push_clock(WebViewClockState::for_stage(
+            position,
+            10.,
+            false,
+            60,
+            FOLIA_WEBVIEW_PLUGIN_ID,
+            false,
+        ));
+        wait_ack(&mut host, second);
+    }
+    stress_close(&mut host);
+    drop(host);
+    pump_until("word fixture teardown", || {
+        active_bridge_server_count() == 0
+            && active_instance_count() == 0
+            && stage_runner::pump_count() == 0
+            && unsafe { GetWindow(parent.0, GW_CHILD) }.is_err()
+            && profiles.iter().all(|p| !p.exists())
+    });
+    drop(parent);
+    let directory = fixture_dir.root.clone();
+    drop(fixture_dir);
+    assert!(!directory.exists());
 }
 
 #[test]

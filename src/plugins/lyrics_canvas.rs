@@ -405,6 +405,33 @@ fn pending_folia_line(lyrics: Option<&ParsedLyrics>, position: f64) -> Option<&L
     })).then_some(line)
 }
 
+/// Use exactly the timed syllables sent to the WebView. Recompute from the
+/// host's song position on every draw, including backwards seeks and pauses.
+fn pending_folia_sweep(line: &LyricLine, position: f64) -> Option<(std::ops::Range<u32>, f32)> {
+    if !line.has_word_sync || !position.is_finite() || position < line.start_sec
+        || position >= line.end_sec
+    {
+        return None;
+    }
+    let index = line.syllables.partition_point(|s| s.start_sec <= position);
+    let word = line.syllables.get(index.saturating_sub(1))?;
+    let duration = word.end_sec - word.start_sec;
+    if !duration.is_finite() || duration <= 0.0 || word.utf16_len == 0 {
+        return None;
+    }
+    // DirectWrite offsets refer to the original line, before trimming outer spaces.
+    let prefix = &line.text[..line.text.len() - line.text.trim_start().len()];
+    let trim = prefix.encode_utf16().count() as u32;
+    let start = word.utf16_start.saturating_sub(trim);
+    let end = word.utf16_start.checked_add(word.utf16_len)?
+        .saturating_sub(trim).min(line.text.trim().encode_utf16().count() as u32);
+    if end <= start {
+        return None;
+    }
+    let progress = ((position - word.start_sec) / duration).clamp(0.0, 1.0);
+    Some((start..end, progress as f32))
+}
+
 /// Show the current, already calibrated lyric on the first native frame.
 /// No second animation engine, texture readback, HTML placeholder or timer.
 pub(crate) fn draw_pending_folia(
@@ -437,10 +464,16 @@ pub(crate) fn draw_pending_folia(
         let natural = r.measure_single_line_text_width(text, nominal, 600);
         let size = (nominal * width / natural.max(1.0)).clamp(nominal * 0.58, nominal);
         let height = (size * 2.95).min(h * 0.53);
-        r.draw_text_raw(
-            text, RectF::new(mid - width * 0.5, y - height * 0.5, width, height),
-            size, 600, Color::rgba(255, 255, 255, 0.96), TextAlign::Center, true, true,
-        );
+        let line_rect = RectF::new(mid - width * 0.5, y - height * 0.5, width, height);
+        let swept = pending_folia_sweep(line, position).is_some_and(|(range, progress)| {
+            r.draw_pending_lyric_sweep(text, line_rect, size, range, progress, line.is_rtl)
+        });
+        if !swept {
+            r.draw_text_raw(
+                text, line_rect, size, 600, Color::rgba(255, 255, 255, 0.96),
+                TextAlign::Center, true, true,
+            );
+        }
         if let Some(sub) = line.translation.as_deref().map(str::trim)
             .filter(|s| show_translation && !s.is_empty() && *s != text && h >= 210.0)
         {
@@ -3851,6 +3884,46 @@ mod tests {
     }
 
     #[test]
+    fn webview_stage_pending_sweep_uses_utf16_and_preserves_pauses_and_seeks() {
+        use crate::lyrics::LyricSyllable;
+        let mut line = LyricLine {
+            start_sec: 1.0, end_sec: 7.0, text: "  🌙光 now  ".into(),
+            has_word_sync: true,
+            syllables: vec![
+                LyricSyllable {
+                    start_sec: 1.5, end_sec: 2.5, utf16_start: 2, utf16_len: 3,
+                    ..Default::default()
+                },
+                LyricSyllable {
+                    start_sec: 3.0, end_sec: 5.0, utf16_start: 6, utf16_len: 5,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        for (time, expected) in [
+            (1.0, Some((0..3, 0.0))),
+            (2.0, Some((0..3, 0.5))),
+            (2.8, Some((0..3, 1.0))),
+            (4.0, Some((4..7, 0.5))),
+            (4.0, Some((4..7, 0.5))),
+            (1.5, Some((0..3, 0.0))),
+            (6.0, Some((4..7, 1.0))),
+            (7.0, None),
+            (f64::NAN, None),
+        ] {
+            assert_eq!(pending_folia_sweep(&line, time), expected);
+        }
+        line.has_word_sync = false;
+        assert_eq!(pending_folia_sweep(&line, 2.0), None);
+        line.has_word_sync = true;
+        line.syllables[0].utf16_len = u32::MAX;
+        assert_eq!(pending_folia_sweep(&line, 2.0), None);
+        line.syllables[1].end_sec = line.syllables[1].start_sec;
+        assert_eq!(pending_folia_sweep(&line, 3.0), None);
+    }
+
+    #[test]
     fn webview_stage_mounted_skips_placeholder_card() {
         let (hwnd, com_init) = unsafe {
             use windows::core::w;
@@ -3896,6 +3969,47 @@ mod tests {
             assert_eq!((w, h), (640, 360));
             assert!(image.chunks_exact(4).all(|p| p[3] == 255));
             assert!(image.chunks_exact(4).any(|p| p[0] > 195 && p[1] > 195 && p[2] > 195));
+            if let Some(dir) = std::env::var_os("AM_LIGHT_TEST_FOLIA_OUTPUT") {
+                let path = std::path::PathBuf::from(dir).join(format!("pending-{name}.png"));
+                r.save_backbuffer_to_png(&path).unwrap();
+            }
+        }
+        // Position changes alone must move the highlight, including a jump back
+        // to the exact first image. No browser or audio device is involved.
+        let row = &mut lyrics.lines[0];
+        row.has_word_sync = true;
+        row.syllables = [(0, 6), (7, 3), (11, 5)].into_iter().enumerate()
+            .map(|(i, (start, len))| crate::lyrics::LyricSyllable {
+                start_sec: i as f64 * 2.0,
+                end_sec: (i + 1) as f64 * 2.0,
+                utf16_start: start,
+                utf16_len: len,
+                ..Default::default()
+            }).collect();
+        let mut first = None;
+        let mut last = 0;
+        for (name, time) in [("early", 1.0), ("middle", 3.0), ("late", 5.75), ("back", 1.0)] {
+            r.begin_draw(Color::rgba(0, 0, 0, 0.0));
+            draw_pending_folia(&mut r, rect, Some(&lyrics), time, true, &[
+                Color::rgb(158, 100, 69), Color::rgb(75, 88, 182),
+                Color::rgb(42, 38, 52), Color::rgb(100, 101, 108),
+            ]);
+            r.end_draw_and_present(false);
+            let (w, h, image) = r.readback_backbuffer_bgra().unwrap();
+            assert_eq!((w, h), (640, 360));
+            assert!(image.chunks_exact(4).all(|p| p[3] == 255));
+            let bright = image.chunks_exact(4).enumerate()
+                .filter(|(j, p)| (130..220).contains(&(j / 640)) && p[..3].iter().all(|&c| c > 210))
+                .count();
+            if name == "back" {
+                assert!(first.as_ref() == Some(&image));
+            } else {
+                assert!(bright > last, "{name} bright={bright} previous={last}");
+                last = bright;
+            }
+            if name == "early" {
+                first = Some(image);
+            }
             if let Some(dir) = std::env::var_os("AM_LIGHT_TEST_FOLIA_OUTPUT") {
                 let path = std::path::PathBuf::from(dir).join(format!("pending-{name}.png"));
                 r.save_backbuffer_to_png(&path).unwrap();

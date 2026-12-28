@@ -960,6 +960,74 @@ impl D2DRenderer {
         }
     }
 
+    /// A single, centered DirectWrite line while the Folia surface starts.
+    /// Measure the timed UTF-16 run on the actual cached layout. The gradient
+    /// travels across that run, so kerning, emoji and CJK widths stay intact.
+    /// Leave wrapping and ambiguous bidi clusters to the normal text renderer.
+    pub(crate) fn draw_pending_lyric_sweep(
+        &mut self,
+        text: &str,
+        rect: RectF,
+        size: f32,
+        range: std::ops::Range<u32>,
+        progress: f32,
+        rtl: bool,
+    ) -> bool {
+        if range.is_empty() || text.contains(['\r', '\n']) || !progress.is_finite() {
+            return false;
+        }
+        let Some((layout, width)) =
+            self.get_or_create_marquee_layout(text, size, 600, true, rect.h)
+        else {
+            return false;
+        };
+        if width <= 0.0 || width > rect.w + 0.5 {
+            return false;
+        }
+        let x = rect.center_x() - width * 0.5;
+        let mut hit = [DWRITE_HIT_TEST_METRICS::default()];
+        let mut count = 0;
+        let result = unsafe {
+            layout.HitTestTextRange(
+                range.start,
+                range.end - range.start,
+                x,
+                rect.y,
+                Some(&mut hit),
+                &mut count,
+            )
+        };
+        let cell = &hit[0];
+        if result.is_err() || count != 1 || cell.width <= 0.0
+            || (cell.bidiLevel % 2 == 1) != rtl
+        {
+            return false;
+        }
+        let feather = (size * 0.32).min(cell.width * 0.8).max(1.0);
+        let direction = if rtl { -1.0 } else { 1.0 };
+        let start = if rtl { cell.left + cell.width } else { cell.left };
+        let edge = start + direction * (cell.width + feather) * progress.clamp(0.0, 1.0);
+        let Some(brush) = self.get_or_create_linear_grad_2stop(
+            edge - direction * feather,
+            rect.y,
+            edge,
+            rect.y,
+            Color::rgba(255, 255, 255, 0.98),
+            Color::rgba(255, 255, 255, 0.54),
+        ) else {
+            return false;
+        };
+        unsafe {
+            self.dc.DrawTextLayout(
+                pt2(x, rect.y),
+                &layout,
+                &brush,
+                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+            );
+        }
+        true
+    }
+
     pub(in crate::d2d_renderer) fn get_or_create_marquee_layout(
         &mut self,
         text: &str,
