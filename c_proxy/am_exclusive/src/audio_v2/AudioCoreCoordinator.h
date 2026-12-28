@@ -104,6 +104,9 @@ public:
     std::size_t BufferedFrames() const noexcept {
         return queue_ ? queue_->QueuedFrames() : 0;
     }
+    std::uint64_t DeliveredSourceFrames() const noexcept {
+        return source_ ? source_->DeliveredFrames() : 0;
+    }
     std::size_t PendingSourceFrames() const noexcept {
         // Control-plane EOS checks are in source frames and must include the
         // resampler's lookahead and staged output, even when the queue is empty.

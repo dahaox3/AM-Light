@@ -1690,6 +1690,8 @@ pub struct LyricsViewState {
     last_nonzero_playhead_sec: f64,
     was_playing: bool,
     paused_frozen_acoustic_lat: Option<f64>,
+    // Available only with a verified submitted-frame anchor.
+    pub(crate) gapless_delay_sec: Option<f64>,
     last_playing_acoustic_lat: Option<f64>,
     seen_clamp_reset_seq: u64,
     was_showing_queue: bool,
@@ -1849,6 +1851,7 @@ impl Default for LyricsViewState {
             last_nonzero_playhead_sec: 0.0,
             was_playing: false,
             paused_frozen_acoustic_lat: None,
+            gapless_delay_sec: None,
             last_playing_acoustic_lat: None,
             seen_clamp_reset_seq: 0,
             was_showing_queue: false,
@@ -2777,8 +2780,13 @@ impl LyricsViewState {
     }
 
     #[inline]
-    fn live_acoustic_latency_sec(raw_playhead_sec: f64) -> f64 {
+    fn live_acoustic_latency_sec(&self, raw_playhead_sec: f64) -> f64 {
         if raw_playhead_sec > 0.0 {
+            // These frames go straight to the exclusive sink. The native
+            // renderer and the plugin receive the same calibrated position.
+            if let Some(delay) = self.gapless_delay_sec {
+                return delay;
+            }
             let bin_lat = crate::binaural_dsp::fast_binaural_latency_sec();
             let base = if bin_lat > 0.0 { bin_lat } else { 0.010 };
             base + crate::plugins::audio_dsp::total_latency_sec()
@@ -2791,7 +2799,7 @@ impl LyricsViewState {
     fn calibrated_playhead(&self, raw_playhead_sec: f64) -> f64 {
         let acoustic_lat = if raw_playhead_sec > 0.0 {
             self.paused_frozen_acoustic_lat
-                .unwrap_or_else(|| Self::live_acoustic_latency_sec(raw_playhead_sec))
+                .unwrap_or_else(|| self.live_acoustic_latency_sec(raw_playhead_sec))
         } else {
             0.0
         };
@@ -3138,13 +3146,13 @@ impl LyricsViewState {
             self.paused_frozen_acoustic_lat = None;
             if effective_playhead > 0.0 {
                 self.last_playing_acoustic_lat =
-                    Some(Self::live_acoustic_latency_sec(effective_playhead));
+                    Some(self.live_acoustic_latency_sec(effective_playhead));
             }
         } else if self.paused_frozen_acoustic_lat.is_none() && effective_playhead > 0.0 {
             let frozen_lat = self
                 .last_playing_acoustic_lat
                 .filter(|&lat| lat > 0.0)
-                .unwrap_or_else(|| Self::live_acoustic_latency_sec(effective_playhead));
+                .unwrap_or_else(|| self.live_acoustic_latency_sec(effective_playhead));
             self.paused_frozen_acoustic_lat = Some(frozen_lat);
         }
         self.was_playing = is_playing;
@@ -7937,6 +7945,19 @@ mod custom_stage_tests {
         assert_eq!(frame(&mut view, &state, "id:2"), 0.0);
         assert_eq!(view.remembered_offset("id:1"), Some(0.4));
         assert_eq!(view.remembered_offset("id:2"), Some(0.9));
+    }
+
+    #[test]
+    fn gapless_device_delay_replaces_generic_calibration_once() {
+        let mut view = LyricsViewState::default();
+        view.gapless_delay_sec = Some(0.026);
+        view.sync_offset_sec = 0.125;
+        assert!((view.calibrated_playhead(2.0) - 2.099).abs() < 1e-9);
+        view.paused_frozen_acoustic_lat = Some(0.026);
+        view.gapless_delay_sec = None;
+        assert!((view.calibrated_playhead(2.0) - 2.099).abs() < 1e-9);
+        view.sync_offset_sec = 0.0;
+        assert_eq!(view.calibrated_playhead(0.0), 0.0);
     }
 
     #[test]

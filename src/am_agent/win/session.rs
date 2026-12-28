@@ -17,6 +17,7 @@ pub(in crate::am_agent::win) enum WorkerCmd {
     Control {
         action: String,
         value: Option<f64>,
+        seek_id: Option<u64>,
         reply: mpsc::SyncSender<Result<SmtcState, String>>,
     },
     EnsureConnected {
@@ -2161,7 +2162,9 @@ impl AgentSession {
                         .track_started_at
                         .is_none_or(|t0| t0.elapsed() < OUTGOING_PQI_GUARD_MAX_AGE)
                     && snap.pending_play_tracks;
-                if is_stale_outgoing {
+                if is_stale_outgoing || pqi_id.is_some_and(|pqi| {
+                    snap.reject_gapless_outgoing(pqi, Instant::now())
+                }) {
                     return Ok(None);
                 }
 
@@ -2177,6 +2180,9 @@ impl AgentSession {
                     line1_opt,
                     line2_artist,
                 );
+                if let Some(next) = pqi_id.filter(|&id| snap.pqi_id != Some(id)) {
+                    snap.observe_gapless_change(next, queue_item_is_placeholder, Instant::now());
+                }
                 let settled_adam_id = (!queue_item_is_placeholder)
                     .then_some(adam_id.as_ref())
                     .flatten();
@@ -2687,6 +2693,9 @@ impl Drop for AgentSession {
 }
 
 pub(in crate::am_agent::win) unsafe fn try_complete_audio_onset_from_meter() -> bool {
+    if gapless::try_promote() {
+        return true;
+    }
     let (onset_ep, fallback_ready) = SHARED
         .read()
         .ok()

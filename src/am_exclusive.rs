@@ -4,6 +4,10 @@
 //! copy preferences to a standalone controller or turn it off on shutdown.
 
 pub mod drivers;
+mod progress;
+pub(crate) use progress::PauseProof;
+#[cfg(test)]
+pub(crate) use progress::test_pause_proof;
 
 use once_cell::sync::Lazy;
 use std::collections::VecDeque;
@@ -500,6 +504,8 @@ struct ExclusiveStateMachine {
     playing_item: Option<u64>,
     playing_revisions: Option<(u64, u64)>,
     output_observation: Option<(u64, Instant)>,
+    progress: Option<progress::OutputRun>,
+    progress_seek_epoch: Option<u64>,
     next_transport_epoch: u64,
     pending_arm_epoch: Option<u64>,
     active_seek_epoch: u64,
@@ -520,6 +526,8 @@ impl ExclusiveStateMachine {
             playing_item: None,
             playing_revisions: None,
             output_observation: None,
+            progress: None,
+            progress_seek_epoch: None,
             next_transport_epoch: 0,
             pending_arm_epoch: None,
             active_seek_epoch: 0,
@@ -556,11 +564,13 @@ impl ExclusiveStateMachine {
             };
         }
 
+        self.progress = None;
         self.snapshot.desired_enabled = effective_enabled;
         self.snapshot.hardware_buffer_ms = clamped_ms;
         self.snapshot.allow_resampling = allow_resampling;
 
         if enabled_changed {
+            self.progress_seek_epoch = None;
             self.playing_item = None;
             self.output_observation = None;
             self.current_intent_token = if rotated_token.is_zero() {
@@ -676,6 +686,8 @@ impl ExclusiveStateMachine {
     fn on_agent_connected(&mut self, agent_pid: u32, intent_token: WireGuid) {
         self.snapshot.external_broker = false;
         self.snapshot.connected_agent_pid = Some(agent_pid);
+        self.progress = None;
+        self.progress_seek_epoch = None;
         self.output_observation = None;
         self.current_intent_token = if intent_token.is_zero() {
             fallback_non_zero_guid()
@@ -704,6 +716,7 @@ impl ExclusiveStateMachine {
     }
 
     fn on_agent_disconnected(&mut self) {
+        self.progress = None;
         self.output_observation = None;
         self.playing_item = None;
         self.playing_revisions = None;
@@ -775,7 +788,7 @@ impl ExclusiveStateMachine {
         if role != WIRE_ROLE_AGENT || msg.minor != IPC_PROTOCOL_MINOR {
             return false;
         }
-        if !matches!(msg_type, WIRE_MSG_STATUS_CHANGED | WIRE_MSG_ATTEMPT_FAILED) {
+        if !matches!(msg_type, WIRE_MSG_STATUS_CHANGED | WIRE_MSG_ATTEMPT_FAILED | WIRE_MSG_HEARTBEAT) {
             return false;
         }
 
@@ -787,6 +800,12 @@ impl ExclusiveStateMachine {
         if self.failed_release_pid.is_some() {
             return false;
         }
+        if msg_type == WIRE_MSG_HEARTBEAT {
+            // Timing is never an audio-format report or a UI state change.
+            self.observe_progress(msg);
+            return false;
+        }
+        self.progress = None;
         let prev = self.snapshot.clone();
         if msg.error == WIRE_ERR_ENDPOINT_RELEASE_FAILED {
             // A driver can fail to relinquish its device even after the user
@@ -947,6 +966,7 @@ impl ExclusiveStateMachine {
             return false;
         }
         let prev = self.snapshot.clone();
+        self.progress = None;
         self.snapshot.phase = phase;
         self.snapshot.last_error_code = err_code;
         self.snapshot.last_hresult = hr;
@@ -1021,6 +1041,14 @@ impl ExclusiveStateMachine {
             _ => None,
         };
         let gen = self.allocate_transport_generation(ev);
+        if matches!(ev, ExclusiveTransportEvent::SeekBegin | ExclusiveTransportEvent::SeekCommit) {
+            self.progress_seek_epoch = Some(gen);
+        } else if next != self.playing_item {
+            self.progress_seek_epoch = None;
+        }
+        if !matches!(ev, ExclusiveTransportEvent::PlaybackState { playing: true, queue_item } if queue_item != 0) {
+            self.progress = None;
+        }
         if self.playing_item != next {
             self.output_observation = None;
             self.playing_item = next;
@@ -1182,6 +1210,30 @@ pub(crate) fn live_output_for_agent(
     track_started_at: Instant,
 ) -> Option<String> {
     ENGINE_STATE.try_lock().ok()?.confirmed_output(agent_pid, pqi_id, track_started_at)
+}
+
+/// A recent, advancing endpoint and, if known, the instant when the
+/// previous source tail crossed that endpoint. Never block the player.
+pub(crate) fn gapless_output_epoch(
+    agent_pid: u32, pqi_id: u64, since: Instant,
+) -> Option<(u64, Option<Instant>)> {
+    ENGINE_STATE.try_lock().ok()?.output_epoch(agent_pid, pqi_id, since, Instant::now())
+}
+
+pub(crate) fn gapless_pause_proof(
+    pid: u32, item: u64, epoch: u64, boundary: Instant, now: Instant,
+) -> Option<PauseProof> {
+    ENGINE_STATE.try_lock().ok()?.pause_proof(pid, item, epoch, boundary, now)
+}
+
+pub(crate) fn gapless_resume_proof(
+    proof: PauseProof, resumed: Instant, now: Instant,
+) -> Option<(u64, Instant)> {
+    ENGINE_STATE.try_lock().ok()?.resume_proof(proof, resumed, now)
+}
+
+pub(crate) fn gapless_latency(agent_pid: u32, pqi_id: u64, epoch: u64) -> Option<f64> {
+    ENGINE_STATE.try_lock().ok()?.output_latency(agent_pid, pqi_id, epoch, Instant::now())
 }
 
 /// Fast, short-lock read of the exclusive audio status for the UI render loop.
@@ -2428,10 +2480,24 @@ mod win_runtime {
         }
         bump_state_rev();
         wake_ui();
+        let clock_capable = hello.decode_format() == "lc1";
         crate::logger::info(
             "am_exclusive",
-            &format!("AMPLibraryAgent pid={client_pid} connected to embedded broker"),
+            &format!("AMPLibraryAgent pid={client_pid} connected to embedded broker output_clock_lc1={clock_capable}"),
         );
+        // One proof of negotiated, live timing per connection. Never write
+        // files under the broker lock or from a real-time callback.
+        let mut received_clock = false;
+        let mut process_agent = |msg: &WireIpcMessage| {
+            let mut st = lock_state();
+            let changed = st.on_agent_message(msg);
+            if !received_clock && st.progress.is_some() {
+                received_clock = true;
+                drop(st);
+                crate::logger::info("lyrics-clock", "first authenticated output sample accepted");
+            }
+            changed
+        };
 
         if !flush_embedded_broker_outbound(pipe, write_ev, user_sid) {
             let mut st = lock_state();
@@ -2470,7 +2536,7 @@ mod win_runtime {
                                 if t == WIRE_MSG_GOODBYE {
                                     break;
                                 }
-                                let changed = lock_state().on_agent_message(&incoming);
+                                let changed = process_agent(&incoming);
                                 if changed {
                                     bump_state_rev();
                                     wake_ui();
@@ -2510,7 +2576,7 @@ mod win_runtime {
                         if t == WIRE_MSG_GOODBYE {
                             break;
                         }
-                        let changed = lock_state().on_agent_message(&incoming);
+                        let changed = process_agent(&incoming);
                         if changed {
                             bump_state_rev();
                             wake_ui();

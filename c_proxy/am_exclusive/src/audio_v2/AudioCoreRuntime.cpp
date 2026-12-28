@@ -1147,8 +1147,8 @@ void AudioCoreRuntime::OnAudioUnitStopped(void* unit) noexcept {
 void AudioCoreRuntime::OnAudioUnitUninitialized(void* unit, std::uint64_t lastObservation) noexcept {
     if (!UiEnabled()) return;
     ControlScope lock(*this);
-    ExtendSeekQuietPeriodLocked();
     if (graphUnit_ != unit) return;
+    ExtendSeekQuietPeriodLocked();
     (void)RetireDirectSelectionLocked();
     if (seekFence_ && seekRebuild_.unit == unit && lastObservation != 0) {
         seekRebuild_.lastObservation = lastObservation;
@@ -1248,8 +1248,8 @@ void* AudioCoreRuntime::OnNativeClientStopped(void* client, HRESULT result) noex
     if (!UiEnabled() || FAILED(result)) return nullptr;
     if (nativeHandoffPending_.load(std::memory_order_acquire)) return nullptr;
     ControlScope lock(*this);
-    ExtendSeekQuietPeriodLocked();
     if (nativeClient_.load(std::memory_order_acquire) != client) return nullptr;
+    ExtendSeekQuietPeriodLocked();
     nativeStarted_ = false;
     if (graphControlPending_ || graphPaused_ || userPauseIntent_) {
         // Stopping the Apple AudioUnit can synchronously stop its native
@@ -1355,6 +1355,10 @@ bool AudioCoreRuntime::OnStreamingProducerEndOfStream(void* converter) noexcept 
         return sealed;
     }
 
+    // This is a candidate, never a timer. Count only source frames already
+    // accepted by this generation. An actual continuation requires more PCM
+    // on the same open queue, output advancement and a distinct queue item.
+    streamingTailFrame_ = coordinator_.Stats().capturedFrames;
     streamingEofCandidateConverter_.store(converter, std::memory_order_release);
     Wake();
     return true;
@@ -1561,8 +1565,11 @@ DWORD WINAPI AudioCoreRuntime::WorkerThunk(void* context) noexcept {
 }
 
 DWORD AudioCoreRuntime::WorkerMain() noexcept {
+    constexpr DWORD pollMs = 50;
+    DWORD waitMs = pollMs;
     while (!workerStop_.load(std::memory_order_acquire)) {
-        if (wakeEvent_) WaitForSingleObject(wakeEvent_, 50);
+        if (wakeEvent_) WaitForSingleObject(wakeEvent_, waitMs);
+        waitMs = pollMs;
         if (workerStop_.load(std::memory_order_acquire)) break;
         // The only event dispatcher while the worker runs (see Emit).
         FlushPendingEvents();
@@ -1657,6 +1664,10 @@ DWORD AudioCoreRuntime::WorkerMain() noexcept {
                         continue;
                     }
                     if (released == S_OK) {
+                        // The media queue survives pause; the endpoint's counters
+                        // restart at zero. Take the delivery cursor only after the
+                        // consumer has stopped, not two snapshots of a live queue.
+                        endpointSourceBase_ = coordinator_.DeliveredSourceFrames();
                         resumePrebufferPending_ = !userPauseIntent_;
                         if (reset && !userPauseIntent_) endpointRetry_.due = now + 150;
                         Emit(AudioCoreRuntimeEvent::EndpointReleased, S_OK);
@@ -1665,6 +1676,14 @@ DWORD AudioCoreRuntime::WorkerMain() noexcept {
             }
             if (resumePrebufferPending_) TryResumePausedSinkLocked(false, true);
             TryActivateLocked();
+            // Keep the full quiet window. If it ends before our next ordinary
+            // poll, wake for it. No timer while dragging and no spin after
+            // expiry when the graph still lacks data or playback is paused.
+            if (seekFence_ && seekFenceReleaseTick_ && !userPauseIntent_) {
+                const auto now = GetTickCount64();
+                if (seekFenceReleaseTick_ > now)
+                    waitMs = static_cast<DWORD>(std::min<ULONGLONG>(pollMs, seekFenceReleaseTick_ - now));
+            }
             nativePumpBufferedFrames_.store(
                 graphBound_ ? static_cast<std::uint64_t>(coordinator_.BufferedFrames()) : 0,
                 std::memory_order_release);
@@ -1706,10 +1725,59 @@ void AudioCoreRuntime::AdvanceEventEpochLocked() noexcept {
 }
 
 bool AudioCoreRuntime::CanAttributePlaybackLocked() const noexcept {
+    // Quality attribution stays strict even when a selection timed out.
+    return observedPlaybackItem_ == boundPlaybackItem_ && !playbackItemConflict_ &&
+        directSelectionArmGeneration_.load(std::memory_order_acquire) !=
+            boundMediaGeneration_.load(std::memory_order_acquire) &&
+        RunningOutputLocked();
+}
+
+bool AudioCoreRuntime::ReadPlaybackProgress(std::uint64_t revision, std::uint64_t item,
+                                            PlaybackProgress& result) const noexcept {
+    ControlScope lock(*this);
+    result = {};
+    if (revision != latestPlaybackStateRevision_ || item != observedPlaybackItem_ ||
+        !RunningOutputLocked() || coordinator_.IsResampling() ||
+        !coordinator_.IsSourceMappingExact() || resumePrebufferPending_ || resumeProducerPending_)
+        return false;
+    const auto sink = coordinator_.Sink().Stats();
+    LARGE_INTEGER tick{};
+    if (!QueryPerformanceCounter(&tick)) return false;
+    const auto source = coordinator_.Stats();
+    const auto rate = coordinator_.OutputFormat().sampleRate;
+    // ASIO reports real media frames. WASAPI includes silent priming in
+    // its submission count. Never apply padding to the media timeline.
+    const std::uint64_t padding = coordinator_.Sink().UsesAsio() ? 0 : sink.controlledSilenceFrames;
+    if (!rate || sink.submittedFrames <= padding || !sink.clientStarts || sink.endOfStreamSubmitted ||
+        endpointSourceBase_ > source.capturedFrames ||
+        sink.submittedFrames - padding > source.capturedFrames - endpointSourceBase_ ||
+        sink.getBufferFailures ||
+        sink.releaseBufferFailures || FAILED(sink.lastError) || source.droppedFrames ||
+        source.source.mappingFailures) return false;
+
+    result.epoch = eventEpoch_;
+    result.seekEpoch = latestSeekEpoch_;
+    result.media = coordinator_.MediaGeneration();
+    // All four counters are monotonic within a media generation. A change
+    // invalidates the broker's previous boundary proof. A past source wait
+    // must not permanently disable timing for every subsequent clean song.
+    result.continuity = sink.clientStarts + sink.controlledSilenceFrames +
+                        sink.sourceWaits + sink.underruns;
+    result.submitted = endpointSourceBase_ + (sink.submittedFrames - padding);
+    result.qpc = tick.QuadPart;
+    result.rate = rate;
+    result.latency = sink.outputLatencyFrames;
+    if (streamingTailFrame_ > endpointSourceBase_ && source.capturedFrames > streamingTailFrame_ &&
+        result.submitted >= streamingTailFrame_) {
+        result.boundary = streamingTailFrame_;
+    }
+    return true;
+}
+
+bool AudioCoreRuntime::RunningOutputLocked() const noexcept {
     const auto generation = boundMediaGeneration_.load(std::memory_order_acquire);
     return UiEnabled() && graphBound_ && generation && playbackStateAvailable_ &&
         observedPlaybackPlaying_ && latestPlaybackStateRevision_ && observedPlaybackItem_ &&
-        observedPlaybackItem_ == boundPlaybackItem_ && !playbackItemConflict_ &&
         !userPauseIntent_ && !seekFence_ && !graphPaused_ && !graphControlPending_ &&
         !endOfStreamDrainPending_ && !streamingProducerDrainPending_ &&
         !streamingEofCandidateConverter_.load(std::memory_order_acquire) &&
@@ -1717,7 +1785,10 @@ bool AudioCoreRuntime::CanAttributePlaybackLocked() const noexcept {
         graphConverter_ == BoundConverter() && graphConverter_ &&
         coordinator_.Phase() == AudioCoreGatePhase::Active &&
         coordinator_.SinkState() == WasapiSinkState::Running &&
-        directSelectionArmGeneration_.load(std::memory_order_acquire) != generation &&
+        // A cancelled selection can leave an arm behind until the next
+        // dispose. Apply the same deadline as the graph's selection guard.
+        (directSelectionArmGeneration_.load(std::memory_order_acquire) != generation ||
+         GetTickCount64() > directSelectionArmDeadlineTick_.load(std::memory_order_acquire)) &&
         transportSkipArmGeneration_.load(std::memory_order_acquire) != generation;
 }
 
@@ -2034,6 +2105,8 @@ void AudioCoreRuntime::TryBindGraphLocked() noexcept {
         return;
     }
     boundConverter_.store(graphConverter_, std::memory_order_release);
+    streamingTailFrame_ = 0;
+    endpointSourceBase_ = 0;
     boundMediaGeneration_.store(generation, std::memory_order_release);
     graphBound_ = true;
     boundPlaybackItem_ = playbackStateAvailable_ ? observedPlaybackItem_ : 0;

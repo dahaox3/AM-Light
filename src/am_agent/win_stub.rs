@@ -44,7 +44,12 @@ pub fn set_repeat_mode(mode: RepeatMode) -> Result<SmtcState, String> {
     set_desired_repeat_mode(mode);
     Ok(SmtcState::default())
 }
-pub fn control(_action: &str, _value: Option<f64>) -> Result<SmtcState, String> {
+pub fn control(action: &str, value: Option<f64>) -> Result<SmtcState, String> {
+    control_with_seek_intent(action, value, None)
+}
+pub fn control_with_seek_intent(
+    _action: &str, _value: Option<f64>, _intent: Option<SeekIntent>,
+) -> Result<SmtcState, String> {
     Err("仅支持 Windows 平台".to_string())
 }
 pub fn notify_optimistic_pause() {}

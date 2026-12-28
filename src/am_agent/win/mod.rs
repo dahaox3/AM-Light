@@ -562,11 +562,12 @@ pub(in crate::am_agent::win) fn handle_incoming_playback_event(plist: &PlistValu
         .get("scrubberState")
         .or_else(|| time_d.and_then(|d| d.get("scrubberState")))
         .and_then(PlistValue::as_str);
-    let cur_time_opt = root
+    let mut cur_time_opt = root
         .get("currentTime")
         .or_else(|| time_d.and_then(|d| d.get("currentTime")))
         .or_else(|| now_d.and_then(|d| d.get("currentTime")))
         .and_then(PlistValue::as_f64);
+    let has_time_packet = cur_time_opt.is_some_and(|t| t.is_finite() && t >= 0.0);
     let dur_opt = root
         .get("duration")
         .or_else(|| now_d.and_then(|d| d.get("duration")))
@@ -631,13 +632,20 @@ pub(in crate::am_agent::win) fn handle_incoming_playback_event(plist: &PlistValu
     let mut changed = false;
     let mut mismatch_to_log: Option<MismatchLogRecord> = None;
     let mut exclusive_pb_event: Option<(bool, u64)> = None;
+    let mut check_gapless = false;
+    let mut seek_update = None;
+    let mut late_ms = None;
     if let Ok(mut snap) = SHARED.write() {
+        // Roll back before capturing the old clock. A status-only packet
+        // must not reapply the optimistic target after expiry.
+        changed |= snap.expire_manual_seek(now_inst);
         let was_advancing = snap.status == "Playing"
             && !snap.awaiting_audio_onset
             && !snap.scrubber_indeterminate
             && snap.seeking_in_flight == 0
             && snap.anchor_instant.is_some();
         let mut just_switched_pqi = false;
+        let mut accepted_playing_time = None;
 
         let incoming_artist = np_artist
             .filter(|s| !s.is_empty())
@@ -660,7 +668,7 @@ pub(in crate::am_agent::win) fn handle_incoming_playback_event(plist: &PlistValu
                 && (snap.cmd_in_flight
                     || snap.pending_play_tracks
                     || cur_time_opt.is_none_or(|t| t >= 0.5));
-            if is_stale_outgoing {
+            if is_stale_outgoing || snap.reject_gapless_outgoing(pqi, now_inst) {
                 return;
             }
 
@@ -673,6 +681,10 @@ pub(in crate::am_agent::win) fn handle_incoming_playback_event(plist: &PlistValu
                 np_title,
                 incoming_artist,
             );
+            if snap.pqi_id != Some(pqi) {
+                snap.observe_gapless_change(pqi, incoming_is_placeholder, now_inst);
+                cur_time_opt = snap.gapless_event_time(cur_time_opt, now_inst);
+            }
             let settled_np_aid = (!incoming_is_placeholder)
                 .then_some(np_aid.as_ref())
                 .flatten();
@@ -1211,25 +1223,29 @@ pub(in crate::am_agent::win) fn handle_incoming_playback_event(plist: &PlistValu
             && (explicit_is_playing == Some(true) || snap.play_btn_shows_pause)
             && !snap.scrubber_indeterminate;
 
+        if scrubber_is_indet_pkt || is_authoritative_paused_pkt || optimistic_pause_active {
+            snap.gapless = None;
+        }
+        // Recheck identity and status after applying this event's controls.
+        if cur_time_opt.is_none() {
+            snap.expire_manual_seek(now_inst);
+        }
+        if scrubber_is_indet_pkt {
+            snap.paused_output = None;
+        }
+        cur_time_opt = snap.observe_output_resume(cur_time_opt, next_status, now_inst);
+        snap.observe_gapless_playback(next_status, now_inst);
+        let already_late = snap.gapless_delay_ms().is_some();
+        cur_time_opt = snap.gapless_event_time(cur_time_opt, now_inst);
+        if !already_late {
+            late_ms = snap.gapless_delay_ms();
+        }
         if let Some(t) = cur_time_opt {
             let suppress_zero = snap
                 .pending_reload_seek
                 .map(|target| target > 1.0 && t < 1.0)
                 .unwrap_or(false);
-            let stale_pre_seek = (snap.status == "Playing" || snap.status == "Paused")
-                && snap.optimistic_seek_target.is_some_and(|(target, until)| {
-                    (now_inst < until || snap.seeking_in_flight > 0)
-                        && (t - target).abs() > 0.35
-                });
-            if (snap.status != "Playing" && snap.status != "Paused")
-                || snap.optimistic_seek_target.is_some_and(|(target, until)| {
-                    (now_inst >= until && snap.seeking_in_flight == 0)
-                        || (t - target).abs() <= 0.35
-                })
-            {
-                snap.optimistic_seek_target = None;
-            }
-            if !suppress_zero && !stale_pre_seek {
+            if !suppress_zero && !snap.reject_stale_seek_time(t, now_inst) {
                 if t < 2.5 {
                     if let Some(PendingPlaybackExpectation::SkipTrack {
                         action,
@@ -1298,6 +1314,10 @@ pub(in crate::am_agent::win) fn handle_incoming_playback_event(plist: &PlistValu
                 let can_advance_on_time_event = snap.status == "Playing"
                     && !snap.awaiting_audio_onset
                     && !snap.scrubber_indeterminate;
+                if can_advance_on_time_event {
+                    accepted_playing_time = Some(t);
+                    seek_update = snap.seek_event_ms(t, now_inst);
+                }
                 let effective_t = if can_advance_on_time_event && t > 0.02 {
                     t.max(0.0) + 0.018
                 } else {
@@ -1350,6 +1370,12 @@ pub(in crate::am_agent::win) fn handle_incoming_playback_event(plist: &PlistValu
                     snap.anchor_instant = can_advance_on_time_event.then_some(now_inst);
                     changed = true;
                 }
+            } else if !suppress_zero {
+                changed |= snap.settle_filtered_seek_status(
+                    next_status == Some("Playing") && backend_playing_confirmed,
+                    cur_pos_before,
+                    now_inst,
+                );
             }
         } else if snap.status == "Playing" {
             if snap.awaiting_audio_onset && backend_playing_confirmed {
@@ -1422,15 +1448,24 @@ pub(in crate::am_agent::win) fn handle_incoming_playback_event(plist: &PlistValu
                 changed = true;
             }
         }
+        // was_advancing describes the old item on a single-packet transition.
+        // The successor may have a valid currentTime without any controls.
+        let started_from_time = snap.gapless_started_from_time(accepted_playing_time, now_inst);
         exclusive_pb_event = match next_status {
             Some("Playing") => Some((true, snap.pqi_id.unwrap_or(0))),
             Some("Paused") if !snap.desired_playing => Some((false, snap.pqi_id.unwrap_or(0))),
             Some("Stopped") => Some((false, snap.pqi_id.unwrap_or(0))),
-            _ if !was_advancing && snap.status == "Playing" && !snap.awaiting_audio_onset => {
+            _ if (!was_advancing || started_from_time)
+                && snap.status == "Playing" && !snap.awaiting_audio_onset => {
                 Some((true, snap.pqi_id.unwrap_or(0)))
             }
             _ => None,
         };
+        // An already-running clock can filter out duplicate zero packets.
+        // Their arrival still lets us check a pending, independently proven
+        // boundary without waiting for the next worker timeout.
+        check_gapless = (snap.awaiting_gapless_proof(now_inst) || snap.awaiting_output_resume(now_inst))
+            && (has_time_packet || matches!(exclusive_pb_event, Some((true, _))));
     }
     if let Some((playing, queue_item)) = exclusive_pb_event {
         crate::am_exclusive::notify_transport(
@@ -1440,11 +1475,20 @@ pub(in crate::am_agent::win) fn handle_incoming_playback_event(plist: &PlistValu
             },
         );
     }
+    let promoted = check_gapless && gapless::try_promote();
+    if let Some((position, elapsed)) = seek_update {
+        crate::logger::info("audio-clock", &format!(
+            "seek first current_ms={position} after_commit_ms={elapsed}"
+        ));
+    }
+    if let Some(delay) = late_ms {
+        crate::logger::info("audio-clock", &format!("gapless delayed_update_ms={delay}"));
+    }
     if let Some(rec) = mismatch_to_log {
         log_playback_mismatch(&rec);
         changed = true;
     }
-    if changed {
+    if changed && !promoted {
         AGENT_STATE_SEQ.fetch_add(1, Ordering::Release);
         crate::audio_viz::wake_registered_ui_window();
     }
@@ -2005,7 +2049,16 @@ pub fn set_repeat_mode(mode: RepeatMode) -> Result<SmtcState, String> {
 }
 
 pub fn control(action: &str, value: Option<f64>) -> Result<SmtcState, String> {
+    control_with_seek_intent(action, value, None)
+}
+
+pub fn control_with_seek_intent(
+    action: &str, value: Option<f64>, intent: Option<SeekIntent>,
+) -> Result<SmtcState, String> {
     validate_control_value(action, value)?;
+    if intent.is_some_and(|i| action != "seek" || !i.is_current()) {
+        return Err("跳转请求已过期".to_string());
+    }
     // Fast-path disconnected/idle checks so idle clicks never wake/spawn `AMPLibraryAgent`
     // or kill `AppleMusic.exe`.
     let (connected, active, has_queue) = match SHARED.read() {
@@ -2016,6 +2069,9 @@ pub fn control(action: &str, value: Option<f64>) -> Result<SmtcState, String> {
             (s.connected, s.active, !s.queue_tracks.is_empty())
         }
     };
+    if intent.is_some() && (!active || !connected) {
+        return Err("跳转请求已过期".to_string());
+    }
     if !connected {
         match decide_idle_control(action, false, active, has_queue) {
             IdleControlDecision::NoOpReturnState => {
@@ -2038,13 +2094,31 @@ pub fn control(action: &str, value: Option<f64>) -> Result<SmtcState, String> {
     }
     let _guard = matches!(action, "next" | "prev").then(enter_play_cmd_in_flight);
     let (r_tx, r_rx) = mpsc::sync_channel(1);
-    send_to_worker(WorkerCmd::Control {
+    let seek_id = if action == "seek" {
+        let mut snap = SHARED.write().unwrap_or_else(|p| p.into_inner());
+        let id = snap.queue_seek_intent(intent, value.unwrap_or(0.0).max(0.0), Instant::now())
+            .ok_or_else(|| "跳转请求已过期".to_string())?;
+        Some(id)
+    } else {
+        None
+    };
+    let result = send_to_worker(WorkerCmd::Control {
         action: action.to_string(),
         value,
+        seek_id,
         reply: r_tx,
-    })?;
-    r_rx.recv_timeout(Duration::from_secs(15))
-        .map_err(|_| "执行播放控制指令超时".to_string())?
+    }).and_then(|()| {
+        r_rx.recv_timeout(Duration::from_secs(15))
+            .map_err(|_| "执行播放控制指令超时".to_string())?
+    });
+    // Includes dispatch failure, disconnection before the RPC, and timeouts.
+    // The worker normally settled this ID already, or a newer ID owns it.
+    if let Some(id) = seek_id.filter(|_| result.is_err()) {
+        SHARED.write().unwrap_or_else(|p| p.into_inner())
+            .finish_manual_seek(id, false, Instant::now());
+        bump_state_seq();
+    }
+    result
 }
 
 /// Immediately freezes the lock-free playhead anchor on the UI thread when the user pauses,
@@ -2057,6 +2131,7 @@ pub fn notify_optimistic_pause() {
         Ok(mut snap) => {
             if snap.active && snap.status == "Playing" {
                 let frozen = snap.current_position_sec();
+                snap.capture_output_pause(frozen, Instant::now());
                 snap.anchor_pos_sec = frozen;
                 snap.anchor_instant = None;
                 snap.status = "Paused".to_string();
@@ -2079,6 +2154,7 @@ pub fn notify_optimistic_pause() {
             let mut snap = p.into_inner();
             if snap.active && snap.status == "Playing" {
                 let frozen = snap.current_position_sec();
+                snap.capture_output_pause(frozen, Instant::now());
                 snap.anchor_pos_sec = frozen;
                 snap.anchor_instant = None;
                 snap.status = "Paused".to_string();

@@ -13,7 +13,9 @@ impl D2DRenderer {
         Self::new_with_composition_order(hwnd, width_px, height_px, dpi_scale, false)
     }
 
-    /// Only the player paints native controls and menus over a windowed WebView2 stage.
+    /// The native player stays opaque behind its windowed WebView2 child. A transparent
+    /// rectangle in a topmost DComp visual can expose the desktop when the child has
+    /// not presented yet, or when it is resized, hidden or destroyed.
     #[cfg(feature = "full-app")]
     pub(crate) fn new_for_player(
         hwnd: HWND,
@@ -21,7 +23,7 @@ impl D2DRenderer {
         height_px: u32,
         dpi_scale: f32,
     ) -> Result<Self, String> {
-        Self::new_with_composition_order(hwnd, width_px, height_px, dpi_scale, true)
+        Self::new(hwnd, width_px, height_px, dpi_scale)
     }
 
     fn new_with_composition_order(
@@ -204,8 +206,8 @@ impl D2DRenderer {
             if let Some(dc_dev) = crate::win_compat::try_create_dcomp_device(&dxgi_device) {
                 if let (Ok(sc), Ok(tgt), Ok(vis)) = (
                     dxgi_factory.CreateSwapChainForComposition(&d3d_device, &desc_comp, None),
-                    // The player clears the stage to transparent before drawing overlays,
-                    // so DWM can composite the live child HWND underneath those controls.
+                    // The player uses the lower visual tree. Its opaque frame remains
+                    // behind the lyrics child during navigation, resize and teardown.
                     dc_dev.CreateTargetForHwnd(hwnd, above_children),
                     dc_dev.CreateVisual(),
                 ) {
@@ -3005,27 +3007,6 @@ impl D2DRenderer {
 
     pub fn logical_height(&self) -> f32 {
         (self.height_px as f32) / self.dpi_scale
-    }
-
-    /// Expose the live child through the player swap chain. Use the same integer pixel
-    /// edges as SetWindowPos, avoiding one-pixel seams at fractional Windows scaling.
-    #[cfg(feature = "full-app")]
-    pub(crate) fn reveal_child_window(&self, x: i32, y: i32, width: i32, height: i32) {
-        if !self.composes_above_children || width <= 0 || height <= 0 {
-            return;
-        }
-        let dpi = self.dpi_scale.max(1.0);
-        let clip = D2D_RECT_F {
-            left: x as f32 / dpi,
-            top: y as f32 / dpi,
-            right: x.saturating_add(width) as f32 / dpi,
-            bottom: y.saturating_add(height) as f32 / dpi,
-        };
-        unsafe {
-            self.dc.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED);
-            self.dc.Clear(Some(&D2D1_COLOR_F::default()));
-            self.dc.PopAxisAlignedClip();
-        }
     }
 
     pub fn begin_draw(&mut self, clear_color: Color) {

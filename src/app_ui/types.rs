@@ -919,7 +919,14 @@ pub enum AsyncMsg {
     LocalCoversBatchRematchFinished {
         matched_count: usize,
     },
+    /// A transport reply can become stale even after the worker has sent it.
+    PlaybackControlUpdated {
+        dispatch_seq: u64,
+        state: SmtcState,
+    },
     PlaybackControlRejected {
+        dispatch_seq: u64,
+        seek: bool,
         error: String,
         refresh: Option<SmtcState>,
     },

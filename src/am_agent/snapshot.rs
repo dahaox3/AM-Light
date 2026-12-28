@@ -271,11 +271,18 @@ pub(in crate::am_agent) struct SharedSnapshot {
     pub(in crate::am_agent) anchor_pos_sec: f64,
     pub(in crate::am_agent) anchor_instant: Option<Instant>,
     pub(in crate::am_agent) track_started_at: Option<Instant>,
+    #[cfg(target_os = "windows")]
+    pub(in crate::am_agent) gapless: Option<super::gapless::GaplessStart>,
+    #[cfg(target_os = "windows")]
+    pub(in crate::am_agent) paused_output: Option<super::gapless::PausedOutput>,
+    #[cfg(target_os = "windows")]
+    pub(in crate::am_agent) seek_trace: Option<super::seek_trace::SeekTrace>,
     pub(in crate::am_agent) awaiting_audio_onset: bool,
     pub(in crate::am_agent) onset_playing_confirmed_at: Option<Instant>,
     pub(in crate::am_agent) scrubber_indeterminate: bool,
     pub(in crate::am_agent) can_be_positioned: bool,
     pub(in crate::am_agent) pending_reload_seek: Option<f64>,
+    pub(in crate::am_agent) manual_seek: Option<super::manual_seek::ManualSeek>,
     pub(in crate::am_agent) optimistic_seek_target: Option<(f64, Instant)>,
     pub(in crate::am_agent) optimistic_pause_until: Option<Instant>,
     pub(in crate::am_agent) post_resume_resync_until: Option<Instant>,
@@ -330,11 +337,18 @@ impl Default for SharedSnapshot {
             anchor_pos_sec: 0.0,
             anchor_instant: None,
             track_started_at: None,
+            #[cfg(target_os = "windows")]
+            gapless: None,
+            #[cfg(target_os = "windows")]
+            paused_output: None,
+            #[cfg(target_os = "windows")]
+            seek_trace: None,
             awaiting_audio_onset: false,
             onset_playing_confirmed_at: None,
             scrubber_indeterminate: false,
             can_be_positioned: false,
             pending_reload_seek: None,
+            manual_seek: None,
             optimistic_seek_target: None,
             optimistic_pause_until: None,
             post_resume_resync_until: None,
@@ -606,6 +620,13 @@ impl SharedSnapshot {
     /// The `AMPLibraryAgent` session is gone without a clean shutdown. The song and queue stay so
     /// that Play can resume them, so the playhead is frozen where it stopped.
     pub(in crate::am_agent) fn mark_connection_lost(&mut self) {
+        self.abandon_manual_seek(Instant::now());
+        #[cfg(target_os = "windows")]
+        {
+            self.gapless = None;
+            self.paused_output = None;
+            self.seek_trace = None;
+        }
         self.inspector_format = None;
         self.anchor_pos_sec = self.current_position_sec();
         self.anchor_instant = None;

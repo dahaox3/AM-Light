@@ -465,12 +465,19 @@ impl MusicBackend for AppleMusicNativeBackend {
             let act = req.action;
             let seek_sec = req.seek_sec;
             let builtin = req.am_builtin_enabled;
+            let intent = req.apple_seek_intent;
             tokio::task::spawn_blocking(move || {
+                if intent.is_some_and(|seek| !seek.is_current()) {
+                    return Err("跳转请求已过期".to_owned());
+                }
                 if am_agent::is_agent_active()
                     || am_agent::is_agent_connected()
                     || (builtin && !am_agent::get_queue_tracks().is_empty())
                 {
-                    am_agent::control(&act, seek_sec)
+                    am_agent::control_with_seek_intent(&act, seek_sec, intent)
+                } else if intent.is_some_and(|seek| seek.requires_agent()) {
+                    // A lost session must not transfer a stale target to SMTC.
+                    Err("播放会话已变更".to_owned())
                 } else {
                     smtc::control_playback_for(
                         SmtcSessionFilter::AppleMusicOnly,

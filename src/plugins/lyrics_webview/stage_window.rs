@@ -145,8 +145,8 @@ impl StageWindow {
         self.pending[usize::from(submenu)] = MenuShape::from_dips(self.bounds, rect, radius, scale);
     }
 
-    /// Legacy HWND swap chains have no per-pixel alpha. Expose just the animated
-    /// menu silhouettes in the host beneath the browser, then restore the full stage.
+    /// Expose only the animated menu silhouettes in the opaque host beneath the
+    /// browser. This works for both DirectComposition and HWND swap chains.
     pub(super) fn finish_menus(&mut self) {
         let shapes = std::mem::take(&mut self.pending);
         let next = shapes.iter().any(Option::is_some).then_some((self.bounds, shapes));
@@ -301,20 +301,29 @@ mod tests {
     }
 
     #[test]
-    fn webview_overlay_player_composites_alpha_without_dpi_seams() {
+    fn webview_overlay_player_keeps_stage_opaque_without_dpi_seams() {
         use crate::d2d_renderer::D2DRenderer;
+        use crate::plugins::lyrics_canvas::{on_render_webview_stage, WebViewStageRenderContext};
         use crate::theme::Color;
 
         let parent = HiddenPlayer::new();
         let mut renderer = D2DRenderer::new_for_player(parent.0, 480, 320, 2.25).unwrap();
-        if !renderer.premultiplied_swapchain {
-            eprintln!("DirectComposition unavailable, legacy HWND test covers this environment");
-            return;
-        }
-        assert!(renderer.composes_above_children);
-        for menu in [false, true, false, true] {
-            renderer.begin_draw(Color::rgb(8, 10, 16));
-            renderer.reveal_child_window(7, 31, 462, 240);
+        assert!(!renderer.composes_above_children);
+        for (is_mounted, menu) in [(false, false), (true, false), (true, true), (true, false)] {
+            renderer.begin_draw(Color::rgba(0, 0, 0, 0.0));
+            let ctx = WebViewStageRenderContext {
+                rect: RectF::new(0.0, 0.0, 480.0 / 2.25, 320.0 / 2.25),
+                plugin_id: "fixture",
+                title: "",
+                artist: "",
+                is_playing: false,
+                position_sec: 0.0,
+                duration_sec: 0.0,
+                glass_off: false,
+                is_mounted,
+                status_message: None,
+            };
+            let _ = on_render_webview_stage(&mut renderer, &ctx);
             if menu {
                 renderer.fill_rounded_rect(
                     RectF::new(40.0, 40.0, 80.0, 50.0), 12.0, Color::rgba(30, 30, 35, 0.85),
@@ -323,17 +332,8 @@ mod tests {
             unsafe { renderer.dc.EndDraw(None, None).unwrap() };
             let (width, _, pixels) = renderer.readback_backbuffer_bgra().unwrap();
             let alpha = |x: u32, y: u32| pixels[((y * width + x) * 4 + 3) as usize];
-            assert_eq!(alpha(7, 31), 0);
-            assert_eq!(alpha(468, 270), 0);
-            assert_eq!(alpha(6, 31), 255);
-            assert_eq!(alpha(7, 30), 255);
-            assert_eq!(alpha(469, 270), 255);
-            assert_eq!(alpha(468, 271), 255);
-            assert_eq!(alpha(90, 90), 0, "rounded menu corner");
-            if menu {
-                assert!((210..=225).contains(&alpha(180, 135)));
-            } else {
-                assert_eq!(alpha(180, 135), 0);
+            for (x, y) in [(0, 0), (479, 319), (7, 31), (468, 270), (90, 90), (180, 135)] {
+                assert_eq!(alpha(x, y), 255, "stage ({x}, {y}), mounted={is_mounted}, menu={menu}");
             }
         }
     }

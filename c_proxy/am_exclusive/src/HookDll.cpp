@@ -3927,6 +3927,8 @@ DWORD WINAPI PipeClientLoop(void*) {
             g_audioCoreRuntime.ResetTransportSession();
             auto hello = NewMessage(MessageType::Hello, Role::Agent);
             CopyText(hello.detail, kAudioContract);
+            // Optional diagnostic capability. Older brokers ignore Hello.format.
+            CopyText(hello.format, L"lc1");
             hello.agentPid = GetCurrentProcessId();
             if (!WriteMessage(pipe, hello)) g_ipcConnected.store(false);
         }
@@ -3937,9 +3939,29 @@ DWORD WINAPI PipeClientLoop(void*) {
         std::uint64_t lastStatusGeneration = 0;
         bool negotiated = false;
         bool routeRejected = false;
+        std::uint64_t progressItem{}, progressRevision{};
+        ULONGLONG nextProgressAt{};
 
         Message incoming{};
         while (g_ipcConnected.load()) {
+            // Use the existing pipe loop, with no timer on an audio thread.
+            // An Apple Playing event may precede the new audio by a period,
+            // or never repeat. Sample again without replaying a transport action.
+            if (progressItem && g_ipcEnabled.load(std::memory_order_acquire) &&
+                GetTickCount64() >= nextProgressAt) {
+                nextProgressAt = GetTickCount64() + 250;
+                ammod::audio_v2::AudioCoreRuntime::PlaybackProgress p{};
+                if (g_audioCoreRuntime.ReadPlaybackProgress(progressRevision, progressItem, p)) {
+                    const auto timing = L"lc1:" + std::to_wstring(p.qpc) + L":" +
+                        std::to_wstring(p.media) + L":" + std::to_wstring(p.continuity) + L":" +
+                        std::to_wstring(p.submitted) + L":" + std::to_wstring(p.boundary) + L":" +
+                        std::to_wstring(p.latency) + L":" + std::to_wstring(p.seekEpoch);
+                    // Optional heartbeat, never a format report for the new song.
+                    SendAgentEvent(MessageType::Heartbeat, RuntimeState::Active, true, {}, nullptr,
+                                   S_OK, ErrorCategory::None, timing, {}, 0, p.epoch, p.rate,
+                                   progressItem, progressRevision);
+                }
+            }
             OutboundAgentEvent outbound{};
             const bool hasOutbound = TakeOutboundAgentEvent(outbound);
             if (hasOutbound && !WriteMessage(pipe, outbound.message)) {
@@ -3969,6 +3991,7 @@ DWORD WINAPI PipeClientLoop(void*) {
                 AcceptBrokerEventContext(incoming);
                 const bool enabled = incoming.enabledIntent != 0;
                 if (!enabled) {
+                    progressItem = 0;
                     routeRejected = false;
                 } else {
                     if (routeRejected) continue;
@@ -4010,6 +4033,12 @@ DWORD WINAPI PipeClientLoop(void*) {
                     L" hardwareBufferMs=" + std::to_wstring(hardwareBufferMs) +
                     L" allowResampling=" + std::to_wstring(incoming.allowResampling));
             } else if (incoming.type == MessageType::TransportIntent) {
+                const auto playback = ammod::ui::ParsePlaybackSnapshot(incoming.detail);
+                // Seeking does not change queue identity. Keep observing the same
+                // declarative Playing revision without ever replaying that intent.
+                // The runtime excludes the fence and stamps the new seek epoch.
+                if (!playback && wcscmp(incoming.detail, L"seek_begin") != 0 &&
+                    wcscmp(incoming.detail, L"seek_commit") != 0) progressItem = 0;
                 if (wcscmp(incoming.detail, L"play_pause") == 0) {
                     g_audioCoreRuntime.OnTransportPlayPause(incoming.generation);
                     Log(L"transport intent play_pause");
@@ -4017,9 +4046,16 @@ DWORD WINAPI PipeClientLoop(void*) {
                     g_audioCoreRuntime.OnTransportPlaybackUnavailable(incoming.generation);
                     Log(L"transport intent playback_unavailable revision=" +
                         std::to_wstring(incoming.generation));
-                } else if (const auto playback = ammod::ui::ParsePlaybackSnapshot(incoming.detail)) {
+                } else if (playback) {
                     g_audioCoreRuntime.OnTransportPlaybackState(incoming.generation,
                         playback->playing, playback->queueItem);
+                    if (playback->playing && playback->queueItem) {
+                        if (progressItem != playback->queueItem) nextProgressAt = 0;
+                        progressItem = playback->queueItem;
+                        progressRevision = incoming.generation;
+                    } else {
+                        progressItem = 0;
+                    }
                     Log(L"transport intent " + std::wstring(incoming.detail) + L" revision=" +
                         std::to_wstring(incoming.generation));
                 } else if (wcscmp(incoming.detail, L"selection_arm") == 0) {

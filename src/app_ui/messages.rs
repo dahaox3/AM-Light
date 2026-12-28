@@ -324,9 +324,18 @@ impl AppUi {
         let drain_start = Instant::now();
         let mut drain_budget_hit = false;
         while let Ok(msg) = self.rx.try_recv() {
+            // Recheck at UI delivery. A newer seek may have started after a
+            // worker checked its sequence, or while it refreshed the backend.
+            if let AsyncMsg::PlaybackControlUpdated { dispatch_seq, .. }
+                | AsyncMsg::PlaybackControlRejected { dispatch_seq, .. } = &msg
+            {
+                if *dispatch_seq != self.control_dispatch_seq.load(std::sync::atomic::Ordering::Acquire) {
+                    continue;
+                }
+            }
             // The regular position report changes nothing but the progress line.
             let shown = match msg {
-                AsyncMsg::PlaybackUpdated(_) => self.steady_playback(),
+                AsyncMsg::PlaybackUpdated(_) | AsyncMsg::PlaybackControlUpdated { .. } => self.steady_playback(),
                 _ => None,
             };
             changed |= shown.is_none();
@@ -2130,7 +2139,8 @@ impl AppUi {
                         self.lyrics_webview_host.set_cover(bytes, "image/jpeg");
                     }
                 }
-                AsyncMsg::PlaybackUpdated(mut st) => {
+                AsyncMsg::PlaybackUpdated(mut st)
+                | AsyncMsg::PlaybackControlUpdated { state: mut st, .. } => {
                     // Monotonic native-stream guard: never let an out-of-order/stale async snapshot
                     // (e.g. intermediate `"Paused"` from `control("next")` or older track) clobber
                     // the live authoritative `native_player` state!
@@ -2595,7 +2605,17 @@ impl AppUi {
                     self.on_track_start_failed(request, error, auto);
                 }
                 AsyncMsg::SavedQueueLoaded(saved) => self.restore_saved_queue(*saved),
-                AsyncMsg::PlaybackControlRejected { error, refresh } => {
+                AsyncMsg::PlaybackControlRejected { seek, error, refresh, .. } => {
+                    if seek {
+                        self.apple_seek_clock = None;
+                        // The session may reject seeking without updating its
+                        // timeline stamp. Do not keep extrapolating the preview.
+                        self.last_smtc_timeline_univ = 0;
+                        if let Some(snap) = refresh.as_ref().filter(|s| s.active && s.position_sec.is_finite()) {
+                            self.playhead_anchor_sec = snap.position_sec.max(0.0);
+                            self.playhead_anchor_inst = Instant::now();
+                        }
+                    }
                     self.optimistic_pause_until = None;
                     self.seek_antibounce_lock = None;
                     self.smtc_optimistic_seek = None;
@@ -5083,11 +5103,9 @@ impl AppUi {
                 if !track_meta_changed
                     && lock_elapsed < std::time::Duration::from_millis(UNIFIED_SEEK_ANTIBOUNCE_MS)
                 {
-                    let expected = if st.status == "Playing" {
-                        lock_target + lock_elapsed.as_secs_f64()
-                    } else {
-                        lock_target
-                    };
+                    let expected = self.guarded_seek_position(
+                        active_be, lock_inst, lock_target, lock_elapsed, st.status == "Playing",
+                    );
                     let expected_clamped = if st.duration_sec > 0.0 {
                         expected.min(st.duration_sec)
                     } else {

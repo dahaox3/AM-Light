@@ -286,6 +286,10 @@ impl AppUi {
 
     /// Makes every start still under way an outdated one.
     pub(in crate::app_ui) fn new_start_request(&mut self) {
+        // Do not let an in-flight seek from the previous song commit to this start.
+        self.position_dispatch_seq.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.control_dispatch_seq.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.apple_seek_clock = None;
         self.play_start_seq = self.play_start_seq.wrapping_add(1);
         self.newest_start.send_replace(NewestStart {
             seq: self.play_start_seq,

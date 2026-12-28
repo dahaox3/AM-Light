@@ -172,6 +172,7 @@ unsafe fn execute_worker_start_tracks_inner(
         snap.audio_onset_watch_epoch = onset_ep;
         snap.play_btn_shows_pause = false;
         snap.seeking_in_flight = 0;
+        snap.manual_seek = None;
         snap.optimistic_seek_target = None;
         clear_optimistic_pause_atomic();
         snap.optimistic_pause_until = None;
@@ -719,6 +720,7 @@ unsafe fn execute_explicit_skip_start(
         snap.audio_onset_watch_epoch = onset_ep;
         snap.play_btn_shows_pause = false;
         snap.seeking_in_flight = 0;
+        snap.manual_seek = None;
         snap.optimistic_seek_target = None;
         snap.optimistic_pause_until = None;
         snap.post_resume_resync_until = None;
@@ -809,20 +811,23 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                     let has_pending_queue_work = session
                         .as_ref()
                         .is_some_and(AgentSession::has_any_pending_queue_work);
-                    let (awaiting, active_playing, has_pending_skip) = SHARED
+                    let (awaiting, active_playing, has_pending_skip, seek_wait) = SHARED
                         .read()
                         .map(|s| {
                             (
-                                s.awaiting_audio_onset && s.desired_playing,
+                                (s.awaiting_audio_onset && s.desired_playing)
+                                    || s.awaiting_gapless_proof(Instant::now())
+                                    || s.awaiting_output_resume(Instant::now()),
                                 s.active && s.status == "Playing",
                                 matches!(
                                     s.pending_expectation,
                                     Some(PendingPlaybackExpectation::SkipTrack { .. })
                                 ),
+                                s.manual_seek_wait(Instant::now()),
                             )
                         })
-                        .unwrap_or((false, false, false));
-                    if awaiting || has_pending_queue_work {
+                        .unwrap_or((false, false, false, None));
+                    let normal = if awaiting || has_pending_queue_work {
                         Duration::from_millis(50)
                     } else if has_pending_skip {
                         Duration::from_millis(250)
@@ -830,7 +835,8 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                         Duration::from_millis(950)
                     } else {
                         Duration::from_secs(30)
-                    }
+                    };
+                    seek_wait.map_or(normal, |wait| normal.min(wait.max(Duration::from_millis(10))))
                 } else {
                     Duration::from_secs(30)
                 };
@@ -932,10 +938,15 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                     Ok(WorkerCmd::Control {
                         action,
                         value,
+                        seek_id,
                         reply,
                     }) => {
                         if let Err(err) = validate_control_value(&action, value) {
                             let _ = reply.send(Err(err));
+                            continue;
+                        }
+                        if seek_id.is_some() && session.is_none() {
+                            let _ = reply.send(Err("跳转请求已过期".to_string()));
                             continue;
                         }
                         let needs_shared_queue =
@@ -1053,6 +1064,7 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                         let mut used_start_or_queue_play = false;
                         let mut adopted_shared_queue_on_success: Option<Vec<AgentTrackInput>> = None;
                         let mut sent_cmd_name: &'static str = "Control";
+                        let mut seek_started = None;
                         let mut sent_cmd_id: u32 = 0;
                         let mut sent_params_summary = format!("action={effective_action}");
                         let mut prev_snap_backup: Option<PrevTrackRollbackState> = None;
@@ -1071,6 +1083,12 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                             String,
                         )> = None;
 
+                        // Waiting for seekability or a rejected confirmation can
+                        // span a song change, timeout, or another drag. Do not
+                        // replay the old target on behalf of a newer command.
+                        let seek_current = || seek_id.is_none_or(|id| {
+                            SHARED.read().is_ok_and(|s| s.manual_seek_current(id, Instant::now()))
+                        });
                         let mut res = if let Some(sess) = session.as_mut() {
                             match effective_action {
                                 "play" => {
@@ -1080,6 +1098,7 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                                     clear_optimistic_pause_atomic();
                                     if let Ok(mut snap) = SHARED.write() {
                                         snap.optimistic_pause_until = None;
+                                        snap.begin_output_resume(Instant::now());
                                     }
                                     if just_connected {
                                         sent_cmd_name = if sess.last_queue.is_empty()
@@ -1282,6 +1301,7 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                                                 snap.audio_onset_watch_epoch = onset_ep;
                                                 snap.play_btn_shows_pause = false;
                                                 snap.seeking_in_flight = 0;
+                                                snap.manual_seek = None;
                                                 snap.optimistic_seek_target = if is_prev_restart {
                                                     Some((
                                                         0.0,
@@ -1479,6 +1499,7 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                                                 snap.audio_onset_watch_epoch = onset_ep;
                                                 snap.play_btn_shows_pause = false;
                                                 snap.seeking_in_flight = 0;
+                                                snap.manual_seek = None;
                                                 snap.optimistic_seek_target = None;
                                                 snap.optimistic_pause_until = None;
                                                 snap.post_resume_resync_until = None;
@@ -1499,41 +1520,44 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                                     }
                                 }
                                 "seek" => {
+                                    let started = Instant::now();
+                                    let sec = value.unwrap_or(0.0).max(0.0);
+                                    sent_params_summary = format!("currentTime={sec:.2}");
+                                    let wait_ms = {
+                                        let mut snap = SHARED.write().unwrap_or_else(|p| p.into_inner());
+                                        let wait_ms = if !snap.can_be_positioned && started < sess.grace_until {
+                                            2_400
+                                        } else {
+                                            0
+                                        };
+                                        let grace = Duration::from_millis(wait_ms);
+                                        if !seek_id.is_some_and(|id| snap.begin_manual_seek(id, started, grace)) {
+                                            drop(snap);
+                                            bump_state_seq();
+                                            let _ = reply.send(Err("跳转请求已过期".to_string()));
+                                            continue;
+                                        }
+                                        snap.gapless = None;
+                                        snap.start_seek_trace(sec, started);
+                                        wait_ms
+                                    };
+                                    seek_started = Some(started);
                                     crate::am_exclusive::notify_transport(
                                         crate::am_exclusive::ExclusiveTransportEvent::SeekBegin,
                                     );
-                                    let sec = value.unwrap_or(0.0).max(0.0);
-                                    sent_params_summary = format!("currentTime={sec:.2}");
-                                    clear_optimistic_pause_atomic();
-                                    if let Ok(mut snap) = SHARED.write() {
-                                        snap.seeking_in_flight =
-                                            snap.seeking_in_flight.saturating_add(1);
-                                        snap.anchor_pos_sec = sec;
-                                        snap.anchor_instant = None;
-                                        snap.optimistic_pause_until = None;
-                                        snap.post_resume_resync_until = None;
-                                        snap.optimistic_seek_target = Some((
-                                            sec,
-                                            Instant::now() + Duration::from_millis(2400),
-                                        ));
-                                    }
-                                    let needs_wait = !SHARED
-                                        .read()
-                                        .map(|s| s.can_be_positioned)
-                                        .unwrap_or(true)
-                                        && Instant::now() < sess.grace_until;
-                                    if needs_wait {
-                                        sess.wait_until_player_seekable(2_400);
+                                    if wait_ms > 0 {
+                                        sess.wait_until_player_seekable(wait_ms);
                                     }
                                     let seek_params = PlistValue::dict([(
                                         "currentTime",
                                         PlistValue::Real(sec),
                                     )]);
                                     let confirm_id = sess.cmds.set_position_with_confirmation;
-                                    let r_confirm = sess.exec_playback_cmd(
-                                        confirm_id,
-                                        Some(seek_params.clone()),
-                                    );
+                                    let r_confirm = if seek_current() {
+                                        sess.exec_playback_cmd(confirm_id, Some(seek_params.clone()))
+                                    } else {
+                                        Err("跳转请求已过期".to_string())
+                                    };
                                     match r_confirm {
                                         Ok(ref p)
                                             if p.get("err")
@@ -1545,6 +1569,7 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                                             sent_cmd_id = confirm_id;
                                             r_confirm
                                         }
+                                        _ if !seek_current() => Err("跳转请求已过期".to_string()),
                                         _ => {
                                             sent_cmd_name = "SetPosition";
                                             sent_cmd_id = sess.cmds.set_position;
@@ -1688,7 +1713,9 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                             Err("播放服务尚未启动".to_string())
                         };
 
-                        // Seamless auto-reconnect once if AMPLibraryAgent died/restarted externally
+                        // Only non-seek commands may reconnect. A fresh session
+                        // has lost the old item binding, and starting a queue
+                        // would turn a failed position change into a play action.
                         let mut reconnected_fresh = just_connected;
                         if res.is_err()
                             && !res.as_ref().is_err_and(|e| e == CLOUD_TRACK_UNSYNCED_ERROR)
@@ -1700,7 +1727,6 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                                     | "stop"
                                     | "prev"
                                     | "next"
-                                    | "seek"
                                     | "volume"
                                     | "shuffle"
                                     | "repeat"
@@ -1776,15 +1802,6 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                                         )
                                     }
                                     "pause" | "stop" => Ok(PlistValue::Null),
-                                    "seek" => {
-                                        sent_cmd_name = "StartOrQueuePlayback";
-                                        sent_cmd_id = fresh.cmds.start_or_queue_playback;
-                                        fresh.resume_queue_on_fresh_session(
-                                            prev_aid.as_deref(),
-                                            prev_req_id.as_deref(),
-                                            value.unwrap_or(0.0).max(0.0),
-                                        )
-                                    }
                                     "volume" => {
                                         let vol = value.unwrap_or(0.75).clamp(0.0, 1.0);
                                         sent_cmd_name = "SetVolume";
@@ -1836,10 +1853,24 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                             }
                         }
 
+                        if matches!(effective_action, "play" | "pause") {
+                            let ok = !reconnected_fresh && res.as_ref().is_ok_and(|r| {
+                                r.get("err").and_then(PlistValue::as_i64).unwrap_or(0) == 0
+                            });
+                            if let Ok(mut snap) = SHARED.write() {
+                                snap.finish_output_command(effective_action == "play", ok);
+                            }
+                        }
                         if effective_action == "seek" {
                             crate::am_exclusive::notify_transport(
                                 crate::am_exclusive::ExclusiveTransportEvent::SeekCommit,
                             );
+                            if let Some(started) = seek_started {
+                                seek_trace::record_result(
+                                    started, value.unwrap_or(0.0).max(0.0), sent_cmd_name,
+                                    res.as_ref().ok(),
+                                );
+                            }
                         }
                         if matches!(effective_action, "next" | "prev") {
                             if let Ok(mut snap) = SHARED.write() {
@@ -1867,9 +1898,8 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                                             )
                                         });
                                     let err_rec = if let Ok(mut snap) = SHARED.write() {
-                                        if effective_action == "seek" {
-                                            snap.seeking_in_flight =
-                                                snap.seeking_in_flight.saturating_sub(1);
+                                        if let Some(id) = seek_id {
+                                            snap.finish_manual_seek(id, false, Instant::now());
                                         }
                                         if effective_action == "pause" {
                                             clear_optimistic_pause_atomic();
@@ -2001,6 +2031,8 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                                             snap.scrubber_indeterminate = false;
                                             snap.play_btn_shows_pause = false;
                                             snap.seeking_in_flight = 0;
+                                            snap.manual_seek = None;
+                                            snap.optimistic_seek_target = None;
                                             snap.optimistic_pause_until = None;
                                             snap.post_resume_resync_until = None;
                                             snap.settled_play_epoch = 0;
@@ -2009,26 +2041,8 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                                             crate::audio_viz::clear_amp_agent_audio_onset_watch();
                                         }
                                         "seek" => {
-                                            let sec = value.unwrap_or(0.0).max(0.0);
-                                            clear_optimistic_pause_atomic();
-                                            snap.seeking_in_flight =
-                                                snap.seeking_in_flight.saturating_sub(1);
-                                            snap.awaiting_audio_onset = false;
-                                            snap.onset_playing_confirmed_at = None;
-                                            snap.scrubber_indeterminate = false;
-                                            snap.optimistic_pause_until = None;
-                                            snap.post_resume_resync_until = None;
-                                            if snap.seeking_in_flight == 0 {
-                                                snap.optimistic_seek_target = None;
-                                                if snap.anchor_instant.is_none()
-                                                    || (snap.current_position_sec() - sec).abs()
-                                                        > 0.30
-                                                {
-                                                    snap.anchor_pos_sec = sec;
-                                                    snap.anchor_instant =
-                                                        (snap.status == "Playing")
-                                                            .then(Instant::now);
-                                                }
+                                            if let Some(id) = seek_id {
+                                                snap.finish_manual_seek(id, true, Instant::now());
                                             }
                                         }
                                         "volume" => {
@@ -2187,18 +2201,9 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                                     if let Some(sess) = session.as_mut() {
                                         sess.applied_repeat_mode = None;
                                     }
-                                } else if effective_action == "seek" {
+                                } else if let Some(id) = seek_id {
                                     if let Ok(mut snap) = SHARED.write() {
-                                        snap.seeking_in_flight =
-                                            snap.seeking_in_flight.saturating_sub(1);
-                                        if snap.seeking_in_flight == 0
-                                            && snap.status == "Playing"
-                                            && !snap.awaiting_audio_onset
-                                            && !snap.scrubber_indeterminate
-                                            && snap.anchor_instant.is_none()
-                                        {
-                                            snap.anchor_instant = Some(Instant::now());
-                                        }
+                                        snap.finish_manual_seek(id, false, Instant::now());
                                     }
                                 } else if effective_action == "pause" {
                                     clear_optimistic_pause_atomic();
@@ -2443,7 +2448,7 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                         let has_pending_queue_work = session
                             .as_ref()
                             .is_some_and(AgentSession::has_any_pending_queue_work);
-                        let (is_active, need_fast_sync, skip_watch_due) = SHARED
+                        let (is_active, need_fast_sync, skip_watch_due, check_seek) = SHARED
                             .read()
                             .map(|s| {
                                 let due = matches!(
@@ -2462,9 +2467,18 @@ pub(in crate::am_agent::win) fn get_worker_sender_with_gen() -> Result<(u64, Sen
                                                 Some(PendingPlaybackExpectation::PlayTrack { .. })
                                             )),
                                     due,
+                                    s.manual_seek.is_some(),
                                 )
                             })
-                            .unwrap_or((false, false, false));
+                            .unwrap_or((false, false, false, false));
+                        // A UI drag can be coalesced away before dispatch, with
+                        // no subsequent time event. Reuse the existing idle tick.
+                        if check_seek && SHARED.try_write().is_ok_and(|mut s| {
+                            s.expire_manual_seek(Instant::now())
+                        }) {
+                            bump_state_seq();
+                            crate::audio_viz::wake_registered_ui_window();
+                        }
                         let fast_sync_interval = if has_pending_queue_work {
                             Duration::from_millis(160)
                         } else {

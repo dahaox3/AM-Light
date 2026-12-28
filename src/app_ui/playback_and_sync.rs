@@ -1,6 +1,27 @@
 use super::*;
 
 impl AppUi {
+    /// Only the Apple seek which created this lock may supply its position.
+    /// A paused lock or a later seek can use the same target, but not the
+    /// same dispatch instant. Keep the regular SMTC preview for other routes.
+    pub(in crate::app_ui) fn guarded_seek_position(
+        &self,
+        backend: PlaybackBackend,
+        started: Instant,
+        target: f64,
+        elapsed: std::time::Duration,
+        playing: bool,
+    ) -> f64 {
+        if backend == PlaybackBackend::AppleMusicNative {
+            if let Some((_, intent)) = self.apple_seek_clock.filter(|(when, _)| *when == started) {
+                if intent.requires_agent() && intent.is_current() {
+                    return intent.position().unwrap_or(target);
+                }
+            }
+        }
+        if playing { target + elapsed.as_secs_f64() } else { target }
+    }
+
     /// Checks NetEase copyright / VIP access before playback. Returns `false` if playback should abort.
     pub(in crate::app_ui) fn check_netease_track_play_access(
         &mut self,
@@ -848,6 +869,18 @@ impl AppUi {
             self.bili_video_engine.stop();
             self.bili_video_stage.presented_frame_session_id = 0;
         }
+        // Seeks are ordered with other changes to the playhead. A following
+        // play() (e.g. repeat one) must not cancel a seek(0) before dispatch.
+        let seeking = effective_act.eq_ignore_ascii_case("seek");
+        if seeking && seek_sec.is_some() {
+            // A manual target always wins over an unconsumed saved resume.
+            self.resume_seek_sec = None;
+        }
+        let position_seq = if seeking || is_next || is_prev || effective_act.eq_ignore_ascii_case("stop") {
+            self.position_dispatch_seq.fetch_add(1, std::sync::atomic::Ordering::AcqRel).wrapping_add(1)
+        } else {
+            0
+        };
         if is_next && self.play_queued_next() {
             return;
         }
@@ -951,6 +984,7 @@ impl AppUi {
             return;
         }
 
+        let mut apple_seek_intent = None;
         if effective_act.eq_ignore_ascii_case("seek") {
             self.optimistic_pause_until = None;
             self.post_resume_sync_until = None;
@@ -958,9 +992,14 @@ impl AppUi {
             if let Some(sec) = seek_sec {
                 let clamped = sec.max(0.0);
                 if backend == PlaybackBackend::AppleMusicNative {
-                    am_agent::notify_optimistic_seek(clamped);
+                    apple_seek_intent = am_agent::notify_optimistic_seek(clamped);
                 }
                 let seek_now = Instant::now();
+                self.apple_seek_clock = apple_seek_intent.map(|intent| (seek_now, intent));
+                // A paused seek might only repaint once. Do not wait for
+                // either periodic bridge interval to send its new position.
+                self.webview_last_clock_push = None;
+                self.webview_last_audio_push = None;
                 self.seek_antibounce_lock = Some((clamped, seek_now));
                 self.smtc_optimistic_seek = Some((clamped, seek_now));
                 self.smtc_seek_pre_univ = self
@@ -1060,7 +1099,7 @@ impl AppUi {
                 if let Some((lock_target, lock_inst)) = self.seek_antibounce_lock {
                     let lock_elapsed = lock_inst.elapsed();
                     if lock_elapsed < std::time::Duration::from_millis(UNIFIED_SEEK_ANTIBOUNCE_MS) {
-                        lock_target + lock_elapsed.as_secs_f64()
+                        self.guarded_seek_position(backend, lock_inst, lock_target, lock_elapsed, true)
                     } else {
                         self.playhead_anchor_sec + self.playhead_anchor_inst.elapsed().as_secs_f64()
                     }
@@ -1168,6 +1207,7 @@ impl AppUi {
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
             + 1;
         let dispatch_seq_arc = self.control_dispatch_seq.clone();
+        let position_seq_arc = self.position_dispatch_seq.clone();
         let coalesce_nav_or_seek = is_next || is_prev || act.eq_ignore_ascii_case("seek");
         let is_seek_cmd = act.eq_ignore_ascii_case("seek");
         let play_pause = (act.eq_ignore_ascii_case("play") || act.eq_ignore_ascii_case("pause"))
@@ -1185,7 +1225,7 @@ impl AppUi {
         let hwnd = self.wake_hwnd;
         self.rt.spawn(async move {
             if is_seek_cmd
-                && dispatch_seq_arc.load(std::sync::atomic::Ordering::Acquire) != dispatch_seq
+                && position_seq_arc.load(std::sync::atomic::Ordering::Acquire) != position_seq
             {
                 return;
             }
@@ -1201,6 +1241,7 @@ impl AppUi {
             let timed = tokio::time::timeout(std::time::Duration::from_secs(12), async move {
                 let res = backends::backend_for(backend)
                     .control_transport(backends::TransportControlRequest {
+                        apple_seek_intent,
                         action: act,
                         seek_sec,
                         spotify_token: sp_tok,
@@ -1215,8 +1256,14 @@ impl AppUi {
                 res
             })
             .await;
+            let superseded = || {
+                dispatch_seq_arc.load(std::sync::atomic::Ordering::Acquire) != dispatch_seq
+            };
             match timed {
                 Err(_elapsed) => {
+                    if is_seek_cmd && superseded() {
+                        return;
+                    }
                     crate::logger::error(
                         "playback",
                         &format!(
@@ -1224,7 +1271,15 @@ impl AppUi {
                             backend, act_for_log
                         ),
                     );
-                    let _ = tx.send(failed("操作超时，请重试".to_string()));
+                    let error = "操作超时，请重试".to_string();
+                    if is_seek_cmd {
+                        // Do not block on a second call into a stalled backend.
+                        let _ = tx.send(AsyncMsg::PlaybackControlRejected {
+                            dispatch_seq, seek: true, error, refresh: None,
+                        });
+                    } else {
+                        let _ = tx.send(failed(error));
+                    }
                 }
                 Ok(Ok(st)) if suppress_native_nav_snapshot => {
                     // If backend returned idle/inactive state, clear `playback_loading` immediately
@@ -1243,15 +1298,27 @@ impl AppUi {
                         }
                     };
                     if !outdated {
-                        let _ = tx.send(AsyncMsg::PlaybackUpdated(st));
+                        let _ = tx.send(if coalesce_nav_or_seek {
+                            AsyncMsg::PlaybackControlUpdated { dispatch_seq, state: st }
+                        } else {
+                            AsyncMsg::PlaybackUpdated(st)
+                        });
                     }
                 }
                 Ok(Err(e)) => {
                     if backend == PlaybackBackend::ExternalSmtc || is_seek_cmd {
+                        if superseded() {
+                            return;
+                        }
                         let refresh = tokio::task::spawn_blocking(unified_playback_snapshot)
                             .await
                             .ok();
-                        let _ = tx.send(AsyncMsg::PlaybackControlRejected { error: e, refresh });
+                        if superseded() {
+                            return;
+                        }
+                        let _ = tx.send(AsyncMsg::PlaybackControlRejected {
+                            dispatch_seq, seek: is_seek_cmd, error: e, refresh,
+                        });
                     } else {
                         let _ = tx.send(failed(e));
                     }

@@ -41,6 +41,8 @@ use tokio::sync::watch;
 
 #[cfg(target_os = "windows")]
 mod stage_window;
+#[cfg(all(test, target_os = "windows"))]
+mod stage_roundtrip;
 
 /// Official Microsoft Edge WebView2 download page shown when runtime or loader is unavailable.
 pub const WEBVIEW2_DOWNLOAD_URL: &str =
@@ -629,7 +631,7 @@ fn sanitize_nonneg_f64(v: f64) -> f64 {
 /// - `16..24`: `position_ms: f64`
 /// - `24..32`: `duration_ms: f64`
 /// - `32..56`: `bpm, beat, kiai, rms, peak_l, peak_r` (`[f32; 6]`)
-/// - `56..72`: reserved (`[u8; 16]`, zeroed)
+/// - `56..72`: reserved, zero by default. The Folia adapter may add a sample timestamp.
 /// - `72..200`: `spectrum: [f32; 32]`
 /// - `200..256`: `waveform: [f32; 14]`
 pub fn encode_audio_binary_frame(
@@ -694,8 +696,18 @@ pub fn encode_audio_ws_frame(
     encode_audio_binary_frame(seq, input, payload);
 }
 
+// The 4-byte WS header precedes the 256-byte AMLK payload. Only the
+// dedicated adapter fills the reserved tail of its header, retaining the
+// original buffer size, layout, flags and generic plugin behavior.
+fn stamp_folia_sample(frame: &mut [u8; AUDIO_WS_FRAME_BYTES], ms: f64) {
+    if ms.is_finite() && ms > 0.0 {
+        frame[60..68].copy_from_slice(&ms.to_le_bytes());
+        frame[68..72].copy_from_slice(b"AMT1");
+    }
+}
+
 #[inline]
-fn unix_now_ms() -> f64 {
+pub(crate) fn unix_now_ms() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs_f64() * 1000.0)
@@ -915,13 +927,28 @@ enum BridgeSource {
     },
 }
 
-#[derive(Default)]
-struct StageFullscreen {
-    active: AtomicBool,
-    exit_requested: AtomicBool,
+impl BridgeSource {
+    fn matches_spec(&self, spec: &WebViewPluginSpec) -> bool {
+        match (self, spec) {
+            (Self::Directory { root_dir, entry, .. }, WebViewPluginSpec::Directory { root_dir: root, .. }) =>
+                root_dir == root && entry == spec.entry_file(),
+            (Self::Inline { html, .. }, WebViewPluginSpec::InlineHtml { html: next, .. }) => html == next,
+            (Self::Inline { html, .. }, WebViewPluginSpec::BuiltinShowcase) =>
+                html == REFERENCE_AURORA_WEBVIEW_HTML,
+            _ => false,
+        }
+    }
 }
 
-impl StageFullscreen {
+#[derive(Default)]
+struct StageSignals {
+    active: AtomicBool,
+    exit_requested: AtomicBool,
+    page_ready: AtomicBool,
+    entry_failed: AtomicBool,
+}
+
+impl StageSignals {
     fn set(&self, active: bool) -> bool {
         if self.active.load(Ordering::Acquire) == active {
             return false;
@@ -942,7 +969,7 @@ impl StageFullscreen {
 
 struct BridgeShared {
     port: u16,
-    fullscreen: Arc<StageFullscreen>,
+    fullscreen: Arc<StageSignals>,
     token: String,
     csp: String,
     source: BridgeSource,
@@ -1011,8 +1038,8 @@ pub struct WebViewBridgeServer {
     shared: Arc<BridgeShared>,
     cmd_rx: Option<Mutex<Receiver<WebViewLyricsCommand>>>,
     shutdown_tx: Option<watch::Sender<bool>>,
+    cleanup_tx: mpsc::Sender<(Option<u32>, PathBuf)>,
     worker_thread: Option<std::thread::JoinHandle<()>>,
-    stopped: bool,
 }
 
 impl WebViewBridgeServer {
@@ -1052,81 +1079,74 @@ impl WebViewBridgeServer {
         };
 
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
-        let (ready_tx, ready_rx) =
-            mpsc::sync_channel::<Result<(SocketAddr, Arc<BridgeShared>), String>>(1);
+        let (cleanup_tx, cleanup_rx) = mpsc::channel();
 
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|e| format!("无法创建 WebView2 桥接运行时: {e}"))?;
 
+        // Bind only an ephemeral IPv4 loopback port. A queued connection can wait
+        // in the OS backlog without blocking the UI on scheduling the worker.
+        let socket = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .map_err(|e| format!("绑定本地桥接端口失败: {e}"))?;
+        socket.set_nonblocking(true)
+            .map_err(|e| format!("绑定本地桥接端口失败: {e}"))?;
+        let addr = socket.local_addr().map_err(|e| format!("读取本地桥接地址失败: {e}"))?;
+        let listener = {
+            let _guard = rt.enter();
+            TcpListener::from_std(socket).map_err(|e| format!("绑定本地桥接端口失败: {e}"))?
+        };
+        let port = addr.port();
+        let csp = format!(
+            "default-src 'self' data: blob:; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws://127.0.0.1:{port}; img-src 'self' data: blob:; font-src 'self' data:; frame-ancestors 'none'; object-src 'none'; base-uri 'none'"
+        );
+
+        let default_clock = WebViewClockState::default();
+        let default_track = WebViewTrackState::default();
+        let default_theme = WebViewThemeState::from_current_theme();
+        let default_lyrics = WebViewLyricsPayload::default();
+
+        let (clock_tx, _) = watch::channel(serialize_envelope("clock", &default_clock));
+        let (track_tx, _) = watch::channel(serialize_envelope("track", &default_track));
+        let (theme_tx, _) = watch::channel(serialize_envelope("theme", &default_theme));
+        let (lyrics_tx, _) =
+            watch::channel(serialize_envelope("lyrics", &default_lyrics));
+        let (audio_tx, _) = watch::channel(AudioFrameSlot::default());
+
+        let shared = Arc::new(BridgeShared {
+            port,
+            fullscreen: Arc::new(StageSignals::default()),
+            token,
+            csp,
+            source,
+            cmd_tx,
+            ws_clients: AtomicUsize::new(0),
+            clock_tx,
+            track_tx,
+            theme_tx,
+            lyrics_tx,
+            audio_tx,
+            audio_seq: AtomicU64::new(0),
+            track_state: Mutex::new(default_track),
+            cover_state: Mutex::new(None),
+            cover_seq: AtomicU64::new(0),
+        });
+
+        ACTIVE_BRIDGE_SERVERS.fetch_add(1, Ordering::SeqCst);
+        struct ActiveBridgeGuard;
+        impl Drop for ActiveBridgeGuard {
+            fn drop(&mut self) {
+                ACTIVE_BRIDGE_SERVERS.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        let active_guard = ActiveBridgeGuard;
+        let server_shared = Arc::clone(&shared);
         let worker_thread = std::thread::Builder::new()
             .name("amlight-wv2-bridge".to_string())
             .spawn(move || {
                 rt.block_on(async move {
-                    let listener = match TcpListener::bind("127.0.0.1:0").await {
-                        Ok(l) => l,
-                        Err(e) => {
-                            let _ = ready_tx.send(Err(format!("绑定本地桥接端口失败: {e}")));
-                            return;
-                        }
-                    };
-                    let addr = match listener.local_addr() {
-                        Ok(a) => a,
-                        Err(e) => {
-                            let _ = ready_tx.send(Err(format!("读取本地桥接地址失败: {e}")));
-                            return;
-                        }
-                    };
-                    let port = addr.port();
-                    let csp = format!(
-                        "default-src 'self' data: blob:; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws://127.0.0.1:{port}; img-src 'self' data: blob:; font-src 'self' data:; frame-ancestors 'none'; object-src 'none'; base-uri 'none'"
-                    );
-
-                    let default_clock = WebViewClockState::default();
-                    let default_track = WebViewTrackState::default();
-                    let default_theme = WebViewThemeState::from_current_theme();
-                    let default_lyrics = WebViewLyricsPayload::default();
-
-                    let (clock_tx, _) = watch::channel(serialize_envelope("clock", &default_clock));
-                    let (track_tx, _) = watch::channel(serialize_envelope("track", &default_track));
-                    let (theme_tx, _) = watch::channel(serialize_envelope("theme", &default_theme));
-                    let (lyrics_tx, _) =
-                        watch::channel(serialize_envelope("lyrics", &default_lyrics));
-                    let (audio_tx, _) = watch::channel(AudioFrameSlot::default());
-
-                    let shared = Arc::new(BridgeShared {
-                        port,
-                        fullscreen: Arc::new(StageFullscreen::default()),
-                        token,
-                        csp,
-                        source,
-                        cmd_tx,
-                        ws_clients: AtomicUsize::new(0),
-                        clock_tx,
-                        track_tx,
-                        theme_tx,
-                        lyrics_tx,
-                        audio_tx,
-                        audio_seq: AtomicU64::new(0),
-                        track_state: Mutex::new(default_track),
-                        cover_state: Mutex::new(None),
-                        cover_seq: AtomicU64::new(0),
-                    });
-
-                    ACTIVE_BRIDGE_SERVERS.fetch_add(1, Ordering::SeqCst);
-                    struct ActiveBridgeGuard;
-                    impl Drop for ActiveBridgeGuard {
-                        fn drop(&mut self) {
-                            ACTIVE_BRIDGE_SERVERS.fetch_sub(1, Ordering::SeqCst);
-                        }
-                    }
-                    let _active_guard = ActiveBridgeGuard;
-
-                    if ready_tx.send(Ok((addr, Arc::clone(&shared)))).is_err() {
-                        return;
-                    }
-
+                    let _active_guard = active_guard;
                     let mut tasks = tokio::task::JoinSet::new();
                     loop {
                         tokio::select! {
@@ -1151,10 +1171,12 @@ impl WebViewBridgeServer {
                                         if matches!(
                                             e.kind(),
                                             ErrorKind::Interrupted | ErrorKind::WouldBlock
+                                                | ErrorKind::ConnectionAborted | ErrorKind::ConnectionReset
                                         ) {
                                             continue;
                                         }
-                                        tokio::time::sleep(Duration::from_millis(5)).await;
+                                        crate::logger::warn("webview", &format!("bridge accept failed: {e}"));
+                                        break;
                                     }
                                 }
                             }
@@ -1166,27 +1188,22 @@ impl WebViewBridgeServer {
                     while tasks.join_next().await.is_some() {}
                 });
                 rt.shutdown_timeout(Duration::from_millis(200));
+                // The listener, client tasks and runtime are gone. Only this old
+                // session's profile can be touched, never a newly opened stage.
+                if let Ok((pid, dir)) = cleanup_rx.try_recv() {
+                    cleanup_ephemeral_dir(pid, dir);
+                }
             })
             .map_err(|e| format!("无法启动 WebView2 桥接线程: {e}"))?;
 
-        match ready_rx.recv() {
-            Ok(Ok((addr, shared))) => Ok(Self {
-                addr,
-                shared,
-                cmd_rx: None,
-                shutdown_tx: Some(shutdown_tx),
-                worker_thread: Some(worker_thread),
-                stopped: false,
-            }),
-            Ok(Err(err)) => {
-                let _ = worker_thread.join();
-                Err(err)
-            }
-            Err(_) => {
-                let _ = worker_thread.join();
-                Err("WebView2 桥接线程在就绪前退出".to_string())
-            }
-        }
+        Ok(Self {
+            addr,
+            shared: server_shared,
+            cmd_rx: None,
+            shutdown_tx: Some(shutdown_tx),
+            cleanup_tx,
+            worker_thread: Some(worker_thread),
+        })
     }
 
     #[inline]
@@ -1305,6 +1322,10 @@ impl WebViewBridgeServer {
     ///
     /// Returns `false` without locking when no WebSocket client is currently connected.
     pub fn push_audio_frame(&self, input: &WebViewAudioFrameInput) -> bool {
+        self.push_sample(input, None)
+    }
+
+    fn push_sample(&self, input: &WebViewAudioFrameInput, sampled_ms: Option<f64>) -> bool {
         if self.shared.ws_clients.load(Ordering::Acquire) == 0 {
             return false;
         }
@@ -1312,6 +1333,9 @@ impl WebViewBridgeServer {
         self.shared.audio_tx.send_modify(|slot| {
             slot.seq = seq;
             encode_audio_ws_frame(seq, input, &mut slot.frame);
+            if let Some(ms) = sampled_ms {
+                stamp_folia_sample(&mut slot.frame, ms);
+            }
         });
         true
     }
@@ -1335,15 +1359,29 @@ impl WebViewBridgeServer {
         self.shared.current_cover_url()
     }
 
-    /// Stops the bridge server synchronously, closing the listener and all WebSocket connections.
-    pub fn stop(&mut self) {
-        if self.stopped {
-            return;
-        }
-        self.stopped = true;
+    fn signal_stop(&mut self) {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send_replace(true);
         }
+    }
+
+    /// Transfer the remaining wait and disk work to this session's bridge thread.
+    /// No COM objects, plugin callbacks or window handles leave the STA.
+    fn retire(&mut self, pid: Option<u32>, dir: PathBuf) {
+        if let Err(err) = self.cleanup_tx.send((pid, dir)) {
+            // An already terminated bridge cannot perform its own cleanup.
+            let (pid, dir) = err.0;
+            let _ = std::thread::Builder::new()
+                .name("amlight-wv2-cleanup".into())
+                .spawn(move || cleanup_ephemeral_dir(pid, dir));
+        }
+        self.signal_stop();
+        drop(self.worker_thread.take());
+    }
+
+    /// Stops the bridge server synchronously, closing the listener and all WebSocket connections.
+    pub fn stop(&mut self) {
+        self.signal_stop();
         if let Some(handle) = self.worker_thread.take() {
             if handle.thread().id() != std::thread::current().id() {
                 let _ = handle.join();
@@ -1696,23 +1734,39 @@ fn has_forbidden_raw_path_tokens(raw_path: &str) -> bool {
 }
 
 fn inject_bridge_script(html: &str, token: &str, fullscreen: bool) -> String {
-    // The first style/layout pass must already have the host state, including
-    // when the document ships its own bridge tag or reloads in fullscreen.
-    let lower = html.to_ascii_lowercase();
-    let mut out = html.to_owned();
-    if !html.contains("am-lyrics-bridge.js") {
-        let pos = lower.find("</head>").unwrap_or(0);
-        out.insert_str(pos, &format!("<script src=\"/am-lyrics-bridge.js?token={token}\"></script>\n"));
-    }
-    let lower = out.to_ascii_lowercase();
-    if let Some(pos) = lower.find("<html") {
-        out.insert_str(pos + 5, &format!(" data-am-fullscreen=\"{fullscreen}\""));
+    // Bundled plugins can inline megabytes of assets. Search just the tag prefixes
+    // and append slices once, without lowercasing or moving the whole page twice.
+    let tag = |needle: &str| {
+        html.match_indices('<').find_map(|(pos, _)| {
+            html.as_bytes()[pos..].get(..needle.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(needle.as_bytes()))
+                .then_some(pos)
+        })
+    };
+    let bridge_at = (!html.contains("am-lyrics-bridge.js")).then(|| tag("</head>").unwrap_or(0));
+    let (state_at, state) = if let Some(pos) = tag("<html") {
+        (pos + 5, format!(" data-am-fullscreen=\"{fullscreen}\""))
     } else {
-        let pos = lower.find("<script").unwrap_or(0);
-        out.insert_str(pos, &format!(
+        let first_script = tag("<script").into_iter().chain(bridge_at).min().unwrap_or(0);
+        (first_script, format!(
             "<script>document.documentElement.dataset.amFullscreen='{fullscreen}'</script>\n"
-        ));
+        ))
+    };
+    let bridge = bridge_at.map(|pos| {
+        (pos, format!("<script src=\"/am-lyrics-bridge.js?token={token}\"></script>\n"))
+    });
+    let mut inserts = [(state_at, state), bridge.unwrap_or_else(|| (html.len(), String::new()))];
+    if inserts[1].0 < inserts[0].0 {
+        inserts.swap(0, 1);
     }
+    let mut out = String::with_capacity(html.len() + inserts[0].1.len() + inserts[1].1.len());
+    let mut copied = 0;
+    for (pos, value) in inserts {
+        out.push_str(&html[copied..pos]);
+        out.push_str(&value);
+        copied = pos;
+    }
+    out.push_str(&html[copied..]);
     out
 }
 
@@ -1736,6 +1790,7 @@ async fn serve_entry_html(stream: &mut TcpStream, shared: &BridgeShared) {
             entry,
         } => {
             if has_forbidden_raw_path_tokens(entry) {
+                shared.fullscreen.entry_failed.store(true, Ordering::Release);
                 write_http_response(
                     stream,
                     403,
@@ -1762,6 +1817,7 @@ async fn serve_entry_html(stream: &mut TcpStream, shared: &BridgeShared) {
                     .await;
                 }
                 Err(code) => {
+                    shared.fullscreen.entry_failed.store(true, Ordering::Release);
                     let reason = if code == 403 { "Forbidden" } else { "Not Found" };
                     write_http_response(
                         stream,
@@ -2977,30 +3033,31 @@ mod win32_com {
 
     impl Drop for WebView2Module {
         fn drop(&mut self) {
-            if self.hmodule == 0 {
+            let handle = std::mem::take(&mut self.hmodule);
+            if handle == 0 {
                 return;
             }
-            let hmodule = HMODULE(self.hmodule as *mut c_void);
-            unsafe {
-                if let Some(can_unload) = self.dll_can_unload_now {
-                    let mut ok = can_unload() == S_OK;
-                    if !ok && self.is_embedded {
-                        for _ in 0..10 {
-                            std::thread::sleep(Duration::from_millis(5));
-                            if can_unload() == S_OK {
-                                ok = true;
-                                break;
-                            }
-                        }
+            if let Some(can_unload) = self.dll_can_unload_now {
+                if unsafe { can_unload() } != S_OK {
+                    if self.is_embedded {
+                        // Keep this LoadLibrary reference alive during the bounded
+                        // retry. No COM pointers or plugin objects cross threads.
+                        let _ = std::thread::Builder::new()
+                            .name("amlight-wv2-unload".into())
+                            .spawn(move || {
+                                for _ in 0..10 {
+                                    std::thread::sleep(Duration::from_millis(5));
+                                    if unsafe { can_unload() } == S_OK {
+                                        unsafe { let _ = FreeLibrary(HMODULE(handle as *mut c_void)); }
+                                        return;
+                                    }
+                                }
+                            });
                     }
-                    if ok {
-                        let _ = FreeLibrary(hmodule);
-                    }
-                } else {
-                    let _ = FreeLibrary(hmodule);
+                    return;
                 }
             }
-            self.hmodule = 0;
+            unsafe { let _ = FreeLibrary(HMODULE(handle as *mut c_void)); }
         }
     }
 
@@ -3012,16 +3069,48 @@ mod win32_com {
     pub(super) enum ComPhase {
         CreatingEnv,
         CreatingController,
+        WaitingForPage,
         Ready,
         Failed(String),
         Closed,
+    }
+
+    impl ComPhase {
+        fn resolve_page(&mut self, signals: &StageSignals) {
+            if *self != Self::WaitingForPage {
+                return;
+            }
+            if signals.entry_failed.load(Ordering::Acquire) {
+                *self = Self::Failed("无法加载网页歌词，已使用内置歌词".to_string());
+            } else if signals.page_ready.load(Ordering::Acquire) {
+                *self = Self::Ready;
+            }
+        }
+    }
+
+    #[test]
+    fn webview_overlay_waits_for_page_and_ignores_late_ready_after_close() {
+        let signals = StageSignals::default();
+        let mut phase = ComPhase::WaitingForPage;
+        phase.resolve_page(&signals);
+        assert_eq!(phase, ComPhase::WaitingForPage);
+        signals.page_ready.store(true, Ordering::Release);
+        phase.resolve_page(&signals);
+        assert_eq!(phase, ComPhase::Ready);
+        phase = ComPhase::Closed;
+        phase.resolve_page(&signals);
+        assert_eq!(phase, ComPhase::Closed);
+        phase = ComPhase::WaitingForPage;
+        signals.entry_failed.store(true, Ordering::Release);
+        phase.resolve_page(&signals);
+        assert!(matches!(phase, ComPhase::Failed(_)));
     }
 
     pub(super) struct ComSessionSlot {
         pub(super) phase: ComPhase,
         parent_hwnd: isize,
         stage_hwnd: isize,
-        fullscreen: Arc<StageFullscreen>,
+        fullscreen: Arc<StageSignals>,
         bounds: WebViewBounds,
         visible: bool,
         entry_url: String,
@@ -3043,39 +3132,45 @@ mod win32_com {
     }
 
     impl ComSessionSlot {
-        fn release_all_interfaces(&mut self) {
-            self.cancelled.store(true, Ordering::SeqCst);
-            self.phase = ComPhase::Closed;
-
-            let webview = std::mem::take(&mut self.webview) as *mut c_void;
-            let controller = std::mem::take(&mut self.controller) as *mut c_void;
-            let env = std::mem::take(&mut self.env) as *mut c_void;
+        fn release_all_interfaces(mut slot: std::sync::MutexGuard<'_, Self>) -> Option<u32> {
+            slot.cancelled.store(true, Ordering::SeqCst);
+            slot.phase = ComPhase::Closed;
+            let pid = slot.browser_pid.take();
+            let webview = std::mem::take(&mut slot.webview) as *mut c_void;
+            let controller = std::mem::take(&mut slot.controller) as *mut c_void;
+            let env = std::mem::take(&mut slot.env) as *mut c_void;
+            let nav_token = std::mem::take(&mut slot.nav_token);
+            let frame_nav_token = std::mem::take(&mut slot.frame_nav_token);
+            let new_win_token = std::mem::take(&mut slot.new_win_token);
+            let msg_token = std::mem::take(&mut slot.msg_token);
+            let key_token = slot.key_token.take();
+            let counted = std::mem::take(&mut slot.counted_active);
+            let module = slot.module.take();
+            // Close/Release can dispatch completion callbacks on this STA. Leave
+            // a cancelled, empty slot for them instead of re-entering its mutex.
+            drop(slot);
 
             unsafe {
                 if !webview.is_null() {
                     let vt = vtbl_of::<ICoreWebView2Vtbl>(webview);
                     let _ = (vt.stop)(webview);
-                    if self.nav_token != 0 {
-                        let _ = (vt.remove_navigation_starting)(webview, self.nav_token);
-                        self.nav_token = 0;
+                    if nav_token != 0 {
+                        let _ = (vt.remove_navigation_starting)(webview, nav_token);
                     }
-                    if self.frame_nav_token != 0 {
+                    if frame_nav_token != 0 {
                         let _ =
-                            (vt.remove_frame_navigation_starting)(webview, self.frame_nav_token);
-                        self.frame_nav_token = 0;
+                            (vt.remove_frame_navigation_starting)(webview, frame_nav_token);
                     }
-                    if self.new_win_token != 0 {
-                        let _ = (vt.remove_new_window_requested)(webview, self.new_win_token);
-                        self.new_win_token = 0;
+                    if new_win_token != 0 {
+                        let _ = (vt.remove_new_window_requested)(webview, new_win_token);
                     }
-                    if self.msg_token != 0 {
-                        let _ = (vt.remove_web_message_received)(webview, self.msg_token);
-                        self.msg_token = 0;
+                    if msg_token != 0 {
+                        let _ = (vt.remove_web_message_received)(webview, msg_token);
                     }
                 }
                 if !controller.is_null() {
                     let vt = vtbl_of::<ICoreWebView2ControllerVtbl>(controller);
-                    if let Some(token) = self.key_token.take() {
+                    if let Some(token) = key_token {
                         let _ = (vt.remove_accelerator_key_pressed)(controller, token);
                     }
                     let _ = (vt.put_is_visible)(controller, 0);
@@ -3086,13 +3181,11 @@ mod win32_com {
                 com_release(controller);
                 com_release(env);
             }
-
-            if self.counted_active {
-                self.counted_active = false;
+            if counted {
                 ACTIVE_WEBVIEW_INSTANCES.fetch_sub(1, Ordering::SeqCst);
             }
-            // Drop the `WebView2Module` reference ONLY after all COM interfaces are released.
-            let _ = self.module.take();
+            drop(module);
+            pid
         }
     }
 
@@ -3290,6 +3383,7 @@ mod win32_com {
                 return S_OK;
             };
             if slot.cancelled.load(Ordering::SeqCst) || slot.phase == ComPhase::Closed {
+                drop(slot);
                 if !created_ctrl.is_null() {
                     let _ = (vtbl_of::<ICoreWebView2ControllerVtbl>(created_ctrl).close)(
                         created_ctrl,
@@ -3416,7 +3510,8 @@ mod win32_com {
             fullscreen,
         })) as *mut c_void;
         let mut msg_token: i64 = 0;
-        let _ = (wv_vt.add_web_message_received)(webview, msg_handler, &mut msg_token);
+        let messages_registered =
+            (wv_vt.add_web_message_received)(webview, msg_handler, &mut msg_token) == S_OK;
         com_release(msg_handler);
 
         // Inject idempotent bridge script and navigate strictly to the authenticated loopback URL.
@@ -3431,6 +3526,7 @@ mod win32_com {
 
         if let Ok(mut slot) = me.slot.lock() {
             if cancelled.load(Ordering::SeqCst) || slot.phase == ComPhase::Closed {
+                drop(slot);
                 com_release(webview);
                 return S_OK;
             }
@@ -3441,12 +3537,14 @@ mod win32_com {
             slot.msg_token = msg_token;
             slot.key_token = keys_registered.then_some(key_token);
             slot.browser_pid = browser_pid;
-            if nav_hr == S_OK {
-                slot.phase = ComPhase::Ready;
+            if !messages_registered {
+                slot.phase = ComPhase::Failed("无法加载网页歌词，已使用内置歌词".to_string());
+            } else if nav_hr == S_OK {
+                slot.phase = ComPhase::WaitingForPage;
                 crate::logger::info(
                     "webview",
                     &format!(
-                        "WebView2 lyrics stage ready (browser_pid={browser_pid:?}, bounds={}x{}@{},{}, visible={visible})",
+                        "WebView2 lyrics stage navigating (browser_pid={browser_pid:?}, bounds={}x{}@{},{}, visible={visible})",
                         bounds.width, bounds.height, bounds.x, bounds.y
                     ),
                 );
@@ -3619,7 +3717,7 @@ mod win32_com {
         allowed_prefix: String,
         cmd_tx: SyncSender<WebViewLyricsCommand>,
         wake_hwnd: usize,
-        fullscreen: Arc<StageFullscreen>,
+        fullscreen: Arc<StageSignals>,
     }
 
     impl StageEventHandler {
@@ -3744,6 +3842,10 @@ mod win32_com {
                     me.request_exit();
                 } else if raw == r#""am-fullscreen-ready""# {
                     post_fullscreen(sender, me.fullscreen.active.load(Ordering::Acquire));
+                } else if raw == r#""am-stage-ready""# {
+                    if !me.fullscreen.page_ready.swap(true, Ordering::AcqRel) {
+                        crate::app_ui::AppUi::post_ui_wake(me.wake_hwnd);
+                    }
                 } else if let Some(cmd) = parse_stage_command(&raw, true) {
                     if me.cmd_tx.try_send(cmd).is_ok() {
                         crate::app_ui::AppUi::post_ui_wake(me.wake_hwnd);
@@ -3783,7 +3885,7 @@ mod win32_com {
             entry_url: String,
             allowed_prefix: String,
             cmd_tx: SyncSender<WebViewLyricsCommand>,
-            fullscreen: Arc<StageFullscreen>,
+            fullscreen: Arc<StageSignals>,
         ) -> Result<Self, String> {
             let stage = super::stage_window::StageWindow::create(parent_hwnd, bounds)?;
             let co_hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.0;
@@ -3841,8 +3943,8 @@ mod win32_com {
             drop(module);
 
             if hr != S_OK {
-                if let Ok(mut guard) = slot.lock() {
-                    guard.release_all_interfaces();
+                if let Ok(guard) = slot.lock() {
+                    let _ = ComSessionSlot::release_all_interfaces(guard);
                 }
                 if com_init_thread.is_some() {
                     unsafe { CoUninitialize() };
@@ -3911,19 +4013,18 @@ mod win32_com {
 
         pub(super) fn phase_and_pid(&self) -> (ComPhase, Option<u32>) {
             match self.slot.lock() {
-                Ok(slot) => (slot.phase.clone(), slot.browser_pid),
+                Ok(mut slot) => {
+                    let ComSessionSlot { phase, fullscreen, .. } = &mut *slot;
+                    phase.resolve_page(fullscreen);
+                    (slot.phase.clone(), slot.browser_pid)
+                }
                 Err(_) => (ComPhase::Closed, None),
             }
         }
 
         pub(super) fn close(&mut self) -> Option<u32> {
-            let pid = if let Ok(mut slot) = self.slot.lock() {
-                let pid = slot.browser_pid;
-                slot.release_all_interfaces();
-                pid
-            } else {
-                None
-            };
+            self.stage.show(false);
+            let pid = self.slot.lock().ok().and_then(ComSessionSlot::release_all_interfaces);
             if let Some(tid) = self.com_init_thread.take() {
                 if tid == std::thread::current().id() {
                     unsafe { CoUninitialize() };
@@ -4003,12 +4104,21 @@ impl LyricsWebViewHost {
         }
     }
 
+    /// The UI must invalidate its pushed document whenever the host creates
+    /// another bridge, including a new parent or entry with the same plugin ID.
+    pub(crate) fn can_reuse(&self, parent_hwnd: isize, spec: &WebViewPluginSpec) -> bool {
+        self.session.as_ref().is_some_and(|active| {
+            active.parent_hwnd == parent_hwnd && active.plugin_id == spec.plugin_id()
+                && active.bridge.shared.source.matches_spec(spec)
+        })
+    }
+
     /// Mounts `spec` inside `parent_hwnd` using the OS-installed Edge `WebView2` runtime.
     ///
     /// Returns [`WebViewMountState::BypassedSafeMode`] when `safe_mode` is `true`, and
     /// [`WebViewMountState::FallbackNative`] whenever `parent_hwnd == 0`, the runtime/loader is
-    /// unavailable, or initialization fails — guaranteeing full teardown with
-    /// `active_instance_count() == 0` and `active_bridge_server_count() == 0`.
+    /// unavailable, or initialization fails. COM closes on the UI thread and the
+    /// bridge independently finishes shutting down its sockets and temporary profile.
     pub fn mount(
         &mut self,
         parent_hwnd: isize,
@@ -4022,12 +4132,12 @@ impl LyricsWebViewHost {
             return self.last_state.clone();
         }
 
+        if self.can_reuse(parent_hwnd, &spec) {
+            self.set_bounds(bounds);
+            return self.poll_state();
+        }
         let target_id = spec.plugin_id().to_string();
-        if let Some(ref active) = self.session {
-            if active.plugin_id == target_id && active.parent_hwnd == parent_hwnd {
-                self.set_bounds(bounds);
-                return self.poll_state();
-            }
+        if self.session.is_some() {
             self.unmount();
         }
 
@@ -4037,6 +4147,30 @@ impl LyricsWebViewHost {
             };
             return self.last_state.clone();
         }
+
+        let (runtime_version, loader_path) = match detect_system_webview2() {
+            WebViewAvailability::Available {
+                runtime_version,
+                loader_path: Some(path),
+            } => (runtime_version, path),
+            WebViewAvailability::Available {
+                loader_path: None, ..
+            } => {
+                self.last_state = WebViewMountState::FallbackNative {
+                    reason: LOADER_MISSING_MSG.to_string(),
+                };
+                return self.last_state.clone();
+            }
+            WebViewAvailability::RuntimeMissing { message, .. }
+            | WebViewAvailability::LoaderMissing { message, .. } => {
+                crate::logger::warn(
+                    "webview",
+                    &format!("WebView2 unavailable for '{target_id}': {message}"),
+                );
+                self.last_state = WebViewMountState::FallbackNative { reason: message };
+                return self.last_state.clone();
+            }
+        };
 
         let seq = SESSION_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
         let user_data_dir =
@@ -4054,34 +4188,6 @@ impl LyricsWebViewHost {
             Err(reason) => {
                 let _ = std::fs::remove_dir_all(&user_data_dir);
                 self.last_state = WebViewMountState::FallbackNative { reason };
-                return self.last_state.clone();
-            }
-        };
-
-        let (runtime_version, loader_path) = match detect_system_webview2() {
-            WebViewAvailability::Available {
-                runtime_version,
-                loader_path: Some(path),
-            } => (runtime_version, path),
-            WebViewAvailability::Available {
-                loader_path: None, ..
-            } => {
-                bridge.stop();
-                let _ = std::fs::remove_dir_all(&user_data_dir);
-                self.last_state = WebViewMountState::FallbackNative {
-                    reason: LOADER_MISSING_MSG.to_string(),
-                };
-                return self.last_state.clone();
-            }
-            WebViewAvailability::RuntimeMissing { message, .. }
-            | WebViewAvailability::LoaderMissing { message, .. } => {
-                crate::logger::warn(
-                    "webview",
-                    &format!("WebView2 unavailable for '{target_id}': {message}"),
-                );
-                bridge.stop();
-                let _ = std::fs::remove_dir_all(&user_data_dir);
-                self.last_state = WebViewMountState::FallbackNative { reason: message };
                 return self.last_state.clone();
             }
         };
@@ -4113,8 +4219,7 @@ impl LyricsWebViewHost {
                         "webview",
                         &format!("mount failed for '{target_id}': {reason}"),
                     );
-                    bridge.stop();
-                    let _ = std::fs::remove_dir_all(&user_data_dir);
+                    bridge.retire(None, user_data_dir);
                     self.last_state = WebViewMountState::FallbackNative { reason };
                     return self.last_state.clone();
                 }
@@ -4137,8 +4242,7 @@ impl LyricsWebViewHost {
         #[cfg(not(target_os = "windows"))]
         {
             let _ = (runtime_version, loader_path, cmd_rx);
-            bridge.stop();
-            let _ = std::fs::remove_dir_all(&user_data_dir);
+            bridge.retire(None, user_data_dir);
             self.last_state = WebViewMountState::FallbackNative {
                 reason: RUNTIME_MISSING_MSG.to_string(),
             };
@@ -4146,9 +4250,8 @@ impl LyricsWebViewHost {
         }
     }
 
-    /// Immediately destroys the active `WebView2` controller, releases COM interfaces in reverse
-    /// dependency order, stops the local bridge server, waits briefly for the browser process to
-    /// exit, and removes the ephemeral temporary user-data directory.
+    /// Immediately hide and release the WebView2 controller on its owning thread.
+    /// The old bridge closes its sockets and handles profile cleanup off the render path.
     pub fn unmount(&mut self) {
         self.cmd_rx = None;
         self.last_clock = None;
@@ -4166,14 +4269,7 @@ impl LyricsWebViewHost {
         #[cfg(not(target_os = "windows"))]
         let browser_pid: Option<u32> = None;
 
-        active.bridge.stop();
-
-        #[cfg(target_os = "windows")]
-        if let Some(pid) = browser_pid {
-            let _ = win32_com::wait_for_process_exit(pid, BROWSER_EXIT_WAIT_MS);
-        }
-
-        cleanup_ephemeral_dir(active.user_data_dir);
+        active.bridge.retire(browser_pid, active.user_data_dir);
         self.last_state = WebViewMountState::Unmounted;
     }
 
@@ -4182,6 +4278,16 @@ impl LyricsWebViewHost {
     pub fn poll_state(&mut self) -> WebViewMountState {
         #[cfg(target_os = "windows")]
         {
+            if self.session.as_ref().is_some_and(|s| {
+                s.bridge.worker_thread.as_ref().is_none_or(|worker| worker.is_finished())
+            }) {
+                crate::logger::warn("webview", "bridge stopped while lyrics stage was active");
+                self.unmount();
+                self.last_state = WebViewMountState::FallbackNative {
+                    reason: "无法加载网页歌词，已使用内置歌词".to_string(),
+                };
+                return self.last_state.clone();
+            }
             let outcome = self.session.as_ref().map(|s| {
                 (
                     s.com.phase_and_pid(),
@@ -4208,7 +4314,9 @@ impl LyricsWebViewHost {
                     self.last_state.clone()
                 }
                 Some((
-                    (phase @ (win32_com::ComPhase::CreatingEnv | win32_com::ComPhase::CreatingController), _),
+                    (phase @ (win32_com::ComPhase::CreatingEnv
+                        | win32_com::ComPhase::CreatingController
+                        | win32_com::ComPhase::WaitingForPage), _),
                     plugin_id,
                     runtime_version,
                     url,
@@ -4385,6 +4493,14 @@ impl LyricsWebViewHost {
     pub fn push_clock(&mut self, clock: WebViewClockState) {
         if let Some(ref active) = self.session {
             let clean = clock.sanitized();
+            if active.plugin_id == FOLIA_WEBVIEW_PLUGIN_ID && self.last_clock.as_ref().is_none_or(|old|
+                old.playing != clean.playing ||
+                (old.evaluate_ms(clean.anchor_unix_ms) - clean.anchor_pos_ms).abs() > 250.0)
+            {
+                crate::logger::info("lyrics-clock", &format!(
+                    "stage anchor_ms={:.0} advancing={} fps={}",
+                    clean.anchor_pos_ms, clean.playing, clean.display_fps.unwrap_or_default()));
+            }
             active.bridge.push_clock(clean.clone());
             self.last_clock = Some(clean);
         }
@@ -4411,6 +4527,13 @@ impl LyricsWebViewHost {
 
     pub fn push_lyrics(&mut self, parsed: &ParsedLyrics) {
         if let Some(ref active) = self.session {
+            if active.plugin_id == FOLIA_WEBVIEW_PLUGIN_ID {
+                let source = public_lyrics_source(&parsed.source_name);
+                crate::logger::info("lyrics-clock", &format!(
+                    "stage document source={} word_sync={} rows={}",
+                    if source.is_empty() { "unknown" } else { source },
+                    parsed.is_syllable_synced, parsed.lines.len()));
+            }
             active.bridge.push_parsed_lyrics(parsed);
         }
     }
@@ -4452,6 +4575,21 @@ impl LyricsWebViewHost {
         beat: f32,
         kiai: f32,
     ) -> bool {
+        self.push_viz_frame_at(viz, unix_now_ms(), playing, position_ms, duration_ms, bpm, beat, kiai)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn push_viz_frame_at(
+        &self,
+        viz: &AudioVizFrame,
+        sampled_ms: f64,
+        playing: bool,
+        position_ms: f64,
+        duration_ms: f64,
+        bpm: f32,
+        beat: f32,
+        kiai: f32,
+    ) -> bool {
         let Some(ref active) = self.session else {
             return false;
         };
@@ -4467,7 +4605,8 @@ impl LyricsWebViewHost {
             beat,
             kiai,
         );
-        active.bridge.push_audio_frame(&input)
+        active.bridge.push_sample(&input,
+            (active.plugin_id == FOLIA_WEBVIEW_PLUGIN_ID).then_some(sampled_ms))
     }
 }
 
@@ -4477,24 +4616,22 @@ impl Drop for LyricsWebViewHost {
     }
 }
 
-fn cleanup_ephemeral_dir(dir: PathBuf) {
-    if !dir.exists() {
-        return;
+fn cleanup_ephemeral_dir(pid: Option<u32>, dir: PathBuf) {
+    #[cfg(target_os = "windows")]
+    if let Some(pid) = pid {
+        let _ = win32_com::wait_for_process_exit(pid, BROWSER_EXIT_WAIT_MS);
     }
-    if std::fs::remove_dir_all(&dir).is_ok() {
-        return;
+    #[cfg(not(target_os = "windows"))]
+    let _ = pid;
+    // Edge may hold a transient lock while flushing the profile after Close().
+    for attempt in 0..=30 {
+        if attempt != 0 {
+            std::thread::sleep(Duration::from_millis(120));
+        }
+        if !dir.exists() || std::fs::remove_dir_all(&dir).is_ok() {
+            return;
+        }
     }
-    // Edge may hold a transient lock while flushing profile files after `Close()`.
-    let _ = std::thread::Builder::new()
-        .name("amlight-wv2-cleanup".to_string())
-        .spawn(move || {
-            for _ in 0..30 {
-                std::thread::sleep(Duration::from_millis(120));
-                if !dir.exists() || std::fs::remove_dir_all(&dir).is_ok() {
-                    break;
-                }
-            }
-        });
 }
 
 // ============================================================================
@@ -4539,6 +4676,19 @@ pub const AM_LYRICS_BRIDGE_JS: &str = r####"(function () {
       typeof nativeView.postMessage === "function" && window === window.top) {
     function syncFullscreen() {
       nativeView.postMessage("am-fullscreen-ready");
+      // Navigation acceptance is earlier than layout. Let the browser present a
+      // frame first. A hidden parent HWND can suspend rAF, so keep a DOM-ready
+      // fallback to avoid a circular wait for visibility.
+      var sent = false;
+      function ready() {
+        if (sent) return;
+        sent = true;
+        nativeView.postMessage("am-stage-ready");
+      }
+      if (typeof window.requestAnimationFrame === "function") {
+        window.requestAnimationFrame(function () { window.requestAnimationFrame(ready); });
+      }
+      window.setTimeout(ready, 160);
     }
     nativeView.addEventListener("message", function (event) {
       var msg = event.data;
@@ -4644,6 +4794,8 @@ pub const AM_LYRICS_BRIDGE_JS: &str = r####"(function () {
     audioFrameObj.seq = hi * 4294967296 + lo;
     audioFrameObj.positionMs = dv.getFloat64(16, true);
     audioFrameObj.durationMs = dv.getFloat64(24, true);
+    // AMT1. Legacy frames leave these bytes zero.
+    audioFrameObj.sampleUnixMs = dv.getUint32(64, true) === 0x31544d41 ? dv.getFloat64(56, true) : 0;
     audioFrameObj.bpm = dv.getFloat32(32, true);
     audioFrameObj.beat = dv.getFloat32(36, true);
     audioFrameObj.kiai = dv.getFloat32(40, true);
@@ -5362,6 +5514,23 @@ mod tests {
     use std::net::TcpStream as StdTcpStream;
 
     #[test]
+    fn webview_overlay_folia_frame_time_is_local_and_never_leaks_to_legacy_frames() {
+        let mut frame = [0; AUDIO_WS_FRAME_BYTES];
+        let input = WebViewAudioFrameInput::default();
+        encode_audio_ws_frame(4, &input, &mut frame);
+        let baseline = frame;
+        stamp_folia_sample(&mut frame, f64::NAN);
+        assert_eq!(frame, baseline);
+        stamp_folia_sample(&mut frame, 1234567.25);
+        assert_eq!(&frame[..60], &baseline[..60]);
+        assert_eq!(&frame[72..], &baseline[72..]);
+        assert_eq!(&frame[68..72], b"AMT1");
+        assert_eq!(f64::from_le_bytes(frame[60..68].try_into().unwrap()), 1234567.25);
+        encode_audio_ws_frame(4, &input, &mut frame);
+        assert_eq!(frame, baseline);
+    }
+
+    #[test]
     fn webview_overlay_folia_clock_uses_calibrated_position_and_resolved_fps() {
         let clock = WebViewClockState::for_stage(
             12.375, 180.0, true, 144, FOLIA_WEBVIEW_PLUGIN_ID, true,
@@ -5438,7 +5607,7 @@ mod tests {
 
     #[test]
     fn webview_overlay_fullscreen_is_exit_only_and_coalesces_requests() {
-        let mode = StageFullscreen::default();
+        let mode = StageSignals::default();
         assert!(!mode.request_exit(), "windowed plugins cannot enter fullscreen");
         assert!(mode.set(true));
         assert!(mode.request_exit());
@@ -5452,6 +5621,64 @@ mod tests {
         assert!(!mode.request_exit());
         assert!(parse_command_json(r#"{"cmd":"enter_fullscreen"}"#).is_none());
         assert!(parse_command_json(r#"{"cmd":"exit_fullscreen"}"#).is_none());
+    }
+
+    #[test]
+    fn webview_overlay_injects_once_without_rewriting_large_inline_assets() {
+        let payload = "Ag长A9+/".repeat(128 * 1024);
+        let page = format!("<HTML><HeAd></HeAD><body>{payload}</body></HTML>");
+        let out = inject_bridge_script(&page, "secret", true);
+        assert_eq!(out.matches("am-lyrics-bridge.js").count(), 1);
+        assert!(out.starts_with("<HTML data-am-fullscreen=\"true\"><HeAd><script"));
+        assert!(out.ends_with(&format!("</HeAD><body>{payload}</body></HTML>")));
+        let fragment = inject_bridge_script("<script>fixture()</script>", "test", false);
+        assert!(fragment.find("amFullscreen").unwrap() < fragment.find("am-lyrics-bridge").unwrap());
+        assert!(fragment.find("am-lyrics-bridge").unwrap() < fragment.find("fixture()").unwrap());
+    }
+
+    #[test]
+    fn webview_overlay_only_reuses_identical_stage_sources() {
+        let active = BridgeSource::Directory {
+            root_dir: "first".into(),
+            canon_root: "first".into(),
+            entry: "index.html".into(),
+        };
+        let dir = |root: &str, entry: &str| WebViewPluginSpec::Directory {
+            plugin_id: FOLIA_WEBVIEW_PLUGIN_ID.into(),
+            root_dir: root.into(),
+            entry: entry.into(),
+        };
+        assert!(active.matches_spec(&dir("first", "./index.html")));
+        assert!(!active.matches_spec(&dir("second", "index.html")));
+        assert!(!active.matches_spec(&dir("first", "replacement.html")));
+        assert!(!active.matches_spec(&WebViewPluginSpec::BuiltinShowcase));
+        let page = BridgeSource::Inline { entry: "index.html".into(), html: "first".into() };
+        assert!(!page.matches_spec(&WebViewPluginSpec::InlineHtml {
+            plugin_id: FOLIA_WEBVIEW_PLUGIN_ID.into(), html: "replacement".into(),
+        }));
+    }
+
+    #[test]
+    fn webview_overlay_retired_bridge_releases_profile_without_touching_reopened_session() {
+        let old_dir = make_temp_dir("closing");
+        let new_dir = make_temp_dir("reopening");
+        std::fs::write(new_dir.join("marker"), "keep").unwrap();
+        let mut old = WebViewBridgeServer::start(WebViewPluginSpec::BuiltinShowcase).unwrap();
+        let mut pending = StdTcpStream::connect(old.addr()).unwrap();
+        pending.write_all(b"GET / HTTP/1.1\r\n").unwrap();
+        old.retire(None, old_dir.clone());
+        assert!(old.worker_thread.is_none() && old.shutdown_tx.is_none());
+        let mut reopened = WebViewBridgeServer::start(WebViewPluginSpec::BuiltinShowcase).unwrap();
+        assert_ne!(old.token(), reopened.token());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while old_dir.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!old_dir.exists());
+        assert_eq!(std::fs::read(new_dir.join("marker")).unwrap(), b"keep");
+        assert!(StdTcpStream::connect(reopened.addr()).is_ok());
+        reopened.stop();
+        std::fs::remove_dir_all(new_dir).unwrap();
     }
 
     #[test]
@@ -6074,7 +6301,7 @@ mod tests {
         assert!(closed, "existing WS stream must close cleanly on teardown");
 
         // Verify ephemeral dir helper removes temp user-data folder cleanly.
-        cleanup_ephemeral_dir(temp_udf.clone());
+        cleanup_ephemeral_dir(None, temp_udf.clone());
         assert!(!temp_udf.exists());
     }
 
@@ -6169,6 +6396,11 @@ mod tests {
                 pump_once();
 
                 let inst_after = active_instance_count();
+                let bridge_deadline = Instant::now() + Duration::from_secs(3);
+                while active_bridge_server_count() != 0 && Instant::now() < bridge_deadline {
+                    pump_once();
+                    std::thread::sleep(Duration::from_millis(10));
+                }
                 let bridge_after = active_bridge_server_count();
 
                 // Wait briefly for Edge's browser process to finish tearing down if it launched.
@@ -6187,7 +6419,7 @@ mod tests {
                 if let Some(ref dir) = udf {
                     let dir_deadline = Instant::now() + Duration::from_secs(3);
                     while dir.exists() && Instant::now() < dir_deadline {
-                        let _ = std::fs::remove_dir_all(dir);
+                        pump_once();
                         std::thread::sleep(Duration::from_millis(50));
                     }
                 }
@@ -6206,6 +6438,10 @@ mod tests {
                     return;
                 }
                 let udf_gone = udf.as_ref().is_none_or(|d| !d.exists());
+                if !udf_gone {
+                    let _ = done_tx.send(Err("old profile was not removed after unmount".into()));
+                    return;
+                }
                 let summary = format!(
                     "initial={initial:?} final={final_state:?} browser_pid={pid:?} pid_exited={pid_exited} udf_gone={udf_gone}"
                 );

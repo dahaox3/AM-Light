@@ -175,6 +175,15 @@ public:
     void OnTransportPlayPause(std::uint64_t revision = 0) noexcept;
     void OnTransportPlaybackState(std::uint64_t revision, bool playing,
                                   std::uint64_t queueItem) noexcept;
+    // A control-thread sample. An uninterrupted sink can span multiple
+    // queue items even when a format report cannot be attributed to one.
+    struct PlaybackProgress {
+        std::uint64_t epoch{}, media{}, continuity{}, submitted{}, boundary{}, seekEpoch{};
+        std::int64_t qpc{};
+        std::uint32_t rate{}, latency{};
+    };
+    bool ReadPlaybackProgress(std::uint64_t revision, std::uint64_t item,
+                              PlaybackProgress& result) const noexcept;
     void OnTransportPlaybackUnavailable(std::uint64_t revision) noexcept;
     void OnTransportSelectionArm(std::uint64_t epoch) noexcept;
     void OnTransportSkipArm(std::uint64_t epoch) noexcept;
@@ -322,6 +331,7 @@ private:
     void TryResumePausedSinkLocked(bool requireFreshProducer = false, bool worker = false) noexcept;
     bool RetryEndpointLocked(HRESULT hr) noexcept;
     void FailEndpointLocked(HRESULT hr) noexcept;
+    bool RunningOutputLocked() const noexcept;
     bool CanAttributePlaybackLocked() const noexcept;
     void ExtendSeekQuietPeriodLocked() noexcept;
     bool DirectSelectionPending() const noexcept;
@@ -437,6 +447,9 @@ private:
     // Keep this lock-free so the P0 callback can cancel the candidate and
     // restart its frame cursor without waiting on the control thread.
     std::atomic<void*> streamingEofCandidateConverter_{};
+    // Accessed under ControlScope only. No work on the device callback.
+    std::uint64_t streamingTailFrame_{};
+    std::uint64_t endpointSourceBase_{};
     bool endOfStreamDrainPending_{};
     void* endOfStreamDrainConverter_{};
     void* endOfStreamDrainUnit_{};

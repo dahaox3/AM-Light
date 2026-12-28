@@ -392,6 +392,73 @@ pub enum WebViewStageOutcome {
     FallbackToBuiltin,
 }
 
+fn pending_folia_line(lyrics: Option<&ParsedLyrics>, position: f64) -> Option<&LyricLine> {
+    let lyrics = lyrics?;
+    if !position.is_finite() || position < 0.0 || lyrics.is_plain_text() {
+        return None;
+    }
+    let end = lyrics.lines.partition_point(|line| line.start_sec <= position);
+    let line = lyrics.lines.get(end.checked_sub(1)?)?;
+    let text = line.text.trim();
+    (position < line.end_sec && !text.is_empty() && !text.chars().all(|c| {
+        c.is_whitespace() || matches!(c, '.' | '…' | '·' | '•' | '●')
+    })).then_some(line)
+}
+
+/// Show the current, already calibrated lyric on the first native frame.
+/// No second animation engine, texture readback, HTML placeholder or timer.
+pub(crate) fn draw_pending_folia(
+    r: &mut D2DRenderer,
+    rect: RectF,
+    lyrics: Option<&ParsedLyrics>,
+    position: f64,
+    show_translation: bool,
+    palette: &[Color; 4],
+) {
+    r.fill_rect(rect, Color::rgb(19, 19, 22));
+    if rect.w < 32.0 || rect.h < 48.0 {
+        return;
+    }
+    r.push_clip(rect);
+    let w = rect.w;
+    let h = rect.h;
+    let mid = rect.center_x();
+    let y = rect.y + h * 0.49;
+    for (x0, y0, color) in [(0.18, 0.30, palette[0]), (0.83, 0.66, palette[1])] {
+        r.fill_radial_glow(
+            rect.x + w * x0, rect.y + h * y0, w * 0.70, h * 0.71,
+            color.with_alpha(0.34), color.with_alpha(0.0),
+        );
+    }
+    if let Some(line) = pending_folia_line(lyrics, position) {
+        let width = w * 0.85;
+        let text = line.text.trim();
+        let nominal = (w * 0.053).min(h * 0.098).clamp(16.0, 86.0);
+        let natural = r.measure_single_line_text_width(text, nominal, 600);
+        let size = (nominal * width / natural.max(1.0)).clamp(nominal * 0.58, nominal);
+        let height = (size * 2.95).min(h * 0.53);
+        r.draw_text_raw(
+            text, RectF::new(mid - width * 0.5, y - height * 0.5, width, height),
+            size, 600, Color::rgba(255, 255, 255, 0.96), TextAlign::Center, true, true,
+        );
+        if let Some(sub) = line.translation.as_deref().map(str::trim)
+            .filter(|s| show_translation && !s.is_empty() && *s != text && h >= 210.0)
+        {
+            r.draw_text_raw(
+                sub, RectF::new(mid - width * 0.5, rect.y + h * 0.75, width, h * 0.11),
+                (h * 0.031).clamp(13.0, 26.0), 500, Color::rgba(255, 255, 255, 0.79),
+                TextAlign::Center, true, true,
+            );
+        }
+    } else {
+        let dot = (h * 0.006).clamp(2.2, 5.0);
+        for (dx, opacity) in [(-4.0, 0.52), (0.0, 0.88), (4.0, 0.52)] {
+            r.fill_circle(mid + dx * dot, y, dot, Color::rgba(255, 255, 255, opacity));
+        }
+    }
+    r.pop_clip();
+}
+
 /// The native frame remains visible above and below the WebView. Keep its edges neutral
 /// across cover changes, including the interval before the first web frame arrives.
 pub fn on_render_webview_stage(
@@ -3767,6 +3834,23 @@ mod tests {
     }
 
     #[test]
+    fn webview_stage_pending_line_obeys_song_time_and_gaps() {
+        let mut lyrics = sample_synced_lyrics();
+        lyrics.lines = vec![
+            LyricLine { start_sec: 2.0, end_sec: 3.0, text: "First".into(), ..Default::default() },
+            LyricLine { start_sec: 3.0, end_sec: 4.0, text: " • • • ".into(), ..Default::default() },
+            LyricLine { start_sec: 5.0, end_sec: 6.0, text: "Last".into(), ..Default::default() },
+        ];
+        let at = |t| pending_folia_line(Some(&lyrics), t).map(|row| row.text.as_str());
+        for t in [f64::NAN, -2.0, 1.99, 3.0, 3.2, 4.5, 6.0] {
+            assert_eq!(at(t), None);
+        }
+        assert_eq!(at(5.0), Some("Last"));
+        assert_eq!(at(2.125), Some("First"));
+        assert!(pending_folia_line(None, 1.0).is_none());
+    }
+
+    #[test]
     fn webview_stage_mounted_skips_placeholder_card() {
         let (hwnd, com_init) = unsafe {
             use windows::core::w;
@@ -3794,6 +3878,29 @@ mod tests {
         };
         let mut r = D2DRenderer::new(hwnd, 640, 360, 1.0).expect("D2DRenderer::new");
         let rect = RectF::new(0.0, 0.0, 640.0, 360.0);
+        // The intermediate Folia frame must not reveal any pixels of an
+        // application underneath, even without a cover or a lyric payload.
+        let mut lyrics = sample_synced_lyrics();
+        lyrics.lines = vec![LyricLine {
+            start_sec: 0.0, end_sec: 6.0, text: "Follow the light".into(),
+            translation: Some("沿着微光出发".into()), ..Default::default()
+        }];
+        for (name, time) in [("line", 1.0), ("gap", 7.0)] {
+            r.begin_draw(Color::rgba(0, 0, 0, 0.0));
+            draw_pending_folia(&mut r, rect, Some(&lyrics), time, true, &[
+                Color::rgb(158, 100, 69), Color::rgb(75, 88, 182),
+                Color::rgb(42, 38, 52), Color::rgb(100, 101, 108),
+            ]);
+            r.end_draw_and_present(false);
+            let (w, h, image) = r.readback_backbuffer_bgra().unwrap();
+            assert_eq!((w, h), (640, 360));
+            assert!(image.chunks_exact(4).all(|p| p[3] == 255));
+            assert!(image.chunks_exact(4).any(|p| p[0] > 195 && p[1] > 195 && p[2] > 195));
+            if let Some(dir) = std::env::var_os("AM_LIGHT_TEST_FOLIA_OUTPUT") {
+                let path = std::path::PathBuf::from(dir).join(format!("pending-{name}.png"));
+                r.save_backbuffer_to_png(&path).unwrap();
+            }
+        }
         let mounting = WebViewStageRenderContext {
             rect,
             plugin_id: "com.example.stage",

@@ -17,6 +17,8 @@ type Row = (&'static str, [&'static str; 4]);
 
 #[rustfmt::skip]
 static ROWS: &[Row] = &[
+    ("跳转请求已过期", ["跳轉要求已過期", "The seek request has expired", "再生位置の変更要求が期限切れです", "재생 위치 변경 요청이 만료되었습니다"]),
+    ("播放会话已变更", ["播放工作階段已變更", "The playback session has changed", "再生セッションが変わりました", "재생 세션이 변경되었습니다"]),
     ("手动导入", ["手動匯入", "Imported lyrics", "手動読み込み", "직접 가져온 가사"]),
     ("仅 Apple Music", ["僅限 Apple Music", "Apple Music only", "Apple Music のみ", "Apple Music 전용"]),
     ("创建 WebView2 歌词舞台窗口失败: {}", ["無法建立 WebView2 歌詞視窗（{}）", "Couldn't create the WebView2 lyrics window ({})", "WebView2 歌詞ウィンドウを作成できませんでした（{}）", "WebView2 가사 창을 만들 수 없습니다({})"]),

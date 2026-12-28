@@ -2840,6 +2840,51 @@ fn backend_switch_guards_and_detail_extra_meta_cache_regression() {
 }
 
 #[test]
+fn manual_seek_queued_success_and_failure_cannot_override_a_newer_drag() {
+    let (hwnd, com, mut renderer) =
+        create_offscreen_test_renderer(windows::core::w!("SeekDispatchOrder"));
+    let mut ui = AppUi::new(0);
+    ui.settings.playback_backend = PlaybackBackend::Local;
+    ui.playing_backend = Some(PlaybackBackend::Local);
+    ui.smtc = SmtcState {
+        active: true,
+        title: "Seek dispatch fixture".into(),
+        status: "Paused".into(),
+        backend_mode: "local".into(),
+        position_sec: 123.0,
+        duration_sec: 220.0,
+        ..Default::default()
+    };
+    let mut stale = ui.smtc.clone();
+    stale.position_sec = 7.0;
+    ui.tx.send(AsyncMsg::PlaybackControlRejected {
+        dispatch_seq: 40, seek: true, error: "old seek".into(), refresh: Some(stale.clone()),
+    }).unwrap();
+    ui.tx.send(AsyncMsg::PlaybackControlUpdated { dispatch_seq: 41, state: stale }).unwrap();
+    // Simulate a third seek being committed before the UI drains the queue.
+    ui.control_dispatch_seq.store(42, std::sync::atomic::Ordering::Release);
+    let committed = Some((123.0, Instant::now()));
+    ui.seek_antibounce_lock = committed;
+    ui.smtc_optimistic_seek = committed;
+    ui.native_seek_wait_seq = 42;
+    ui.drain_messages(&mut renderer);
+    assert_eq!(ui.smtc.position_sec, 123.0);
+    assert_eq!(ui.seek_antibounce_lock, committed);
+    assert_eq!(ui.smtc_optimistic_seek, committed);
+    assert_eq!(ui.native_seek_wait_seq, 42);
+    // A genuine timeout for this action must still unlock the preview.
+    ui.tx.send(AsyncMsg::PlaybackControlRejected {
+        dispatch_seq: 42, seek: true, error: "timeout".into(), refresh: None,
+    }).unwrap();
+    ui.drain_messages(&mut renderer);
+    assert!(ui.seek_antibounce_lock.is_none() && ui.smtc_optimistic_seek.is_none());
+    assert_eq!(ui.native_seek_wait_seq, 0);
+    drop(ui);
+    drop(renderer);
+    destroy_offscreen_test_window(hwnd, com);
+}
+
+#[test]
 fn drag_seek_coalesces_until_commit_only() {
     let mut ui = AppUi::new(0);
     ui.settings.playback_backend = PlaybackBackend::Local;
@@ -2880,7 +2925,12 @@ fn drag_seek_coalesces_until_commit_only() {
     assert!(ui.seek_antibounce_lock.is_none());
 
     // Mouse release (`commit == true`) commits seek once!
-    ui.apply_drag_at(250.0, true); // 75% -> 150.0s commit
+    ui.resume_seek_sec = Some(12.0);
+    ui.webview_last_clock_push = Some(Instant::now());
+    ui.webview_last_audio_push = Some(Instant::now());
+    ui.apply_drag_at(250.0, true);
+    assert!(ui.webview_last_clock_push.is_none() && ui.webview_last_audio_push.is_none());
+    assert!(ui.resume_seek_sec.is_none(), "a saved resume may not override a manual seek"); // 75% -> 150.0s commit
     assert!((ui.smtc.position_sec - 150.0).abs() < 0.05);
     assert!(
         ui.seek_antibounce_lock

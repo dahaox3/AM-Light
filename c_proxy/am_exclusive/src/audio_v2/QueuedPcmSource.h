@@ -70,6 +70,10 @@ public:
         return RemainingAfter(deliveredFrames_);
     }
 
+    std::uint64_t DeliveredFrames() const noexcept {
+        return deliveredFrames_.load(std::memory_order_acquire);
+    }
+
     void CommitDelivery(std::size_t stagedSourceFrames) noexcept {
         const auto consumed = consumedFrames_.load(std::memory_order_relaxed);
         // Fractional SRC rounding may represent one extra source frame.

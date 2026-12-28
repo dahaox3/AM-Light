@@ -56,12 +56,14 @@ struct AmlAsio {
     AmlAsioFormat format{48000, 24, 32, 0, 4, 7};
     HRESULT open{}, start{}, close{};
     unsigned opens{}, drains{}, closes{};
+    ULONGLONG openedAt{};
     std::atomic<bool>* cancelDuringOpen{};
     bool blocked{};
 };
 
 static AmlAsio mock;
 static std::atomic<bool> mockEos{};
+static std::atomic<std::uint64_t> mockSubmitted{}, mockSilence{};
 static unsigned wasapiOpens{};
 extern "C" {
 AmlAsio* aml_asio_create() { return &mock; }
@@ -69,8 +71,11 @@ void aml_asio_destroy(AmlAsio* p) { assert(p == &mock && p->stats.state == AML_A
 int32_t aml_asio_open(AmlAsio* p, const GUID* selected, uint32_t, uint32_t, uint32_t, AmlAsioFormat* out) {
     assert(IsEqualGUID(*selected, fakeDriver));
     assert(p->stats.state == AML_ASIO_CLOSED);
+    p->openedAt = GetTickCount64();
     ++p->opens;
     p->stats = {};
+    mockSubmitted.store(0);
+    mockSilence.store(0);
     if (FAILED(p->open)) return p->open;
     p->stats.state = AML_ASIO_OPEN;
     p->stats.period_frames = p->format.period_frames;
@@ -91,6 +96,8 @@ int32_t aml_asio_start(AmlAsio* p, void* ctx, AmlAsioRead read) {
 void aml_asio_set_blocked(AmlAsio* p, uint32_t blocked) { p->blocked = blocked != 0; }
 void aml_asio_stats(const AmlAsio* p, AmlAsioStats* out) {
     *out = p->stats;
+    out->submitted_frames = mockSubmitted.load();
+    out->silence_frames = mockSilence.load();
     if (mockEos.load()) out->complete = out->eos = 1;
 }
 int32_t aml_asio_close(AmlAsio* p, uint32_t drain) {
@@ -440,9 +447,11 @@ struct RuntimeProbe {
         ApplePcmBufferView buf{2, sizeof(pcm), pcm.data()};
         return runtime.OnPcmOutput(&converter, output, {1, &buf}, 2048);
     }
-    void Bind() {
+    void Bind(bool streaming = false) {
         runtime.SetUiEnabled(true);
-        runtime.OnConverterCreated(&converter, source, output, 1);
+        auto input = source;
+        if (streaming) input.formatId = 0x616C6163u; // simulated ALAC
+        runtime.OnConverterCreated(&converter, input, output, 1);
         runtime.OnAudioUnitInitialized(&unit, &converter, 48000, 2, 24, 1);
         runtime.OnAudioUnitStarted(&unit);
         runtime.OnNativeClientInitialized(&client, nullptr, AUDCLNT_SHAREMODE_EXCLUSIVE, 0, nullptr, S_OK);
@@ -460,6 +469,176 @@ struct RuntimeProbe {
         mockEos.store(true);
     }
 };
+
+void TestPlaybackProgress() {
+    RuntimeProbe p;
+    p.Start();
+    p.Bind(true);
+    using Progress = AudioCoreRuntime::PlaybackProgress;
+    Progress clock{};
+    p.runtime.OnTransportPlaybackState(21, true, 101);
+    p.Wait(p.active, 2);
+    assert(!p.runtime.ReadPlaybackProgress(21, 101, clock)); // no submitted data
+    mockSubmitted.store(2048);
+    assert(p.runtime.ReadPlaybackProgress(21, 101, clock));
+    assert(clock.rate == 48000 && clock.qpc > 0 && clock.latency == 7);
+    assert(clock.media && clock.submitted == 2048 && !clock.boundary);
+    const auto media = clock.media;
+    p.runtime.OnTransportSelectionArm(91);
+    assert(!p.runtime.ReadPlaybackProgress(21, 101, clock));
+    Sleep(780); // abandoned selection, same running output
+    assert(p.runtime.ReadPlaybackProgress(21, 101, clock) && clock.media == media);
+    assert(p.runtime.OnStreamingProducerEndOfStream(&p.converter));
+    assert(!p.runtime.ReadPlaybackProgress(21, 101, clock)); // EOF alone is not proof
+    assert(p.PushBlock());
+    p.runtime.OnTransportPlaybackState(22, true, 102);
+    assert(!p.runtime.ReadPlaybackProgress(21, 101, clock));
+    assert(!p.runtime.ReadPlaybackProgress(22, 101, clock));
+    assert(p.runtime.ReadPlaybackProgress(22, 102, clock) && !clock.boundary);
+    mockSubmitted.store(6144);
+    assert(p.runtime.ReadPlaybackProgress(22, 102, clock));
+    assert(clock.media == media && clock.boundary == 6144 && clock.submitted == 6144);
+    mockSubmitted.store(7168);
+    assert(p.runtime.ReadPlaybackProgress(22, 102, clock) && clock.boundary == 6144);
+    assert(p.active == 2 && p.item == 101); // no quality-report reassignment
+    const auto previousRun = clock.continuity;
+    mockSilence.store(1);
+    assert(p.runtime.ReadPlaybackProgress(22, 102, clock));
+    assert(previousRun != clock.continuity && clock.submitted == 7168); // ASIO already excludes silence
+    const auto recovered = clock.continuity;
+    assert(p.runtime.ReadPlaybackProgress(22, 102, clock) && clock.continuity == recovered);
+    p.runtime.OnTransportPlaybackState(23, false, 102);
+    assert(!p.runtime.ReadPlaybackProgress(23, 102, clock));
+    p.runtime.SetUiEnabled(false);
+    p.runtime.Stop();
+}
+
+void TestPlaybackProgressAfterReopen() {
+    RuntimeProbe p;
+    p.Start();
+    constexpr unsigned period = 1024;
+    mock.format.period_frames = period;
+    p.Bind(true); // three 2048-frame blocks
+    p.runtime.OnTransportPlaybackState(31, true, 101);
+    p.Wait(p.active, 2);
+    const auto media = p.generation.load();
+    AudioCoreRuntime::PlaybackProgress clock{};
+    const auto submit = [](unsigned periods) {
+        int32_t pcm[2 * period]{};
+        for (unsigned i = 0; i < periods; ++i) {
+            uint32_t frames{}, end{};
+            assert(mock.read && mock.read(mock.ctx, pcm, period, &frames, &end) == S_OK);
+            assert(frames == period && !end);
+            mockSubmitted.fetch_add(frames);
+        }
+    };
+
+    // Keep a consumed tail from a same-converter continuation. Pause in the
+    // middle of a block, with seven periods still queued, after >2.3 seconds.
+    assert(p.runtime.OnStreamingProducerEndOfStream(&p.converter));
+    for (unsigned i = 0; i < 60; ++i) assert(p.PushBlock());
+    constexpr unsigned before = 119;
+    submit(before);
+    assert(p.runtime.ReadPlaybackProgress(31, 101, clock));
+    assert(clock.media == media && clock.submitted == before * period && clock.boundary == 6144);
+    p.runtime.OnTransportPlaybackState(32, false, 101);
+    p.Wait(p.released);
+    assert(!p.runtime.ReadPlaybackProgress(32, 101, clock));
+
+    p.runtime.OnTransportPlaybackState(33, true, 101);
+    for (unsigned i = 0; i < 4; ++i) assert(p.PushBlock()); // eight more periods
+    p.Wait(p.active, 3);
+    assert(mock.opens == 2 && mockSubmitted == 0 && p.generation == media);
+    assert(!p.runtime.ReadPlaybackProgress(33, 101, clock));
+    submit(1);
+    assert(p.runtime.ReadPlaybackProgress(33, 101, clock));
+    assert(clock.submitted == (before + 1) * period && !clock.boundary);
+
+    constexpr auto tail = (before + 7 + 8) * period;
+    assert(p.runtime.OnStreamingProducerEndOfStream(&p.converter));
+    assert(p.PushBlock());
+    p.runtime.OnTransportPlaybackState(34, true, 102);
+    submit(13);
+    assert(p.runtime.ReadPlaybackProgress(34, 102, clock));
+    assert(clock.submitted == tail - period && !clock.boundary);
+    submit(1);
+    assert(p.runtime.ReadPlaybackProgress(34, 102, clock));
+    assert(mockSubmitted == 15 * period && clock.submitted == tail && clock.boundary == tail);
+    submit(1);
+    assert(p.runtime.ReadPlaybackProgress(34, 102, clock));
+    assert(clock.media == media && clock.submitted == tail + period && clock.boundary == tail);
+    p.runtime.Stop();
+}
+
+void TestSeekFence() {
+    RuntimeProbe p;
+    p.Start();
+    p.runtime.OnTransportPlaybackState(1, true, 101);
+    p.Bind(true);
+    const auto original = p.generation.load();
+
+    // Each marker spans more than the 100 ms prebuffer. Distinct ramps
+    // expose lost prefixes, duplicated samples and leaked transient graphs.
+    constexpr unsigned frames = 6144;
+    const auto enqueue = [&](unsigned first) {
+        std::array<float, 4096> pcm{};
+        ApplePcmBufferView buf{2, sizeof(pcm), pcm.data()};
+        for (unsigned offset = 0; offset < frames; offset += 2048) {
+            for (unsigned i = 0; i < 2048; ++i) {
+                pcm[2 * i] = static_cast<float>(first + offset + i + 1) / 8388608.0f;
+                pcm[2 * i + 1] = -pcm[2 * i];
+            }
+            assert(p.runtime.OnPcmOutput(&p.converter, p.output, {1, &buf}, 2048));
+        }
+    };
+    const auto verify = [&](unsigned activation, ULONGLONG commit, unsigned first, unsigned epoch) {
+        p.Wait(p.active, activation);
+        // Timestamp the open itself. The asynchronous Active event can be late.
+        assert(mock.openedAt >= commit + 500 && mock.opens == activation);
+        assert(p.active == activation && !p.failed);
+        for (unsigned i = 0; i < frames; i += 4) CheckPacket(first + i, 4, 4);
+        mockSubmitted.store(frames);
+        AudioCoreRuntime::PlaybackProgress clock{};
+        assert(p.runtime.ReadPlaybackProgress(1, 101, clock)); // no repeated Playing
+        assert(clock.seekEpoch == epoch && clock.submitted == frames && !clock.boundary);
+        int32_t pcm[8]{};
+        uint32_t count{}, end{};
+        assert(mock.read(mock.ctx, pcm, 4, &count, &end) == kAudioSourceWouldBlock);
+    };
+
+    enqueue(10000); // unconsumed audio from the original position
+    p.runtime.OnTransportSeekBegin(11);
+    p.runtime.OnAudioUnitStarted(&p.unit); // transient graph during the drag
+    enqueue(20000);
+    const auto firstCommit = GetTickCount64();
+    p.runtime.OnTransportSeekCommit(11);
+    enqueue(30000);
+    verify(2, firstCommit, 30000, 11);
+    const auto firstGeneration = p.generation.load();
+    assert(firstGeneration > original);
+
+    // A newer drag cancels the pending release. A late commit cannot arm
+    // an uncommitted drag, even when the producer has filled its queue.
+    p.runtime.OnTransportSeekBegin(12);
+    p.runtime.OnTransportSeekCommit(12);
+    assert(p.PushBlock());
+    p.runtime.OnTransportSeekBegin(13);
+    p.runtime.OnAudioUnitStarted(&p.unit);
+    p.runtime.OnTransportSeekCommit(12);
+    enqueue(40000);
+    Sleep(600);
+    assert(p.active == 2 && !p.failed);
+
+    const auto lastCommit = GetTickCount64();
+    p.runtime.OnTransportSeekCommit(13);
+    enqueue(50000);
+    p.runtime.OnTransportSeekBegin(12);
+    p.runtime.OnTransportSeekCommit(12);
+    p.runtime.OnTransportSeekCommit(14); // no matching begin
+    verify(3, lastCommit, 50000, 13);
+    assert(p.generation > firstGeneration);
+    p.runtime.Stop();
+}
 
 void TestRuntime() {
     {
@@ -604,6 +783,9 @@ int main() {
     TestPauseAndResume();
     TestCancellation();
     TestPrecisionAndFaults();
+    TestPlaybackProgress();
+    TestPlaybackProgressAfterReopen();
+    TestSeekFence();
     TestRuntime();
     assert(Converted(true) == Converted(false));
     assert(registryReads == registryCloses && wasapiOpens == 2);

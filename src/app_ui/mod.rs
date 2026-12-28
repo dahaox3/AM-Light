@@ -777,9 +777,12 @@ pub struct AppUi {
     smtc_anchor_calibrated: bool,
     pub smtc_optimistic_seek: Option<(f64, Instant)>,
     pub seek_antibounce_lock: Option<(f64, Instant)>,
+    apple_seek_clock: Option<(Instant, crate::am_agent::SeekIntent)>,
     pub optimistic_pause_until: Option<Instant>,
     pub post_resume_sync_until: Option<Instant>,
     control_dispatch_seq: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    // Play, pause and volume changes don't supersede a pending seek.
+    position_dispatch_seq: std::sync::Arc<std::sync::atomic::AtomicU64>,
     play_pause_lane: queue_control::CommandLane,
     binaural_lane: queue_control::CommandLane,
     smtc_seek_pre_univ: i64,

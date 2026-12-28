@@ -68,6 +68,8 @@ pub struct PlatformSearchResult {
 /// Parameters for unified transport control dispatch (`play`, `pause`, `next`, `prev`, `seek`, `volume`).
 #[derive(Clone, Debug)]
 pub struct TransportControlRequest {
+    /// Created synchronously with the UI action, before either async dispatch.
+    pub apple_seek_intent: Option<crate::am_agent::SeekIntent>,
     pub action: String,
     pub seek_sec: Option<f64>,
     pub spotify_token: Option<String>,

@@ -19,6 +19,25 @@ fn webview_track_identity(track: &SmtcState, backend: PlaybackBackend) -> (Strin
     (key, catalog_id)
 }
 
+fn installed_webview_spec(
+    plugin: &crate::plugins::PluginSummary,
+) -> Option<crate::plugins::lyrics_webview::WebViewPluginSpec> {
+    use crate::plugins::{PluginCapability, PluginKind, PluginRuntimeStatus};
+    let manifest = plugin.manifest.as_ref()?;
+    if !plugin.enabled
+        || !matches!(plugin.status, PluginRuntimeStatus::Ready | PluginRuntimeStatus::Active)
+        || (plugin.kind != PluginKind::LyricsWebView
+            && !plugin.capabilities.contains(&PluginCapability::LyricsWebView))
+    {
+        return None;
+    }
+    Some(crate::plugins::lyrics_webview::WebViewPluginSpec::Directory {
+        plugin_id: plugin.id.clone(),
+        root_dir: plugin.dir.clone(),
+        entry: manifest.entry.clone().unwrap_or_else(|| "index.html".to_string()),
+    })
+}
+
 fn webview_stage_bounds(
     rect: RectF,
     scale: f32,
@@ -48,8 +67,8 @@ fn webview_layer(
     menu_visible: bool,
     modal_visible: bool,
 ) -> WebViewLayer {
-    // Menus are composited above the child or cut out individually on legacy HWND
-    // swap chains. Only larger modal surfaces still need the old legacy fallback.
+    // The player sits under the child. Clip the menu silhouettes out of the child
+    // and hide the whole child only for larger modal surfaces or transitions.
     if !stage_ready || (modal_visible && !above_children) {
         WebViewLayer::Hidden
     } else if menu_visible || modal_visible {
@@ -64,6 +83,34 @@ fn step_towards(from: f32, to: f32, by: f32) -> f32 {
 }
 
 impl AppUi {
+    fn webview_stage_requested(&self) -> bool {
+        self.show_lyrics_overlay && !self.minimal_mode && !self.bili_video_stage.open
+    }
+
+    fn webview_covered_by_modal(&self) -> bool {
+        // Only surfaces drawn above the expanded sheet may suppress its HWND.
+        // Home and settings popovers can remain open underneath the sheet.
+        self.comments_modal.open || self.comments_modal.open_t > 0.012
+            || self.transfer_modal.is_some() || self.transfer_modal_open_spring.value > 0.012
+            || self.local_folder_modal.is_some() || self.local_folder_open_spring.value > 0.012
+            || self.update_modal.is_some() || self.update_modal_open_spring.value > 0.012
+            || self.whats_new_modal.is_some() || self.whats_new_modal_open_spring.value > 0.012
+            || self.artist_picker_modal.is_some() || self.artist_picker_modal_open_spring.value > 0.012
+            || self.center_prompt_open() || self.local_playlist_dialog_spring.value > 0.012
+            || self.close_prompt_open_spring.value > 0.012
+            || self.listen_together.modal_open || self.lt_modal_open_spring.value > 0.012
+    }
+
+    fn webview_spec_for_stage(&self, plugin_id: &str) -> Option<crate::plugins::lyrics_webview::WebViewPluginSpec> {
+        use crate::plugins::lyrics_webview::{WebViewPluginSpec, SHOWCASE_WEBVIEW_PLUGIN_ID};
+        if plugin_id == SHOWCASE_WEBVIEW_PLUGIN_ID {
+            return Some(WebViewPluginSpec::BuiltinShowcase);
+        }
+        // AppUi starts the scan off-thread and wakes on PluginsReloaded. Never
+        // wait for the global registry in a frame or resurrect a removed entry.
+        self.plugins_ui.plugins.iter().find(|p| p.id == plugin_id).and_then(installed_webview_spec)
+    }
+
     fn webview_lyrics_key(&self, lyrics_key: &str) -> String {
         // Re-matching, editing timing or changing provider can keep the line count.
         format!("{lyrics_key}:{}", self.current_lyrics_rev)
@@ -978,6 +1025,11 @@ impl AppUi {
             }
         }
         let lyr_open_t = self.lyrics_open_spring.value.clamp(0.0, 1.0);
+        // Video and minimal mode can return before the lyrics pass. Release
+        // the child before either route can paint beneath a stale browser.
+        if !self.webview_stage_requested() {
+            self.unmount_lyrics_webview();
+        }
         self.player_fx.bar_slot = None;
         self.player_fx.cover_slot = None;
         self.player_fx.grown = if self.settings.reduce_motion {
@@ -1009,11 +1061,9 @@ impl AppUi {
             if let Some((lock_target, lock_inst)) = self.seek_antibounce_lock {
                 let lock_elapsed = lock_inst.elapsed();
                 if lock_elapsed < std::time::Duration::from_millis(UNIFIED_SEEK_ANTIBOUNCE_MS) {
-                    let expected = if self.smtc.status == "Playing" {
-                        lock_target + lock_elapsed.as_secs_f64()
-                    } else {
-                        lock_target
-                    };
+                    let expected = self.guarded_seek_position(
+                        self.effective_playing_backend(), lock_inst, lock_target, lock_elapsed, self.smtc.status == "Playing",
+                    );
                     self.smtc.position_sec = if self.smtc.duration_sec > 0.0 {
                         expected.min(self.smtc.duration_sec)
                     } else {
@@ -1368,7 +1418,10 @@ impl AppUi {
         let motion_on = home_motion_on;
         self.motion_art
             .set_global_enabled(home_motion_on || lyrics_motion_on);
-        let allow_track_motion = lyrics_motion_on && self.can_use_track_motion_artwork();
+        // WebView pages receive a static cover. The native motion decoder is
+        // only used by the native sheet and the transition's flying cover.
+        let allow_track_motion = lyrics_motion_on && self.can_use_track_motion_artwork()
+            && !(lyr_open_t >= 0.996 && self.lyrics_webview_host.is_mounted());
         let meta_motion_key = if !self.smtc.title.trim().is_empty() {
             meta_motion_cache_key(&self.smtc.title, &self.smtc.artist, &self.smtc.album)
         } else {
@@ -1791,6 +1844,9 @@ impl AppUi {
                 .and_then(|u| r.get_artwork_palette(u));
             self.lyrics_view
                 .sync_track_meta(&self.smtc.title, &self.smtc.artist);
+            self.lyrics_view.gapless_delay_sec = self.smtc.agent_pid
+                .filter(|_| self.settings.playback_backend.is_apple_music())
+                .and_then(crate::am_agent::gapless_lyrics_delay_sec);
             self.lyrics_view.step(
                 self.current_lyrics.as_ref(),
                 self.lyrics_loading,
@@ -1860,7 +1916,6 @@ impl AppUi {
         // Fast path when Minimal Mode is active (compact sidebar-width square window: ONLY sidebar/list + bottom Now Playing bar!)
         if self.minimal_mode {
             self.drop_covered_page_animations(r);
-            self.unmount_lyrics_webview();
             self.settled_home_baseline_valid = false;
             r.release_lyrics_transition_surfaces();
             self.lyrics_view.release_gpu_caches(r);
@@ -2081,7 +2136,11 @@ impl AppUi {
             }
             (self.mouse_pos, self.mouse_down) = lyr_real_mouse;
             if self.draws_context_menu() {
-                let snap_ctx = !backdrop_off && !self.effective_lyrics_view_engine().is_builtin();
+                // The WebView is a separate child, absent from this backbuffer.
+                // Use the menu's local glass capture. A full-window pyramid here
+                // would be thrown away by the next frame's chrome strip pass.
+                let snap_ctx = !backdrop_off && !self.lyrics_webview_host.is_mounted()
+                    && !self.effective_lyrics_view_engine().is_builtin();
                 if snap_ctx {
                     r.begin_glass_backdrop_snapshot_strips(false, win_rect.h, 0.0);
                 }
@@ -2093,6 +2152,12 @@ impl AppUi {
             // Also run on the first frame without a menu to remove the old region.
             if !r.composes_above_children {
                 self.lyrics_webview_host.finish_legacy_menus();
+            }
+            if self.lyrics_webview_host.is_mounted() {
+                self.draw_local_folder_picker_modal(r, win_rect);
+                if self.transfer_modal.is_some() || self.closing_transfer_modal.is_some() {
+                    self.draw_playlist_transfer_modal(r, win_rect);
+                }
             }
             if self.listen_together.modal_open || self.lt_modal_open_spring.value > 0.012 {
                 self.draw_listen_together_modal(r, win_rect);
@@ -2159,10 +2224,9 @@ impl AppUi {
             return;
         }
 
-        if !self.show_lyrics_overlay && self.lyrics_webview_host.is_mounted() {
-            self.unmount_lyrics_webview();
-        }
         if !self.show_lyrics_overlay && lyr_open_t <= 0.004 {
+            // A failed mount falls back once per opening, not once per display frame.
+            self.webview_fallback_notified = None;
             r.release_lyrics_transition_surfaces();
             self.lyrics_view.release_gpu_caches(r);
             self.lyrics_canvas_host.release_gpu_resources();
@@ -3303,6 +3367,34 @@ impl AppUi {
         self.webview_last_audio_push = None;
     }
 
+    fn draw_webview_chrome(
+        &mut self,
+        r: &mut D2DRenderer,
+        rect: RectF,
+        art_key: Option<&str>,
+        glass_off: bool,
+        sheet_alpha: f32,
+    ) {
+        if !self.is_window_fullscreen {
+            self.lyrics_view.draw_custom_stage_chrome(
+                r,
+                rect,
+                &self.smtc,
+                art_key,
+                self.playback_loading,
+                self.spinner_phase,
+                self.shuffle_on,
+                self.repeat_on,
+                self.mouse_pos,
+                self.mouse_down,
+                self.is_window_maximized,
+                self.settings.reduce_motion,
+                glass_off,
+                sheet_alpha,
+            );
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn draw_lyrics_overlay_surface(
         &mut self,
@@ -3390,40 +3482,20 @@ impl AppUi {
             LyricsViewEngine::WebView { plugin_id } => {
                 use crate::plugins::lyrics_webview::{
                     WebViewClockState, WebViewLyricsCommand, WebViewLyricsPayload,
-                    WebViewMountState, WebViewPluginSpec, WebViewThemeState, WebViewTrackState,
-                    SHOWCASE_WEBVIEW_PLUGIN_ID,
+                    WebViewMountState, WebViewThemeState, WebViewTrackState,
                 };
-                if !self.show_lyrics_overlay {
-                    if self.lyrics_webview_host.is_mounted() {
-                        self.unmount_lyrics_webview();
+                if !self.webview_stage_requested() {
+                    if self.webview_fallback_notified.is_none() {
+                        // The native sheet still animates closed after destroying its
+                        // child. Avoid warming the entire built-in lyrics renderer here.
+                        r.fill_rect(rect, Color::rgb(19, 19, 22));
+                        self.draw_webview_chrome(r, rect, art_key, glass_off, sheet_alpha);
+                        self.lyrics_view.clear_custom_stage_chrome_hits();
+                        return;
                     }
-                } else {
-                    let synced_pos =
-                        self.lyrics_view
-                            .prepare_custom_stage_frame(&self.smtc, lyr_key, rect);
-                    let spec = if plugin_id == SHOWCASE_WEBVIEW_PLUGIN_ID {
-                        Some(WebViewPluginSpec::BuiltinShowcase)
-                    } else {
-                        self.plugins_ui
-                            .plugins
-                            .iter()
-                            .find(|p| p.id == plugin_id)
-                            .cloned()
-                            .or_else(|| {
-                                (!crate::paths::is_test_sandbox())
-                                    .then(|| crate::plugins::global_registry().get(&plugin_id))
-                                    .flatten()
-                            })
-                            .map(|p| WebViewPluginSpec::Directory {
-                                plugin_id: p.id,
-                                root_dir: p.dir,
-                                entry: p
-                                    .manifest
-                                    .as_ref()
-                                    .and_then(|m| m.entry.clone())
-                                    .unwrap_or_else(|| "index.html".to_string()),
-                            })
-                    };
+                } else if self.webview_fallback_notified.as_deref() != Some(plugin_id.as_str()) {
+                    let frame_ms = crate::plugins::lyrics_webview::unix_now_ms();
+                    let spec = self.webview_spec_for_stage(&plugin_id);
                     if let Some(spec) = spec {
                         let bounds = webview_stage_bounds(
                             rect,
@@ -3432,7 +3504,7 @@ impl AppUi {
                             self.is_window_fullscreen,
                         );
                         let switching_plugin = self.webview_last_plugin_id != plugin_id
-                            || !self.lyrics_webview_host.is_mounted();
+                            || !self.lyrics_webview_host.can_reuse(self.wake_hwnd as isize, &spec);
                         let mount_state = self.lyrics_webview_host.mount(
                             self.wake_hwnd as isize,
                             bounds,
@@ -3450,22 +3522,7 @@ impl AppUi {
                                     self.webview_fallback_notified = None;
                                     self.reset_webview_push_cache();
                                 }
-                                let modal_visible = self.comments_modal.open
-                                    || self.update_modal.is_some()
-                                    || self.update_modal_open_spring.value > 0.012
-                                    || self.whats_new_modal.is_some()
-                                    || self.whats_new_modal_open_spring.value > 0.012
-                                    || self.artist_picker_modal.is_some()
-                                    || self.artist_picker_modal_open_spring.value > 0.012
-                                    || self.center_prompt_open()
-                                    || self.comments_modal.open_t > 0.012
-                                    || self.close_prompt_open_spring.value > 0.012
-                                    || self.listen_together.modal_open
-                                    || self.lt_modal_open_spring.value > 0.012
-                                    || self.show_queue_popover
-                                    || self.show_more_popover
-                                    || self.output_device_popover_visible_in_main()
-                                    || self.show_sidebar_footer_popover;
+                                let modal_visible = self.webview_covered_by_modal();
                                 // The transition renders to a transformed offscreen sheet.
                                 // Only expose the child on the full-size player backbuffer.
                                 let layer = webview_layer(
@@ -3478,8 +3535,65 @@ impl AppUi {
                                     modal_visible,
                                 );
                                 self.lyrics_webview_host
-                                    .block_stage_input(layer == WebViewLayer::BehindOverlay);
+                                    .block_stage_input(layer == WebViewLayer::BehindOverlay || modal_visible);
                                 self.lyrics_webview_host.set_visible(layer != WebViewLayer::Hidden);
+
+                                // Drain only the mounted session. A seek invalidates both push
+                                // timers, so capture the new position before sending either frame.
+                                let pre_command_pos = self.smtc.position_sec;
+                                let pre_command_playing = self.smtc.status == "Playing";
+                                let mut handwriting = None;
+                                for cmd in self.lyrics_webview_host.drain_commands() {
+                                    match cmd {
+                                        WebViewLyricsCommand::FoliaHandwriting(enabled) => {
+                                            handwriting = Some(enabled);
+                                        }
+                                        WebViewLyricsCommand::Play => {
+                                            if self.smtc.status != "Playing" {
+                                                self.handle_lyrics_action(
+                                                    LyricsHitAction::TogglePlayPause,
+                                                );
+                                            }
+                                        }
+                                        WebViewLyricsCommand::Pause => {
+                                            if self.smtc.status == "Playing" {
+                                                self.handle_lyrics_action(
+                                                    LyricsHitAction::TogglePlayPause,
+                                                );
+                                            }
+                                        }
+                                        WebViewLyricsCommand::TogglePlay => {
+                                            self.handle_lyrics_action(
+                                                LyricsHitAction::TogglePlayPause,
+                                            );
+                                        }
+                                        WebViewLyricsCommand::Next => {
+                                            self.handle_lyrics_action(LyricsHitAction::NextTrack);
+                                        }
+                                        WebViewLyricsCommand::Prev => {
+                                            self.handle_lyrics_action(LyricsHitAction::PrevTrack);
+                                        }
+                                        WebViewLyricsCommand::SeekMs(ms) => {
+                                            if ms.is_finite() && ms >= 0.0 {
+                                                self.handle_lyrics_action(
+                                                    LyricsHitAction::SeekToSec(ms / 1000.0),
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                                if let Some(enabled) = handwriting {
+                                    self.apply_folia_handwriting(&plugin_id, enabled);
+                                }
+                                let sampled_ms = if self.smtc.position_sec != pre_command_pos
+                                    || (self.smtc.status == "Playing") != pre_command_playing
+                                {
+                                    crate::plugins::lyrics_webview::unix_now_ms()
+                                } else {
+                                    frame_ms
+                                };
+                                let synced_pos = self.lyrics_view
+                                    .prepare_custom_stage_frame(&self.smtc, lyr_key, rect);
 
                                 let (track_key, catalog_id) =
                                     webview_track_identity(&self.smtc, self.effective_playing_backend());
@@ -3521,6 +3635,12 @@ impl AppUi {
                                 if self.webview_last_lyrics_key != lyr_fp {
                                     self.webview_last_lyrics_key = lyr_fp;
                                     if let Some(ref parsed) = self.current_lyrics {
+                                        if plugin_id == FOLIA_WEBVIEW_PLUGIN_ID {
+                                            crate::logger::info("lyrics-clock", &format!(
+                                                "stage raw_ms={:.0} calibrated_ms={:.0} track_offset_ms={:.0}",
+                                                self.smtc.position_sec * 1000.0, synced_pos * 1000.0,
+                                                self.lyrics_view.sync_offset_sec * 1000.0));
+                                        }
                                         self.lyrics_webview_host.push_lyrics(parsed);
                                     } else {
                                         self.lyrics_webview_host
@@ -3546,8 +3666,9 @@ impl AppUi {
                                 {
                                     self.webview_last_audio_push = Some(now);
                                     let viz_frame = audio_viz::get_latest_viz_frame();
-                                    let _ = self.lyrics_webview_host.push_viz_frame(
+                                    let _ = self.lyrics_webview_host.push_viz_frame_at(
                                         &viz_frame,
+                                        sampled_ms,
                                         is_playing,
                                         synced_pos.max(0.0) * 1000.0,
                                         self.smtc.duration_sec.max(0.0) * 1000.0,
@@ -3555,49 +3676,6 @@ impl AppUi {
                                         self.latest_viz_snap.beat_phase,
                                         self.latest_viz_snap.chorus_intensity,
                                     );
-                                }
-                                let mut handwriting = None;
-                                for cmd in self.lyrics_webview_host.drain_commands() {
-                                    match cmd {
-                                        WebViewLyricsCommand::FoliaHandwriting(enabled) => {
-                                            handwriting = Some(enabled);
-                                        }
-                                        WebViewLyricsCommand::Play => {
-                                            if !is_playing {
-                                                self.handle_lyrics_action(
-                                                    LyricsHitAction::TogglePlayPause,
-                                                );
-                                            }
-                                        }
-                                        WebViewLyricsCommand::Pause => {
-                                            if is_playing {
-                                                self.handle_lyrics_action(
-                                                    LyricsHitAction::TogglePlayPause,
-                                                );
-                                            }
-                                        }
-                                        WebViewLyricsCommand::TogglePlay => {
-                                            self.handle_lyrics_action(
-                                                LyricsHitAction::TogglePlayPause,
-                                            );
-                                        }
-                                        WebViewLyricsCommand::Next => {
-                                            self.handle_lyrics_action(LyricsHitAction::NextTrack);
-                                        }
-                                        WebViewLyricsCommand::Prev => {
-                                            self.handle_lyrics_action(LyricsHitAction::PrevTrack);
-                                        }
-                                        WebViewLyricsCommand::SeekMs(ms) => {
-                                            if ms.is_finite() && ms >= 0.0 {
-                                                self.handle_lyrics_action(
-                                                    LyricsHitAction::SeekToSec(ms / 1000.0),
-                                                );
-                                            }
-                                        }
-                                    }
-                                }
-                                if let Some(enabled) = handwriting {
-                                    self.apply_folia_handwriting(&plugin_id, enabled);
                                 }
                                 let rate = if self.effective_playing_backend().uses_native_stream_player() {
                                     native_player::get_playback_rate()
@@ -3620,6 +3698,9 @@ impl AppUi {
                                         self.settings.folia_handwriting,
                                     );
                                     clock.playback_rate = rate;
+                                    if plugin_id == FOLIA_WEBVIEW_PLUGIN_ID {
+                                        clock.anchor_unix_ms = sampled_ms;
+                                    }
                                     self.lyrics_webview_host.push_clock(clock);
                                 }
                                 let ctx = WebViewStageRenderContext {
@@ -3638,32 +3719,21 @@ impl AppUi {
                                         Some("正在加载歌词…")
                                     },
                                 };
-                                if !self.is_window_fullscreen || !is_mounted || layer == WebViewLayer::Hidden {
+                                // Always retain an opaque frame behind the child, including in
+                                // fullscreen. HWND visibility and composition are asynchronous.
+                                if plugin_id == FOLIA_WEBVIEW_PLUGIN_ID && !is_mounted {
+                                    let palette = art_key.and_then(|key| r.get_artwork_palette(key))
+                                        .unwrap_or(self.lyrics_view.smooth_palette);
+                                    crate::plugins::lyrics_canvas::draw_pending_folia(
+                                        r, rect, self.current_lyrics.as_ref(), synced_pos,
+                                        self.lyrics_view.effective_show_translation(), &palette,
+                                    );
+                                } else {
                                     let _ = on_render_webview_stage(r, &ctx);
                                 }
                                 // prepare_custom_stage_frame cleared all chrome hit zones.
                                 // Moving the mouse must not restore them in fullscreen.
-                                if !self.is_window_fullscreen {
-                                    self.lyrics_view.draw_custom_stage_chrome(
-                                        r,
-                                        rect,
-                                        &self.smtc,
-                                        art_key,
-                                        self.playback_loading,
-                                        self.spinner_phase,
-                                        self.shuffle_on,
-                                        self.repeat_on,
-                                        self.mouse_pos,
-                                        self.mouse_down,
-                                        self.is_window_maximized,
-                                        self.settings.reduce_motion,
-                                        glass_off,
-                                        sheet_alpha,
-                                    );
-                                }
-                                if is_mounted && layer != WebViewLayer::Hidden {
-                                    r.reveal_child_window(bounds.x, bounds.y, bounds.width, bounds.height);
-                                }
+                                self.draw_webview_chrome(r, rect, art_key, glass_off, sheet_alpha);
                                 return;
                             }
                             WebViewMountState::FallbackNative { reason } => {
@@ -3729,6 +3799,106 @@ impl AppUi {
 
 #[cfg(test)]
 #[test]
+fn webview_overlay_video_and_minimal_mode_release_the_child_before_early_returns() {
+    let mut ui = AppUi::new(0);
+    assert!(!ui.webview_stage_requested());
+    ui.show_lyrics_overlay = true;
+    for reduce_motion in [false, true] {
+        ui.settings.reduce_motion = reduce_motion;
+        assert!(ui.webview_stage_requested());
+        ui.bili_video_stage.open = true;
+        assert!(!ui.webview_stage_requested());
+        ui.bili_video_stage.open = false;
+        assert!(ui.webview_stage_requested());
+        ui.minimal_mode = true;
+        assert!(!ui.webview_stage_requested());
+        ui.minimal_mode = false;
+    }
+    ui.show_lyrics_overlay = false;
+    assert!(!ui.webview_stage_requested());
+}
+
+#[cfg(test)]
+#[test]
+fn webview_overlay_only_real_modals_hide_the_stage_through_their_close_animation() {
+    let mut ui = AppUi::new(0);
+    ui.show_lyrics_overlay = true;
+    ui.show_sidebar_footer_popover = true;
+    ui.show_more_popover = true;
+    ui.show_queue_popover = true;
+    ui.show_output_device_popover = true;
+    assert!(!ui.webview_covered_by_modal());
+    ui.close_prompt_open = true;
+    assert!(ui.webview_covered_by_modal());
+    ui.close_prompt_open = false;
+    ui.close_prompt_open_spring.snap(0.5);
+    assert!(ui.webview_covered_by_modal());
+    ui.close_prompt_open_spring.snap(0.0);
+    ui.local_folder_open_spring.snap(0.5);
+    assert!(ui.webview_covered_by_modal());
+    ui.local_folder_open_spring.snap(0.0);
+    ui.local_playlist_dialog_spring.snap(0.5);
+    assert!(ui.webview_covered_by_modal());
+    ui.local_playlist_dialog_spring.snap(0.0);
+    ui.transfer_modal_open_spring.snap(0.5);
+    assert!(ui.webview_covered_by_modal());
+    ui.transfer_modal_open_spring.snap(0.0);
+    assert!(!ui.webview_covered_by_modal());
+}
+
+#[cfg(test)]
+#[test]
+fn webview_overlay_only_mounts_active_or_ready_installed_plugins() {
+    use crate::plugins::lyrics_webview::{SHOWCASE_WEBVIEW_MANIFEST_JSON, SHOWCASE_WEBVIEW_PLUGIN_ID};
+    use crate::plugins::{PluginKind, PluginRuntimeStatus, PluginSummary};
+    let mut plugin = PluginSummary {
+        id: FOLIA_WEBVIEW_PLUGIN_ID.into(),
+        name: "fixture".into(),
+        version: "1".into(),
+        author: String::new(),
+        description: String::new(),
+        kind: PluginKind::LyricsWebView,
+        capabilities: Vec::new(),
+        dir: "fixture".into(),
+        manifest: Some(serde_json::from_str(SHOWCASE_WEBVIEW_MANIFEST_JSON).unwrap()),
+        enabled: true,
+        trusted: false,
+        status: PluginRuntimeStatus::Ready,
+        requires_trust: false,
+    };
+    for status in [PluginRuntimeStatus::Ready, PluginRuntimeStatus::Active] {
+        plugin.status = status;
+        let spec = installed_webview_spec(&plugin).unwrap();
+        assert_eq!(spec.plugin_id(), FOLIA_WEBVIEW_PLUGIN_ID);
+        assert_eq!(spec.entry_file(), "index.html");
+    }
+    let mut ui = AppUi::new(0);
+    ui.plugins_ui.scanning = true;
+    assert!(ui.webview_spec_for_stage(FOLIA_WEBVIEW_PLUGIN_ID).is_none());
+    assert!(ui.webview_spec_for_stage(SHOWCASE_WEBVIEW_PLUGIN_ID).is_some());
+    ui.plugins_ui.plugins.push(plugin.clone());
+    assert!(ui.webview_spec_for_stage(FOLIA_WEBVIEW_PLUGIN_ID).is_some());
+    ui.plugins_ui.plugins[0].enabled = false;
+    assert!(ui.webview_spec_for_stage(FOLIA_WEBVIEW_PLUGIN_ID).is_none());
+    ui.plugins_ui.plugins.clear();
+    ui.plugins_ui.loaded_once = true;
+    assert!(ui.webview_spec_for_stage(FOLIA_WEBVIEW_PLUGIN_ID).is_none());
+    plugin.enabled = false;
+    assert!(installed_webview_spec(&plugin).is_none());
+    plugin.enabled = true;
+    for status in [
+        PluginRuntimeStatus::Disabled,
+        PluginRuntimeStatus::BypassedSafeMode,
+        PluginRuntimeStatus::AwaitingTrust,
+        PluginRuntimeStatus::Tripped { consecutive_failures: 3, last_error: "offline".into() },
+    ] {
+        plugin.status = status;
+        assert!(installed_webview_spec(&plugin).is_none());
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn webview_overlay_keeps_menu_frames_live_and_restores_input() {
     use WebViewLayer::*;
     for composed in [false, true] {
@@ -3746,7 +3916,7 @@ fn webview_overlay_keeps_menu_frames_live_and_restores_input() {
 
 #[test]
 fn webview_overlay_fullscreen_uses_exact_client_pixels_without_hud() {
-    for (width, height, scale) in [(3840, 2160, 2.25), (1919, 1079, 1.5), (1920, 1080, 1.0)] {
+    for (width, height, scale) in [(3105, 1814, 2.25), (3840, 2160, 2.25), (1919, 1079, 1.5), (1920, 1080, 1.0)] {
         let rect = RectF::new(0.0, 0.0, width as f32 / scale, height as f32 / scale);
         let windowed = webview_stage_bounds(rect, scale, (width, height), false);
         assert_eq!(windowed.y, (58.0 * scale).round() as i32);

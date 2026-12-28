@@ -259,6 +259,14 @@ pub fn get_saved_volume() -> f64 {
 }
 
 
+#[cfg(target_os = "windows")]
+mod gapless;
+#[cfg(target_os = "windows")]
+pub(crate) use gapless::gapless_lyrics_delay_sec;
+mod manual_seek;
+pub use manual_seek::{notify_optimistic_seek, SeekIntent};
+#[cfg(target_os = "windows")]
+mod seek_trace;
 mod snapshot;
 mod types;
 
@@ -323,7 +331,7 @@ mod win;
 pub(crate) use win::active_lyrics_id_alias;
 
 pub use win::{
-    clear_optimistic_pause, com_security_init_hr, control, control_downloads_queue,
+    clear_optimistic_pause, com_security_init_hr, control, control_downloads_queue, control_with_seek_intent,
     disconnect_agent, dispatch_playback_event_plist, ensure_agent_connected,
     ensure_single_ui_instance_or_focus, get_agent_status, get_audio_prefs, get_playback_state,
     get_store_lyrics_via_agent, init_process_com_security, inspect_and_log_command_table,
@@ -810,44 +818,6 @@ pub async fn play_container_by_api(
         .await
         .map_err(|e| format!("播放线程异常: {e}"))?
 }
-
-/// Immediately updates the lock-free playhead anchor on the UI thread when the user seeks,
-/// preventing 120Hz `get_live_agent_playhead` frames from rubber-banding back to the pre-seek
-/// position while the out-of-proc COM seek RPC (`5011` / `5010`) is in flight.
-pub fn notify_optimistic_seek(pos_sec: f64) {
-    if !pos_sec.is_finite() {
-        return;
-    }
-    clear_optimistic_pause_atomic();
-    let clamped = pos_sec.max(0.0);
-    let now = Instant::now();
-    match SHARED.try_write() {
-        Ok(mut snap) => {
-            if snap.active {
-                snap.anchor_pos_sec = clamped;
-                snap.anchor_instant = None;
-                snap.optimistic_pause_until = None;
-                snap.post_resume_resync_until = None;
-                snap.optimistic_seek_target = Some((clamped, now + Duration::from_millis(1600)));
-                AGENT_STATE_SEQ.fetch_add(1, Ordering::Release);
-            }
-        }
-        Err(TryLockError::WouldBlock) => {}
-        Err(TryLockError::Poisoned(p)) => {
-            report_shared_poison_once("notify_optimistic_seek");
-            let mut snap = p.into_inner();
-            if snap.active {
-                snap.anchor_pos_sec = clamped;
-                snap.anchor_instant = None;
-                snap.optimistic_pause_until = None;
-                snap.post_resume_resync_until = None;
-                snap.optimistic_seek_target = Some((clamped, now + Duration::from_millis(1600)));
-                AGENT_STATE_SEQ.fetch_add(1, Ordering::Release);
-            }
-        }
-    }
-}
-
 
 #[cfg(test)]
 mod tests;
