@@ -14,7 +14,8 @@
 
 - 使用 Apple Music 原生或网页后端时，搜索默认只查询 Apple Music。点搜索框右侧的「切换」可以加入网易云结果。选择会保存，各来源的缓存相互隔离。这个选项不改变歌词来源。
 - 原生后端单独保存歌词来源。默认使用 Apple Music，按可信的当前曲目 ID 请求。手动为本曲导入的歌词优先。无匹配时可手动改用其他来源。部分歌曲只提供逐行时间或无歌词。
-- [Folia 0.5.3 源码与安装说明](https://github.com/dahaox3/AM-Light/tree/9fb611517a2320fb9ea7ad416cbf49eea370ca15)位于独立的 [feature/folia-lyrics 分支](https://github.com/dahaox3/AM-Light/tree/feature/folia-lyrics)，运行需要 WebView2 Runtime。插件保留自身的 AGPL-3.0 许可和第三方声明。个人笔画模型不随插件分发。未安装插件时仍可使用标准歌词页。
+- [Folia 0.5.3 源码与安装说明](https://github.com/dahaox3/AM-Light/tree/91f8ceaec493a293640a6a8fbed71dbd31ac66b0)位于独立的 [feature/folia-lyrics 分支](https://github.com/dahaox3/AM-Light/tree/feature/folia-lyrics)，运行需要 WebView2 Runtime。插件保留自身的 AGPL-3.0 许可和第三方声明。未安装插件时仍可使用标准歌词页。
+- 从插件分支运行 `npm run build` 会自动校验并准备 [lantudou 的 full6 和 own2 手写模型](https://github.com/dahaox3/AM-Light/tree/91f8ceaec493a293640a6a8fbed71dbd31ac66b0/models/bihua)。两份原始权重单独适用 CC BY-NC-ND 4.0，仅限非商业用途。需要时在「流光」设置中打开「逐笔手写」。
 - 普通歌词页沿用主页播放条，点击歌词按钮或小封面可收起页面。在右上角通过当前样式名称切换样式和背景。纯净全屏会隐藏工具栏、播放条和插件控件，可用 Esc、F11 或双击退出。
 - 合入 ShiomiMio 的 [emoji 修复](https://github.com/N20xDuli/AM-Light/pull/24) 和 [日语注音](https://github.com/N20xDuli/AM-Light/pull/25)。标准歌词页的日语读音依赖 Windows 日语基本输入功能，默认关闭。
 - 首页「为你精选」按实际显示尺寸选择较高分辨率封面，适配高 DPI 与分页。原图尺寸受 Apple 提供的资源限制。
