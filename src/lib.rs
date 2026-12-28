@@ -2016,6 +2016,7 @@ mod win_app {
                     if let Ok(mut borrow) = cell.try_borrow_mut() {
                         if let Some(ctx) = borrow.as_mut() {
                             ctx.force_exit = true;
+                            ctx.ui.retire_folia_on_exit();
                         }
                     }
                 });
@@ -3902,6 +3903,7 @@ mod win_app {
                     if let Ok(mut borrow) = cell.try_borrow_mut() {
                         if let Some(ctx) = borrow.as_mut() {
                             ctx.force_exit = true;
+                            ctx.ui.retire_folia_on_exit();
                         }
                     }
                 });
@@ -3943,11 +3945,13 @@ mod win_app {
                         if let Some(ctx) = borrow.as_mut() {
                             let _ = cancel_pending_minimize_in_ctx(ctx);
                             if ctx.force_exit {
+                                ctx.ui.retire_folia_on_exit();
                                 already_forced = true;
                             } else {
                                 let d = ctx.ui.request_close_window_from_wm_close();
                                 if d == CloseWindowAction::Exit {
                                     ctx.force_exit = true;
+                                    ctx.ui.retire_folia_on_exit();
                                 } else if d == CloseWindowAction::Ask {
                                     ctx.dirty = true;
                                 }
@@ -3983,6 +3987,7 @@ mod win_app {
                 WIN_CTX.with(|cell| {
                     if let Ok(mut borrow) = cell.try_borrow_mut() {
                         if let Some(ctx) = borrow.as_mut() {
+                            ctx.ui.retire_folia_on_exit();
                             ctx.ui.flush_pending_disk_writes_sync();
                             ctx.ui.report_last_play();
                         }

@@ -7,7 +7,8 @@
 //!   dependencies, `x86_64-pc-windows-gnu` compatible).
 //! - **Strict zero-idle lifecycle**: [`LyricsWebViewHost::new`] allocates no sockets, no threads,
 //!   no DLL handles, and no temporary user-data directories (`0` processes, `0 MB` RAM). Switching
-//!   away or dropping the host immediately closes the controller, releases COM interfaces in
+//!   away or dropping the host invalidates commands and requests closure on the controller's
+//!   own STA. Folia uses a dedicated message pump while open. It releases COM interfaces in
 //!   reverse dependency order (`ICoreWebView2` -> `ICoreWebView2Controller` ->
 //!   `ICoreWebView2Environment`), unloads the DLL once the last COM reference drops, stops the
 //!   local bridge server, waits briefly for the browser process to exit, and removes the
@@ -41,6 +42,8 @@ use tokio::sync::watch;
 
 #[cfg(target_os = "windows")]
 mod stage_window;
+#[cfg(target_os = "windows")]
+mod stage_runner;
 #[cfg(all(test, target_os = "windows"))]
 mod stage_roundtrip;
 
@@ -2949,6 +2952,22 @@ mod win32_com {
     unsafe impl Sync for WebView2Module {}
 
     impl WebView2Module {
+        // Reopening while an old controller retires must not accumulate
+        // LoadLibrary references. No COM interface or user profile is shared.
+        pub(super) fn acquire(path: &Path) -> Result<Arc<Self>, String> {
+            type Modules = std::collections::HashMap<PathBuf, std::sync::Weak<WebView2Module>>;
+            static MODULES: std::sync::OnceLock<Mutex<Modules>> = std::sync::OnceLock::new();
+            let mut modules = MODULES.get_or_init(Default::default)
+                .lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = modules.get(path).and_then(std::sync::Weak::upgrade) {
+                return Ok(existing);
+            }
+            modules.retain(|_, module| module.strong_count() != 0);
+            let module = Self::load(path)?;
+            modules.insert(path.to_owned(), Arc::downgrade(&module));
+            Ok(module)
+        }
+
         fn load(path: &Path) -> Result<Arc<Self>, String> {
             let wide = to_wide_nul(&path.to_string_lossy());
             let is_embedded = path
@@ -3522,7 +3541,11 @@ mod win32_com {
             ptr::null_mut(),
         );
         let url_w = to_wide_nul(&entry_url);
-        let nav_hr = (wv_vt.navigate)(webview, url_w.as_ptr());
+        let nav_hr = if cancelled.load(Ordering::Acquire) {
+            -1
+        } else {
+            (wv_vt.navigate)(webview, url_w.as_ptr())
+        };
 
         if let Ok(mut slot) = me.slot.lock() {
             if cancelled.load(Ordering::SeqCst) || slot.phase == ComPhase::Closed {
@@ -3886,6 +3909,7 @@ mod win32_com {
             allowed_prefix: String,
             cmd_tx: SyncSender<WebViewLyricsCommand>,
             fullscreen: Arc<StageSignals>,
+            cancelled: Arc<AtomicBool>,
         ) -> Result<Self, String> {
             let stage = super::stage_window::StageWindow::create(parent_hwnd, bounds)?;
             let co_hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.0;
@@ -3895,7 +3919,7 @@ mod win32_com {
                 None
             };
 
-            let module = match WebView2Module::load(loader_path) {
+            let module = match WebView2Module::acquire(loader_path) {
                 Ok(m) => m,
                 Err(e) => {
                     if com_init_thread.is_some() {
@@ -3905,6 +3929,14 @@ mod win32_com {
                 }
             };
 
+            // Creating a child window and loading the runtime may both outlive
+            // a quick close. Avoid starting Edge just to drain a cancelled callback.
+            if cancelled.load(Ordering::Acquire) {
+                if com_init_thread.is_some() {
+                    unsafe { CoUninitialize() };
+                }
+                return Err("WebView2 mount cancelled".into());
+            }
             ACTIVE_WEBVIEW_INSTANCES.fetch_add(1, Ordering::SeqCst);
             let slot = Arc::new(Mutex::new(ComSessionSlot {
                 phase: ComPhase::CreatingEnv,
@@ -3916,7 +3948,7 @@ mod win32_com {
                 entry_url,
                 allowed_prefix,
                 cmd_tx,
-                cancelled: Arc::new(AtomicBool::new(false)),
+                cancelled,
                 env: 0,
                 controller: 0,
                 webview: 0,
@@ -4022,6 +4054,16 @@ mod win32_com {
             }
         }
 
+        // Only the environment and controller completion handlers hold
+        // additional slot references. Unregistering other events happens in close.
+        pub(super) fn creation_pending(&self) -> bool {
+            Arc::strong_count(&self.slot) > 1
+        }
+
+        pub(super) fn module_guard(&self) -> Option<Arc<WebView2Module>> {
+            self.slot.lock().ok()?.module.clone()
+        }
+
         pub(super) fn close(&mut self) -> Option<u32> {
             self.stage.show(false);
             let pid = self.slot.lock().ok().and_then(ComSessionSlot::release_all_interfaces);
@@ -4073,7 +4115,7 @@ struct ActiveWebViewSession {
     bridge: WebViewBridgeServer,
     started_at: Instant,
     #[cfg(target_os = "windows")]
-    com: win32_com::LiveWebViewCom,
+    com: stage_runner::Runner,
 }
 
 /// On-demand host managing a single system `WebView2` lyrics stage with strict zero-idle cost.
@@ -4117,8 +4159,8 @@ impl LyricsWebViewHost {
     ///
     /// Returns [`WebViewMountState::BypassedSafeMode`] when `safe_mode` is `true`, and
     /// [`WebViewMountState::FallbackNative`] whenever `parent_hwnd == 0`, the runtime/loader is
-    /// unavailable, or initialization fails. COM closes on the UI thread and the
-    /// bridge independently finishes shutting down its sockets and temporary profile.
+    /// unavailable, or initialization fails. COM closes on its owning UI thread.
+    /// A Folia session owns its own STA and never needs a synchronous UI join.
     pub fn mount(
         &mut self,
         parent_hwnd: isize,
@@ -4203,7 +4245,8 @@ impl LyricsWebViewHost {
                     loader_path.display()
                 ),
             );
-            let com = match win32_com::LiveWebViewCom::create(
+            let com = match stage_runner::Runner::create(
+                target_id == FOLIA_WEBVIEW_PLUGIN_ID,
                 &loader_path,
                 parent_hwnd,
                 bounds,
@@ -4250,8 +4293,8 @@ impl LyricsWebViewHost {
         }
     }
 
-    /// Immediately hide and release the WebView2 controller on its owning thread.
-    /// The old bridge closes its sockets and handles profile cleanup off the render path.
+    /// Disarm commands and request controller teardown on its owning STA.
+    /// The old bridge and profile are retired independently of any reopened session.
     pub fn unmount(&mut self) {
         self.cmd_rx = None;
         self.last_clock = None;
@@ -4265,11 +4308,9 @@ impl LyricsWebViewHost {
         );
 
         #[cfg(target_os = "windows")]
-        let browser_pid = active.com.close();
+        active.com.retire(&mut active.bridge, active.user_data_dir);
         #[cfg(not(target_os = "windows"))]
-        let browser_pid: Option<u32> = None;
-
-        active.bridge.retire(browser_pid, active.user_data_dir);
+        active.bridge.retire(None, active.user_data_dir);
         self.last_state = WebViewMountState::Unmounted;
     }
 
@@ -4434,7 +4475,7 @@ impl LyricsWebViewHost {
     pub(crate) fn block_stage_input(&mut self, blocked: bool) {
         #[cfg(target_os = "windows")]
         if let Some(active) = &mut self.session {
-            active.com.stage.block_input(blocked);
+            active.com.block_input(blocked);
         }
         #[cfg(not(target_os = "windows"))]
         let _ = blocked;
@@ -4449,7 +4490,7 @@ impl LyricsWebViewHost {
     ) {
         #[cfg(target_os = "windows")]
         if let Some(active) = &mut self.session {
-            active.com.stage.record_menu(submenu, rect, radius, scale);
+            active.com.record_menu(submenu, rect, radius, scale);
         }
         #[cfg(not(target_os = "windows"))]
         let _ = (submenu, rect, radius, scale);
@@ -4458,7 +4499,7 @@ impl LyricsWebViewHost {
     pub(crate) fn finish_legacy_menus(&mut self) {
         #[cfg(target_os = "windows")]
         if let Some(active) = &mut self.session {
-            active.com.stage.finish_menus();
+            active.com.finish_menus();
         }
     }
 

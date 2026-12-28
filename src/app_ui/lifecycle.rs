@@ -1409,6 +1409,17 @@ impl AppUi {
         });
     }
 
+    /// Signal the separate Folia STA before Win32 starts destroying child windows.
+    /// The normal WM_DESTROY pass also covers exits outside the window command path.
+    pub(crate) fn retire_folia_on_exit(&mut self) {
+        if self.lyrics_webview_host.active_plugin_id()
+            == Some(crate::plugins::lyrics_webview::FOLIA_WEBVIEW_PLUGIN_ID)
+        {
+            self.show_lyrics_overlay = false;
+            self.unmount_lyrics_webview();
+        }
+    }
+
     /// Cancels all active background playlist transfer & update download tasks on window exit.
     pub fn abort_background_tasks_on_exit(&mut self) {
         if self.wake_hwnd != 0 {

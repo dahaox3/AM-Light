@@ -119,7 +119,11 @@ impl StageWindow {
         if self.visible != visible {
             self.visible = visible;
             unsafe {
-                let _ = ShowWindow(HWND(self.hwnd as _), if visible { SW_SHOWNA } else { SW_HIDE });
+                // The parent can already have destroyed this child on exit.
+                let child = HWND(self.hwnd as _);
+                if IsChild(HWND(self.owner as _), child).as_bool() {
+                    let _ = ShowWindow(child, if visible { SW_SHOWNA } else { SW_HIDE });
+                }
             }
         }
     }

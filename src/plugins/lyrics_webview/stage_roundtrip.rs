@@ -2,12 +2,23 @@
 //! registered plugin or its private model directory. Only the hidden test
 //! window receives messages. No AppUi, player, catalog or audio device.
 use super::*;
+use crate::theme::RectF;
 use windows::core::w;
-use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
-use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, DispatchMessageW, PeekMessageW, TranslateMessage, MSG,
-    PM_REMOVE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Graphics::Gdi::{
+    CreateRectRgn, DeleteObject, GetWindowRgn, MapWindowPoints, PtInRegion, RGN_ERROR,
 };
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+use windows::Win32::UI::WindowsAndMessaging::{
+    ChildWindowFromPointEx, CreateWindowExW, DestroyWindow, DispatchMessageW, GetClientRect,
+    GetWindow, GetWindowLongPtrW, IsChild, IsWindow, PeekMessageW, TranslateMessage,
+    CWP_SKIPDISABLED, GWL_STYLE, GW_CHILD, GW_HWNDNEXT, MSG, PM_REMOVE, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
+};
+
+// Both ignored checks observe the process-wide live instance counters.
+static SERIAL: Mutex<()> = Mutex::new(());
 
 // The observer acknowledges the first real glyph,
 // a host clock jump, and fullscreen round trips using the isolated channel.
@@ -134,31 +145,55 @@ fn pump() {
     }
 }
 
+fn public_fixture() -> PublicFixture {
+    assert_eq!(std::env::var("AM_LIGHT_TEST_SANDBOX").as_deref(), Ok("1"));
+    let input = std::env::var_os("AM_LIGHT_TEST_FOLIA_HTML").expect("Set AM_LIGHT_TEST_FOLIA_HTML");
+    PublicFixture::new(std::path::Path::new(&input))
+}
+
+struct HiddenParent(HWND);
+
+impl HiddenParent {
+    fn new() -> Self {
+        assert!(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok());
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                w!("STATIC"),
+                w!("Lyrics test"),
+                WS_POPUP,
+                -32000,
+                -32000,
+                1280,
+                720,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap();
+        Self(hwnd)
+    }
+}
+
+impl Drop for HiddenParent {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyWindow(self.0);
+            CoUninitialize();
+        }
+    }
+}
+
 #[test]
 #[ignore = "requires AM_LIGHT_TEST_SANDBOX=1 and AM_LIGHT_TEST_FOLIA_HTML pointing to a trusted public build"]
 fn folia_webview2_offscreen_roundtrip() {
-    assert_eq!(std::env::var("AM_LIGHT_TEST_SANDBOX").as_deref(), Ok("1"));
-    let input = std::env::var_os("AM_LIGHT_TEST_FOLIA_HTML").expect("Set AM_LIGHT_TEST_FOLIA_HTML");
-    let fixture_dir = PublicFixture::new(std::path::Path::new(&input));
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let fixture_dir = public_fixture();
     eprintln!("source=directory media={}", fixture_dir.media.len());
-    assert!(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok());
-    let hwnd = unsafe {
-        CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-            w!("STATIC"),
-            w!("Lyrics test"),
-            WS_POPUP,
-            -32000,
-            -32000,
-            1280,
-            720,
-            None,
-            None,
-            None,
-            None,
-        )
-    }
-    .unwrap();
+    let parent = HiddenParent::new();
+    let hwnd = parent.0;
     let mut profiles = Vec::new();
     let mut host = LyricsWebViewHost::new();
     for cycle in 1..=3 {
@@ -198,8 +233,14 @@ fn folia_webview2_offscreen_roundtrip() {
         ));
         let mut arrivals = Vec::new();
         let mut mounted = None;
+        let mut max_pump = Duration::ZERO;
+        let mut max_calls = Duration::ZERO;
+        let mut max_dispatch = Duration::ZERO;
         while t.elapsed() < Duration::from_secs(14) {
+            let turn = Instant::now();
             pump();
+            let calls = Instant::now();
+            max_dispatch = max_dispatch.max(calls.duration_since(turn));
             match host.poll_state() {
                 WebViewMountState::FallbackNative { reason } => panic!("stage: {reason}"),
                 WebViewMountState::Mounted { .. } if mounted.is_none() => {
@@ -229,6 +270,8 @@ fn folia_webview2_offscreen_roundtrip() {
                     _ => panic!("unexpected extra acknowledgement"),
                 }
             }
+            max_calls = max_calls.max(calls.elapsed());
+            max_pump = max_pump.max(turn.elapsed());
             if mounted.is_some() && arrivals.len() == 3 {
                 break;
             }
@@ -240,25 +283,267 @@ fn folia_webview2_offscreen_roundtrip() {
             .map_or(0, |s| s.bridge.ws_client_count());
         let destroy = Instant::now();
         host.unmount();
-        eprintln!("cycle={cycle} synchronous_mount={call:?} stage={mounted:?} DOM={arrivals:?} sockets={clients} synchronous_close={:?}",destroy.elapsed());
-        assert_eq!(active_instance_count(), 0);
+        eprintln!("cycle={cycle} synchronous_mount={call:?} stage={mounted:?} DOM={arrivals:?} sockets={clients} synchronous_close={:?} max_test_pump={max_pump:?} max_dispatch={max_dispatch:?} max_host_calls={max_calls:?}",destroy.elapsed());
+        assert!(!host.is_mounted());
         assert!(mounted.is_some() && clients == 1 && arrivals.len() == 3);
     }
     let end = Instant::now() + Duration::from_secs(12);
-    while (active_bridge_server_count() != 0 || profiles.iter().any(|dir| dir.exists()))
+    while (active_bridge_server_count() != 0
+        || active_instance_count() != 0
+        || profiles.iter().any(|dir| dir.exists()))
         && Instant::now() < end
     {
         pump();
         std::thread::sleep(Duration::from_millis(10));
     }
     drop(host);
-    unsafe {
-        let _ = DestroyWindow(hwnd);
-        CoUninitialize();
-    }
+    drop(parent);
     assert_eq!(active_bridge_server_count(), 0);
+    assert_eq!(active_instance_count(), 0);
     assert!(profiles.iter().all(|dir| !dir.exists()));
     let directory = fixture_dir.root.clone();
     drop(fixture_dir);
     assert!(!directory.exists());
+}
+
+fn pump_until(label: &str, mut ready: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        pump();
+        if ready() {
+            return;
+        }
+        assert!(Instant::now() < deadline, "timeout waiting for {label}");
+        std::thread::sleep(Duration::from_millis(3));
+    }
+}
+
+fn stress_mount(
+    host: &mut LyricsWebViewHost,
+    parent: HWND,
+    fixture: &PublicFixture,
+    profiles: &mut Vec<PathBuf>,
+) {
+    let state = host.mount(
+        parent.0 as isize,
+        WebViewBounds::new(0, 0, 1280, 720),
+        WebViewPluginSpec::Directory {
+            plugin_id: FOLIA_WEBVIEW_PLUGIN_ID.into(),
+            root_dir: fixture.root.clone(),
+            entry: "index.html".into(),
+        },
+        false,
+    );
+    if let WebViewMountState::FallbackNative { reason } = state {
+        panic!("mount: {reason}");
+    }
+    let dir = host.user_data_dir().unwrap().to_owned();
+    assert!(dir.is_dir() && !profiles.contains(&dir));
+    profiles.push(dir);
+}
+
+fn stress_close(host: &mut LyricsWebViewHost) {
+    host.unmount();
+    assert!(!host.is_mounted() && !host.is_mounting());
+    assert!(host.user_data_dir().is_none() && host.drain_commands().is_empty());
+}
+
+fn stage_matches(parent: HWND, child: HWND, bounds: WebViewBounds) -> bool {
+    let mut rect = RECT::default();
+    let mut origin = [POINT::default()];
+    unsafe {
+        if !IsChild(parent, child).as_bool() || GetClientRect(child, &mut rect).is_err() {
+            return false;
+        }
+        let _ = MapWindowPoints(Some(child), Some(parent), &mut origin);
+        GetWindowLongPtrW(child, GWL_STYLE) & WS_VISIBLE.0 as isize != 0
+            && (origin[0].x, origin[0].y, rect.right, rect.bottom)
+                == (bounds.x, bounds.y, bounds.width, bounds.height)
+    }
+}
+
+fn check_menu(parent: HWND, child: HWND, main: bool, sub: bool) -> bool {
+    unsafe {
+        let region = CreateRectRgn(0, 0, 1, 1);
+        assert!(!region.is_invalid());
+        let clipped = GetWindowRgn(child, region) != RGN_ERROR;
+        let matches = clipped == main
+            && (!clipped
+                || (!PtInRegion(region, 360, 120).as_bool()
+                    && PtInRegion(region, 518, 270).as_bool()
+                    && PtInRegion(region, 600, 260).as_bool() != sub));
+        let _ = DeleteObject(region.into());
+        matches
+            && IsWindowEnabled(child).as_bool() != main
+            && ChildWindowFromPointEx(parent, POINT { x: 30, y: 130 }, CWP_SKIPDISABLED)
+                == if main { parent } else { child }
+    }
+}
+
+fn wait_ack(host: &mut LyricsWebViewHost, enabled: bool) {
+    pump_until("synthetic DOM acknowledgement", || {
+        if let WebViewMountState::FallbackNative { reason } = host.poll_state() {
+            panic!("stage: {reason}");
+        }
+        let commands = host.drain_commands();
+        if commands.is_empty() {
+            return false;
+        }
+        assert_eq!(commands, [WebViewLyricsCommand::FoliaHandwriting(enabled)]);
+        true
+    });
+}
+
+#[test]
+#[ignore = "requires AM_LIGHT_TEST_SANDBOX=1 and AM_LIGHT_TEST_FOLIA_HTML pointing to a trusted public build"]
+fn folia_webview2_offscreen_stress() {
+    use super::win32_com::ComPhase;
+
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let fixture_dir = public_fixture();
+    let parent = HiddenParent::new();
+    let hwnd = parent.0;
+    let mut host = LyricsWebViewHost::new();
+    let mut profiles = Vec::new();
+
+    // No pump or cleanup wait between cancellation and the next mount.
+    stress_mount(&mut host, hwnd, &fixture_dir, &mut profiles);
+    stress_close(&mut host);
+    for wait_for_page in [false, true] {
+        stress_mount(&mut host, hwnd, &fixture_dir, &mut profiles);
+        pump_until("in-flight WebView2 initialization", || {
+            let phase = host.session.as_ref().unwrap().com.phase_and_pid().0;
+            match phase {
+                ComPhase::CreatingEnv => false,
+                ComPhase::CreatingController => !wait_for_page,
+                ComPhase::WaitingForPage => true,
+                other => panic!("missed cancellation phase: {other:?}"),
+            }
+        });
+        stress_close(&mut host);
+    }
+    stress_mount(&mut host, hwnd, &fixture_dir, &mut profiles);
+    host.push_track(WebViewTrackState {
+        title: "Anonymous".into(),
+        duration_ms: 10000.,
+        ..Default::default()
+    });
+    host.push_lyrics_payload(&fixture());
+    let clock = |position| {
+        WebViewClockState::for_stage(position, 10., false, 60, FOLIA_WEBVIEW_PLUGIN_ID, false)
+    };
+    host.push_clock(clock(1.5));
+    wait_ack(&mut host, false);
+    pump_until("only the reopened stage", || {
+        match host.poll_state() {
+            WebViewMountState::FallbackNative { reason } => panic!("stage: {reason}"),
+            WebViewMountState::Mounted { .. } => {}
+            _ => return false,
+        }
+        let Ok(child) = (unsafe { GetWindow(hwnd, GW_CHILD) }) else {
+            return false;
+        };
+        active_instance_count() == 1
+            && active_bridge_server_count() == 1
+            && host.session.as_ref().unwrap().bridge.ws_client_count() == 1
+            && unsafe { GetWindow(child, GW_HWNDNEXT) }.is_err()
+            && stage_matches(hwnd, child, WebViewBounds::new(0, 0, 1280, 720))
+    });
+    let child = unsafe { GetWindow(hwnd, GW_CHILD) }.unwrap();
+    let menu_bounds = WebViewBounds::new(0, 90, 750, 420);
+    host.set_bounds(menu_bounds);
+    pump_until("menu stage geometry", || {
+        stage_matches(hwnd, child, menu_bounds)
+    });
+    let main = RectF::new(200., 120., 140., 250.);
+    let sub = RectF::new(350., 200., 100., 90.);
+    host.block_stage_input(true);
+    host.record_legacy_menu(false, main, 28., 1.5);
+    host.record_legacy_menu(true, sub, 22., 1.5);
+    host.finish_legacy_menus();
+    pump_until("disabled stage and both menu clips", || {
+        check_menu(hwnd, child, true, true)
+    });
+    host.record_legacy_menu(false, main, 28., 1.5);
+    host.finish_legacy_menus();
+    pump_until("submenu clip removed", || {
+        check_menu(hwnd, child, true, false)
+    });
+    host.finish_legacy_menus();
+    host.block_stage_input(false);
+    pump_until("stage input and region restored", || {
+        check_menu(hwnd, child, false, false)
+    });
+
+    // Rapid geometry updates may coalesce. The final HWND and DOM must agree.
+    for i in 0..32 {
+        host.set_bounds(WebViewBounds::new(i, 2 * i, 901 + i, 501 + i));
+        host.set_fullscreen(i % 2 != 0);
+    }
+    let full = WebViewBounds::new(0, 0, 1280, 720);
+    host.set_bounds(full);
+    pump_until("final fullscreen bounds", || {
+        stage_matches(hwnd, child, full)
+    });
+    host.push_clock(clock(6.5));
+    wait_ack(&mut host, true);
+    host.set_fullscreen(false);
+    host.set_bounds(menu_bounds);
+    wait_ack(&mut host, false);
+    pump_until("restored windowed bounds", || {
+        stage_matches(hwnd, child, menu_bounds)
+    });
+    stress_close(&mut host);
+    drop(host);
+
+    let clean = || {
+        active_instance_count() == 0
+            && active_bridge_server_count() == 0
+            && unsafe { IsWindow(Some(hwnd)) }.as_bool()
+            && unsafe { GetWindow(hwnd, GW_CHILD) }.is_err()
+            && profiles.iter().all(|p| !p.exists())
+    };
+    pump_until("worker teardown and all profile removals", clean);
+    let quiet = Instant::now();
+    pump_until("late initialization callbacks", || {
+        assert!(clean(), "retired stage or profile reappeared");
+        quiet.elapsed() >= Duration::from_secs(2)
+    });
+    drop(parent);
+    let directory = fixture_dir.root.clone();
+    drop(fixture_dir);
+    assert!(!directory.exists());
+}
+
+#[test]
+#[ignore = "requires AM_LIGHT_TEST_SANDBOX=1 and AM_LIGHT_TEST_FOLIA_HTML pointing to a trusted public build"]
+fn folia_webview2_offscreen_owner_exit() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let fixture_dir = public_fixture();
+    let mut profiles = Vec::new();
+    for loaded in [false, true] {
+        let parent = HiddenParent::new();
+        let mut host = LyricsWebViewHost::new();
+        stress_mount(&mut host, parent.0, &fixture_dir, &mut profiles);
+        pump_until("child before parent teardown", || {
+            let phase = host.session.as_ref().unwrap().com.phase_and_pid().0;
+            if loaded {
+                matches!(phase, win32_com::ComPhase::Ready)
+            } else {
+                unsafe { GetWindow(parent.0, GW_CHILD) }.is_ok()
+            }
+        });
+        let start = Instant::now();
+        stress_close(&mut host);
+        let hwnd = parent.0;
+        drop(parent);
+        assert!(!unsafe { IsWindow(Some(hwnd)) }.as_bool());
+        eprintln!("parent gone loaded={loaded} after={:?}", start.elapsed());
+        pump_until("no children or profiles after owner destruction", || {
+            active_bridge_server_count() == 0
+                && active_instance_count() == 0
+                && stage_runner::pump_count() == 0
+                && profiles.iter().all(|p| !p.exists())
+        });
+    }
 }
