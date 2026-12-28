@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "node v2/build.mjs all && node v2/legal.mjs",
+    "build": "node v2/build.mjs all && node v2/legal.mjs && node v2/user-models.mjs",
     "test": "node v2/cadence-test.mjs && node v2/test.mjs && node v2/bridge-test.mjs",
     "demo": "node v2/demo.mjs && node v2/demo-test.mjs",
     "panels": "node v2/panels.mjs",

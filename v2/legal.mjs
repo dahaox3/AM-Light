@@ -49,9 +49,11 @@ Metaphor attribution (AGPL option), raindrop and ASCII effect licenses, third-pa
 modules with their NOTICE texts, and the separate AnimCJK stroke data terms (Arphic
 Public License). The offline preview includes the same license files in 来源与许可.
 
-Optional local handwriting model files full6 and own2 by lantudou are external data,
-not part of this package or its AGPL code. No model redistribution or commercial use
-is provided by this project. No official Folia permissions are transferred.
+The optional bihua full6 and own2 weights by lantudou are separately licensed under
+CC BY-NC-ND 4.0. The Git source tree includes the originals in models/bihua.
+Local builds split them into byte ranges for the WebView without changing the weights.
+Keep the attribution and license for noncommercial sharing of the originals.
+Do not distribute adapted weights. No special Folia permissions are transferred.
 https://huggingface.co/lantudou/bihua
 https://creativecommons.org/licenses/by-nc-nd/4.0/
 `;

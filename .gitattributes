@@ -2,6 +2,7 @@
 *.png binary
 *.woff2 binary
 *.fpx binary
+*.bin binary
 # Preserve the upstream and license files byte for byte.
 upstream/** -text
 licenses/** -text

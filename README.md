@@ -4,11 +4,13 @@
 
 ## 使用
 
-本分支只包含独立歌词插件的源码。播放器请使用 [Apple Rust 分支](https://github.com/dahaox3/AM-Light/tree/feature/apple-rust-player)。在 Windows 上安装 WebView2 Runtime，按下方[构建与测试](#构建与测试)中的前两条命令生成 `dist2`。退出播放器，把 `dist2` 内的文件和子目录复制到 `%APPDATA%\AMLight\plugins\local.folia-luminous`，确保 `plugin.json` 直接位于这个目录下。升级时保留已有的 `private` 子目录。重开播放器，在歌词插件列表中选择「Folia · 流光」。
+本分支包含独立歌词插件源码和 [lantudou 的两份手写模型](models/bihua/README.md)。模型单独适用 [CC BY-NC-ND 4.0](https://creativecommons.org/licenses/by-nc-nd/4.0/)，仅限非商业使用。播放器请使用 [Apple Rust 分支](https://github.com/dahaox3/AM-Light/tree/feature/apple-rust-player)。
+
+在 Windows 上安装 WebView2 Runtime，按下方[构建与测试](#构建与测试)中的前两条命令生成 `dist2`。退出播放器，把 `dist2` 内的文件和子目录复制到 `%APPDATA%\AMLight\plugins\local.folia-luminous`，确保 `plugin.json` 直接位于这个目录下。重开播放器，在歌词插件列表中选择「Folia · 流光」。
 
 在普通歌词页中移动指针，点右上角的当前样式名称。首次打开默认选择「流光」，可在 20 种样式间切换。每种样式沿用 Folia 的动效和间奏，画质设置独立调节。面板标明词源和时间精度。只有逐行时间时，逐字动画使用估算值。拖动到一句中间时，首个词按当前进度初始化。纯净全屏隐藏操作按钮和播放栏，按 Esc、F11 或双击歌词退出。打开设置前先退出全屏。
 
-「逐笔手写」默认关闭。打开后，支持的汉字和假名按笔顺写入，英文仍按原样式发光。「字体与配色」可切换已安装的楷体、宋体等。主机单独记住流光的逐笔开关，关闭后取消未完成的模型读取，停止对应推理线程。米偌等自身依赖笔画的独立样式有自己的逻辑。个人模型留在本机插件 private 目录，分发包不包含它们。
+「逐笔手写」默认关闭。打开后，支持的汉字和假名按笔顺写入，英文仍按原样式发光。「字体与配色」可切换已安装的楷体、宋体等。主机单独记住流光的逐笔开关，关闭后取消未完成的模型读取，停止对应推理线程。米偌等自身依赖笔画的独立样式有自己的逻辑。
 
 新版宿主把校准后的播放位置、帧率设置和全屏状态送给插件。帧调度兼容时间戳被取整到毫秒的情况。帧率上限跟随 AM-Light，显示器、WebView2 呈现和显卡负载可能使实际速率低于设置。「画质与帧率」里的「流光背景精度」只调整隐现背景分辨率，不会缩放歌词文字层。以 16∶9 屏幕为例，自适应档的流体层上限为 1920×1080，像素层上限为 2560×1440。连续掉帧时会降至节能档。节能档每层最高 1280×720，原生档每层最高 3840×2160。
 
@@ -45,19 +47,22 @@
 
 运行 `node v2/foreground-motion-test.mjs` 可检查「心象」「回环」「莫奈」在 225% 缩放下的主唱字、景深与退场效果。给命令附加 0.5.2 公开插件目录的路径，可用相同的合成词和时间轴对照上一版。截图和数据写入 `checks/v2/foreground-053`。
 
-npm run panels 会依次检查 20 种样式和 5 类背景。公开包没有私有笔画模型，米偌样式可能在本机测试服务上收到对应文件的 404 响应。测试会单独记录这些缺失，其余资源错误仍会导致失败。
+`npm run panels` 会依次检查 20 种样式和 5 类背景。如果选择了不带模型的插件压缩包，测试会单独记录米偌缺少的模型文件，其余资源错误仍会导致失败。
 
 npm run motion 用独立无声 WebView 测试页验证中英文词状态、暂停、进度前后跳和乱序包。需要已安装 Edge，也可用 EDGE_PATH 指定可执行文件。若要复现完整页面冷启动对照，请自行将旧版 0.3.1 的公开构建放入 checks/v2/archive-031/dist2 后运行 node v2/startup-test.mjs。测试只用合成输入，不包含用户歌曲和旧版模型。
 
-dist2 是普通插件目录。导入时文件夹名应为 local.folia-luminous。export 下的单文件预览可离线打开。测试入口必须从源码包根目录运行。需要真正的手写测试时，仅在个人电脑使用本人获准使用的原始权重，准备 WebGPU 可用的显卡。整个流程无需导入 Apple Music 账号，不会自动下载笔顺模型。
+`export` 下的单文件预览可离线打开。测试命令须在源码根目录运行，无需 Apple Music 账号。
 
-    node v2/user-models.mjs "本机原始文件所在目录"
+### 手写模型
+
+从 GitHub 获取本分支后，`npm run build` 自动读取 `models/bihua`，核对 [大小与 SHA-256](v2/weights.json)，将原始字节和署名写到 `dist2/private`。为了适应宿主单文件 16 MiB 的限制，full6 按顺序分成两段，own2 保持一段。加载时会在本机拼回原件并再次校验。验证笔画渲染需要支持 WebGPU 的显卡。
+
     node v2/verify.mjs
     npm run gpu
     npm run immersive
     npm run modes
 
-个人版与普通版使用相同入口，模型只从本机独立目录加载。不要把 private 目录加入公开包。更新前备份本机模型并保留 private 目录。旧版插件管理器按目录替换，不能直接覆盖安装不含模型的版本。原始文件校验值见 v2/weights.json。宿主单个静态文件有 16 MiB 上限，full6 顺序分两段，取回后按完整文件的字节数和 SHA-256 复核。个人版和普通版都不会上传这些数据。原始两份模型由 lantudou 提供，授权说明见 https://huggingface.co/lantudou/bihua 和 https://creativecommons.org/licenses/by-nc-nd/4.0/ 。此适配不主张继承官方 Folia 的单独授权。
+`v2/package-local.mjs` 导出的精简源码和插件 ZIP 会排除所有权重及 `private` 目录。使用精简源码时，构建后可运行 `node v2/user-models.mjs "本机原始文件所在目录"`，读取其中的 `strokes-full6-wgsl.bin` 和 `strokes-own2-wgsl.bin`。使用精简插件更新前请备份并保留本机 `private` 目录。
 
 构建完成后，可运行以下两项无声背景测试。第一项对照上游着色器和合成频谱，第二项通过本机测试桥操作成品页设置并检查画面、暂停和切换。截图与数值分别写入 `checks/v2/clear-bg-qa` 和 `checks/v2/background-ui`。
 

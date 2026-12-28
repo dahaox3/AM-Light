@@ -27,6 +27,7 @@ const lock=JSON.parse(fs.readFileSync('package-lock.json'));lock.version=lock.pa
 for(const d of Object.values(lock.packages)){if(d.resolved&&(!d.resolved.startsWith('https://')||new URL(d.resolved).username||new URL(d.resolved).search))throw Error('Nonpublic dependency origin')}
 encoded('package.json',pack);encoded('package-lock.json',lock);
 copy('dist2/LICENSE','LICENSE');copy('dist2/NOTICE.txt','NOTICE.txt');
+copy('models/bihua/README.md');
 for(const f of all('dist2/licenses'))copy('dist2/licenses/'+f,'licenses/'+f);
 copy('dist2/licenses/AM-Light-MIT.txt','v2/notices/AM-Light-MIT.txt');
 for(const f of ['colord.txt','react-three-fiber.txt'])copy((supplied?'v2/notices/':'vendor-licenses/')+f,'v2/notices/'+f);

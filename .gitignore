@@ -6,9 +6,11 @@
 *.log
 *.zip
 
-# Personal handwriting data is not distributed with the plugin
+# Track only the two original, attributed bihua model weights.
 private/
 *.bin
+!/models/bihua/full6-folia.bin
+!/models/bihua/own2-folia.bin
 *.dat
 *.asar
 .env
